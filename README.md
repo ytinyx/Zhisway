@@ -1,6 +1,8 @@
 # Zhisway
 
-Zhisway 是一个 Python 终端编程助手。第一阶段用 Textual 提供启动选模、多轮流式对话、回应计时和 Markdown 显示。
+Zhisway 是一个 Python 终端编程助手，在 Windows PowerShell 等终端中启动交互界面。它可以流式对话、查找和修改项目文件、运行测试、连接 MCP 服务，并在长对话中自动压缩上下文。
+
+[配置与启动](#配置与启动) · [对话与命令](#对话与命令) · [内置工具](#内置工具) · [工具权限](#工具权限) · [MCP](#接入-mcp-工具) · [上下文管理](#上下文管理) · [模型日志](#查看模型调用日志)
 
 ## 配置与启动
 
@@ -46,7 +48,9 @@ providers:
     api_key: "YOUR_DEEPSEEK_API_KEY"
 ```
 
-真实密钥保存在本机的 `.zhisway/config.yaml`，该文件由 Git 忽略。添加模型时，在同一份 `providers` 列表追加一项。`protocol: openai` 对应 Chat Completions，可以用 `base_url` 指定兼容端点。`protocol: anthropic` 对应 Anthropic Messages。
+真实密钥保存在本机的 `.zhisway/config.yaml`，该文件由 Git 忽略。添加模型时，在同一份 `providers` 列表追加一项。每项需要 `name`（选模时显示的名称）、`protocol`、`model` 和 `api_key`。`protocol: openai` 对应 Chat Completions，`protocol: anthropic` 对应 Anthropic Messages。`base_url` 可选，用来指定兼容端点，省略时使用该协议的官方默认地址。[配置字段详情](docs/superpowers/sprint-01-终端流式对话/设计.md#启动与配置)
+
+Anthropic 条目的 `thinking` 可为无工具且没有工具调用历史的请求启用扩展思考。普通编程对话携带工具定义，这类请求会关闭扩展思考。各模型的 `context_window` 用法见[上下文管理](#上下文管理)。[工具回合的协议行为](docs/superpowers/sprint-02-工具系统/设计.md#从第一次请求到续答)
 
 ### 4. 启动 Zhisway
 
@@ -56,40 +60,103 @@ providers:
 uv run --locked zhisway
 ```
 
-也可以运行 `uv run --locked python -m zhisway`。
+模块入口 `uv run --locked python -m zhisway` 也可以启动。用 `uv run --locked zhisway --version` 查看版本，这个命令无需填写模型配置。如果启动时报配置文件缺失，检查当前目录下的 `.zhisway/config.yaml`。YAML 或字段出错时，终端会显示对应位置。[启动和错误提示验收](docs/superpowers/sprint-01-终端流式对话/验收记录.md#基础对话验收)
 
-## 对话
+### 在另一个项目里使用
 
-只有一个模型时直接进入对话。有多个模型时，用方向键选中一项，再按 `Enter` 确认。
+在目标项目里也准备一份 `.zhisway/config.yaml`，然后从目标项目目录启动。把示例中的两个目录换成实际路径。
+
+```powershell
+Set-Location -LiteralPath 'C:\Projects\MyProject'
+uv run --project 'C:\Projects\Zhisway' --locked zhisway
+```
+
+目标项目是文件工具的工作区，本地权限、会话文件和日志也以该目录为基准。[临时项目启动与使用示例](docs/superpowers/sprint-03-Agent循环/设计.md#验收)
+
+## 对话与命令
+
+只有一条模型配置时直接进入对话。有多条时，按方向键选择「名称（模型）」，再按 `Enter` 确认。换模型时退出并重新启动，在选择界面选另一项。
 
 - `Enter` 发送，`Shift+Enter` 换行。终端无法识别组合键时，可以用 `Ctrl+J` 换行。
-- 正文边收到边显示，结束后完整排版一次，并显示总耗时。
-- 本次会话的已完成问答随新请求发送。重启从空历史开始。
-- 空闲时输入 `/exit`，或按 `Ctrl+C` 退出并返回终端。
+- 正文边收到边显示，完成后用 Markdown 排版并显示本轮总耗时。可以滚动查看已完成的消息。
+- 生成、等待工具或等待审批时，按 `Esc` 或 `Ctrl+C` 取消当前轮，回到输入框后可继续提问。工具已经写入文件时，磁盘上的改动仍然保留。
+- 模型请求遇到鉴权失败、限流或网络错误时，界面会提示原因并恢复输入。
+- 新请求会带上当前会话的历史。压缩后，较早的内容由摘要接续，近期消息保留原文。对话保留在当前进程内，重启后从空会话开始。
 
-生成中按 `Esc` 或 `Ctrl+C` 结束本轮，之后可以继续提问。`/plan` 切到只读计划模式，`/do` 回默认模式并继续执行。
+| 空闲时输入 | 行为 |
+| --- | --- |
+| `/plan` | 切到只读计划模式。接下来可以让助手先读项目、列出修改步骤。 |
+| `/do` | 切回 `default` 并立即提交执行请求，沿当前会话继续。写文件和运行命令仍按权限规则判断。 |
+| `/compact` | 用当前模型尝试压缩本次会话，结果会显示压缩前后的 Token 估算值。 |
+| `/exit` | 退出并返回终端。空闲时按 `Ctrl+C` 也可退出。 |
+
+[流式对话与终端实机记录](docs/superpowers/sprint-01-终端流式对话/验收记录.md#运行证据) · [计划模式](docs/superpowers/sprint-03-Agent循环/设计.md#计划模式) · [取消与历史提交](docs/superpowers/sprint-03-Agent循环/设计.md#调度停止与提交边界)
+
+## 内置工具
+
+Zhisway 默认注册以下六个工具。你可以直接用自然语言提出任务，助手按需要调用。
+
+| 工具 | 用途 |
+| --- | --- |
+| `read_file` | 读取 UTF-8 文本，返回带行号的内容。 |
+| `write_file` | 创建 UTF-8 文件，或覆盖已有文件的全部内容。需要时创建父目录。 |
+| `edit_file` | 局部替换或删除一段文本。给出的旧文本必须在文件里恰好匹配一次。 |
+| `bash` | 在项目目录运行命令，例如执行测试。返回退出码、标准输出和错误输出。Windows 使用 `cmd.exe`。 |
+| `glob` | 按路径模式找文件。例如 `**/*.py` 查找项目中的 Python 文件。 |
+| `grep` | 用正则表达式搜文件内容，返回匹配的路径、行号和文本。 |
+
+例如输入「找出项目里定义 `main` 的 Python 文件，读一下入口，再告诉我它做什么」，助手可以先用 `grep` 搜索定义，再用 `read_file` 读取对应文件。需要扩展工具时，可在下文配置 MCP 服务。
+
+一次提问可以经历多轮调用。助手先执行一批工具，再把结果交回模型，直到给出回答或触发停止条件。界面显示当前轮次、正在运行的工具和结果摘要。命令以退出码区分成功和失败，结果很长时可见截断标记。[六个工具的参数和上限](docs/superpowers/sprint-02-工具系统/设计.md#六个工具) · [双协议工具回灌验收](docs/superpowers/sprint-02-工具系统/验收记录.md#deepseek-真实端点) · [多轮执行与停止条件](docs/superpowers/sprint-03-Agent循环/设计.md#调度停止与提交边界)
 
 ## 工具权限
 
-按 `Shift+Tab` 在四档权限模式间切换。默认模式中读取项目文件可以直接完成，文件修改和命令按匹配规则决定是否询问。
+对话空闲时按 `Shift+Tab`，按下表从上到下循环切换。当前模式显示在底部状态栏左侧。未配置启动模式时使用 `default`。
 
-待批准时用方向键和回车选择，也可以按 `1` 允许本次、`2` 永久允许或 `3` 拒绝本次。永久规则保存到本地 `.zhisway/settings.local.yaml`。如需团队共享规则，可将权限模板复制为 `.zhisway/settings.yaml`。[权限模板](.zhisway/settings.yaml.example)
+| 模式 | 读文件、查找和搜索 | 新建或修改文件 | 运行命令（含测试） |
+| --- | --- | --- | --- |
+| `default`（默认） | 直接执行 | 先询问 | 先询问 |
+| `acceptEdits`（自动接受编辑） | 直接执行 | 直接执行 | 先询问 |
+| `plan`（只读计划） | 直接执行 | 拒绝 | 拒绝 |
+| `bypassPermissions`（跳过询问） | 直接执行 | 直接执行 | 直接执行 |
+
+表中是无匹配权限规则时的行为。四档都执行危险命令黑名单、文件工具的项目目录边界和配置文件写保护。`plan` 的只读限制也先于允许规则生效。`bash` 从项目目录启动命令，命令进程的文件访问权限由操作系统决定。
+
+规则按本机项目规则 `.zhisway/settings.local.yaml`、共享项目规则 `.zhisway/settings.yaml`、用户规则 `~/.zhisway/settings.yaml` 的顺序匹配。第一层命中就采用该层的决定，同层先检查拒绝规则。可在配置中用 `default_mode` 设置启动模式。[权限判定与规则加载](docs/superpowers/sprint-05-权限系统/设计.md) · [权限模板](.zhisway/settings.yaml.example)
+
+出现审批菜单时，用方向键和回车选择，或按 `1` 允许本次、`2` 永久允许、`3` 拒绝本次。永久允许会尝试把匹配这次调用的精确规则保存到 `.zhisway/settings.local.yaml`。例如默认模式下，让助手修改一个项目文件再跑测试，未命中已有规则时，编辑和测试命令会各自等待批准。[单文件修改和测试验收](docs/superpowers/sprint-05-权限系统/验收记录.md)
 
 ## 接入 MCP 工具
 
-把 [MCP 配置模板](docs/superpowers/sprint-06-MCP/mcp-servers.example.yaml) 复制到项目根目录并命名为 `.zhisway.yaml`，再从项目根目录启动。对「调用 qinghe-local 服务获取代号」的请求，模型可调用 `mcp__qinghe-local__qinghe`，工具返回 `代号=青禾`。
+MCP 服务可以给助手添加工具。先按启动步骤配好模型，再在 **Zhisway 源码根目录**用以下命令启用自带的青禾示例。已有 `.zhisway.yaml` 时，将示例的 `qinghe-local` 项并入现有 `mcp_servers`。[MCP 配置模板](docs/superpowers/sprint-06-MCP/mcp-servers.example.yaml)
 
-多个项目共用的服务可放在 `~/.zhisway/config.yaml` 的 `mcp_servers` 中。项目配置中的同名服务整项覆盖用户配置。HTTP 服务用 Streamable HTTP 地址，环境变量和请求头中的 `${VAR}` 会在启动时展开。权限规则可使用 `mcp__qinghe-local__*` 匹配服务提供的工具。
+```powershell
+if (-not (Test-Path -LiteralPath '.zhisway.yaml')) {
+    Copy-Item -LiteralPath 'docs/superpowers/sprint-06-MCP/mcp-servers.example.yaml' -Destination '.zhisway.yaml'
+}
+uv run --locked zhisway
+```
+
+启动时留意连接和发现工具的提示。输入「调用 qinghe-local 服务获取代号」，在对话区看到 `mcp__qinghe-local__qinghe` 的工具回执及 `代号=青禾`，即完成一次调用验证。该示例声明为只读，默认模式下无匹配规则时直接执行。其他未声明只读的 MCP 工具在默认模式下要先询问。
+
+- 项目服务写在根目录 `.zhisway.yaml`，共用服务写在 `~/.zhisway/config.yaml` 的 `mcp_servers` 中。项目同名项整项覆盖用户项。
+- 本机进程用 `type: stdio`、`command` 和 `args`。远程服务用 `type: http` 和 Streamable HTTP 地址。`env` 与 `headers` 的值支持 `${VAR}`，缺失变量时启动会告警并填空。
+- 服务连接失败或单个工具定义无效时，程序会提示并跳过相应项。已注册的工具调用失败时，错误会作为工具结果显示。改配置或想重新发现工具时，重启程序。
+
+[MCP 配置字段](docs/superpowers/sprint-06-MCP/设计.md#配置及凭据) · [MCP 服务级权限](docs/superpowers/sprint-06-MCP/设计.md#权限如何决定调用) · [stdio 和 HTTP 验收记录](docs/superpowers/sprint-06-MCP/验收记录.md)
 
 ## 上下文管理
 
-长对话会在接近模型窗口时自动压缩。输入 `/compact` 可主动生成摘要，界面显示压缩前后的 Token 估算，按 `Esc` 可取消。每个模型可以配置 `context_window`，单位为 Token。缺省值为 Messages 200,000、Chat Completions 128,000。自动摘要在估算达到窗口减 33,000 时触发，窗口不大于 33,000 时只执行工具结果预算。
+- **长对话自动压缩。** 在模型条目下用 `context_window` 设置窗口大小，单位为 Token。省略或填 `0` 时，Anthropic Messages 默认 200,000，Chat Completions 默认 128,000。估算达到「窗口减 33,000」时触发自动摘要。窗口不大于 33,000 时跳过自动摘要，仍会处理大工具结果。
+- **主动压缩。** 空闲时输入 `/compact`。成功后界面会显示压缩前后的 Token 估算。按 `Esc` 中途取消会保留压缩前的会话。自动压缩连续失败 3 次后，本次会话暂停自动压缩，仍可尝试手动压缩。
+- **接口报上下文超限。** 对能识别的超限错误，助手会尝试紧急压缩。压缩成功且仍有空间时，当前模型请求最多重试一次。
+- **大工具结果落盘。** 单条工具结果超过 50,000 字节，或一组待处理结果超过 200,000 字节时，程序会尝试把大结果保存到 `.zhisway/sessions/<运行ID>/tool-results/`。模型收到预览和重读路径。需要完整内容时，可以让助手用 `read_file` 按回执路径重读，仍受该工具的读取上限约束。退出后文件还在磁盘上。
 
-超大的工具结果保存在本地 `.zhisway/sessions/<运行ID>/tool-results/`，工具回执携带重读路径。退出后仍可在磁盘查看这些文件，聊天历史随进程结束清空。[上下文验收记录](docs/superpowers/sprint-07-上下文管理/验收记录.md)
+[三种压缩路径和触发条件](docs/superpowers/sprint-07-上下文管理/设计.md#按模型窗口判断是否摘要) · [DeepSeek 手动压缩复验](docs/superpowers/sprint-07-上下文管理/验收记录.md#补充复验) · [真实超限和原生终端待验项](docs/superpowers/sprint-07-上下文管理/验收记录.md#仍待实机验证)
 
 ## 查看模型调用日志
 
-从启动 Zhisway 的目录查看 `.zhisway/logs/`。每次启动用一个 JSONL 文件，首次写入时创建。成功、失败或取消的模型调用各占一行，保存消息摘要和条数、计时、接口返回的 Token 用量及错误类别。日志目录由 Git 忽略。
+从启动 Zhisway 的目录查看 `.zhisway/logs/`。每次启动用一个 JSONL 文件，首次写入时创建。一次模型请求对应一行。同一问题里的工具续答、上下文摘要和重试，各次模型调用都有独立记录。日志目录由 Git 忽略。
 
 用 PowerShell 查看最近一次运行的日志。
 
@@ -100,6 +167,47 @@ $latestLog = Get-ChildItem -LiteralPath '.zhisway/logs' -Filter 'model-calls-*.j
 Get-Content -LiteralPath $latestLog.FullName -Encoding utf8
 ```
 
-`first_text_ms` 是从准备请求到收到首段正文的时间，`latency_ms` 是整轮耗时。失败时看 `error_type` 和 `error_stage`。用量为 `null` 表示未取得对应计数。[DeepSeek 实测读法](docs/superpowers/sprint-01-终端流式对话/验收记录.md#模型调用日志验收)
+### 怎样读一行日志
 
-各阶段的范围、实施进度和验收记录见[路线图](docs/roadmap.md)。
+下面是一条成功请求的示例。为方便阅读展开了缩进，文件里整条记录占一行。字段值是算例。
+
+```json
+{
+  "time": "2026-01-01T09:00:00+08:00",
+  "provider": "示例兼容端点",
+  "model": "example-chat",
+  "messages_digest": "c7169751e088b7ae",
+  "n_messages": 4,
+  "tool_calls": [],
+  "tokens": {"prompt_tokens": 80, "completion_tokens": 67},
+  "latency_ms": 2000,
+  "protocol": "openai",
+  "prepare_ms": 5,
+  "first_text_ms": 350,
+  "usage_complete": true,
+  "output_tokens_per_second": 33.5,
+  "status": "success",
+  "error_type": null,
+  "error_stage": null
+}
+```
+
+| 想知道什么 | 这行怎么读 |
+| --- | --- |
+| 何时用了哪个模型 | `time` 是带本机时区的请求开始时间。用 `provider`、`model` 和 `protocol` 区分配置项、模型和协议。 |
+| 传了几条消息，有没有调工具 | `n_messages=4` 表示 Chat Completions 示例传了系统提示、首问、首答和追问。Anthropic 的系统提示是独立字段，消息数组里是 3 条。`messages_digest` 是实际消息数组的摘要。`tool_calls=[]` 表示本次响应没有发出工具调用。若是 `["grep", "read_file"]`，表示模型请求了这两个工具。执行结果可在对话区查看。 |
+| 等了多久，输出多快 | 准备请求用了 5 毫秒，从开始到首段正文用了 350 毫秒，整次模型请求耗时 2,000 毫秒。全程平均输出速度是 `67 ÷ 2 = 33.5 Token/s`，计算时包含首段等待。 |
+| 用了多少 Token | 输入 80 个、输出 67 个。`usage_complete=true` 表示收齐了最终计数，单项为 `null` 表示未取得该计数。用量完整性与请求状态分别记录。 |
+| 请求成功了吗 | `status=success` 表示模型请求正常结束。若是 `failed`，看 `error_type` 判断原因，再看 `error_stage` 定位阶段。主动取消记为 `cancelled`。 |
+
+例如 `status=failed`、`error_type=auth`、`error_stage=waiting` 表示请求已准备好，但在收到首段正文之前遇到了鉴权失败。其他阶段包括 `prepare`（准备请求时）和 `streaming`（已收到正文后）。[DeepSeek 实测读法](docs/superpowers/sprint-01-终端流式对话/验收记录.md#模型调用日志验收)
+
+底部状态栏的 `↑` 和 `↓` 分别累计界面已收到的输入、输出 Token。取消发生在状态栏收到用量事件之前时，JSONL 仍可能记录 SDK 已收到的计数。压缩界面中的前后 Token 数是历史大小估算。摘要调用的日志写着 `success` 时，模型流已经正常结束，程序还会检查摘要内容和窗口预算。[取消时的用量对照](docs/superpowers/sprint-03-Agent循环/验收记录.md#状态栏与-jsonl-复验)
+
+### 系统提示词与缓存
+
+对话请求会带上固定系统提示词和可用的工作目录、平台、日期、Git 改动数量等环境信息。计划模式会额外加上只读和等待执行的提醒。缓存用量以模型接口返回为准。配置好模型后，可从源码根目录运行 `uv run --locked python examples/smoke.py --provider 0`，用第一条模型配置发两次真实请求，查看 `cache_write`（缓存写入）和 `cache_read`（缓存读取）各是多少 Token。[系统提示词和两种协议的缓存格式](docs/superpowers/sprint-04-系统提示词/设计.md) · [已观察到的缓存命中和待验项](docs/superpowers/sprint-04-系统提示词/验收记录.md#deepseek-实测)
+
+## 项目文档
+
+[项目路线图](docs/roadmap.md)汇总各阶段的交付范围和验收进度。可从仓库根目录运行 `uv run --locked pytest -q` 复验自动化用例。
