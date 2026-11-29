@@ -66,6 +66,7 @@ class ApprovalRequest:
     args_preview: str
     reason: str
     respond: asyncio.Future[Outcome]
+    details: str = ""
 
 
 @dataclass
@@ -262,9 +263,15 @@ class Agent:
                     if cancel is not None and cancel.is_set():
                         break
                     refused: dict[int, Result] = {}
+                    executable: dict[int, ToolCall | None] = {}
                     for index, (name, args) in zip(batch, descriptions, strict=True):
                         call = calls[index]
-                        decision, reason = self._check_permission(mode, call)
+                        bound = self._bind_call(call)
+                        executable[index] = bound
+                        decision, reason = self._check_permission(mode, bound or call)
+                        if bound is None:
+                            reason = reason or "无法验证文件写入路径"
+                            decision = Decision.DENY
                         if decision is Decision.DENY:
                             refused[index] = Result(
                                 mask_credentials(reason, self._secrets), is_error=True
@@ -277,6 +284,7 @@ class Agent:
                                     args,
                                     mask_credentials(reason, self._secrets),
                                     respond,
+                                    self._approval_details(bound or call),
                                 )
                             )
                             try:
@@ -287,16 +295,22 @@ class Agent:
                                 refused[index] = Result(
                                     "用户拒绝了本次工具调用", is_error=True
                                 )
+                            elif self._bind_call(call) != bound:
+                                refused[index] = Result(
+                                    "批准的文件路径已变化", is_error=True
+                                )
                             elif (
                                 outcome is Outcome.ALLOW_FOREVER
-                                and not await self._persist_allow(call)
+                                and not await self._persist_allow(bound or call)
                             ):
                                 yield Event(notice="本次已允许，永久规则保存失败。")
                     if cancel is not None and cancel.is_set():
                         break
                     tasks = [
                         asyncio.create_task(
-                            self._execute(calls[index], refused.get(index))
+                            self._execute(
+                                calls[index], executable[index], refused.get(index)
+                            )
                         )
                         for index in batch
                     ]
@@ -418,9 +432,18 @@ class Agent:
             return Decision.DENY, "计划模式仅能使用只读工具"
         if self._permission_engine is None:
             return Decision.ALLOW, ""
-        if self._registry.get(call.name) is None:
-            return Decision.DENY, "未知工具"
+        if invalid := self._registry.argument_error(call.name, call.input):
+            return Decision.DENY, invalid.content
         return self._permission_engine.check(mode, call, read_only, registered=True)
+
+    def _bind_call(self, call: ToolCall) -> ToolCall | None:
+        if self._permission_engine is None:
+            return call
+        return self._permission_engine.bind_file_write(call)
+
+    def _approval_details(self, call: ToolCall) -> str:
+        values = _mask_arguments(parse_arguments(call.input), self._secrets)
+        return json.dumps(values, ensure_ascii=False, indent=2)
 
     async def _persist_allow(self, call: ToolCall) -> bool:
         engine = self._permission_engine
@@ -432,11 +455,19 @@ class Agent:
             return False
         return True
 
-    async def _execute(self, call: ToolCall, refused: Result | None = None) -> Result:
+    async def _execute(
+        self, call: ToolCall, bound: ToolCall | None, refused: Result | None
+    ) -> Result:
         if refused is not None:
             return refused
+        if (
+            bound is None
+            or self._bind_call(call) != bound
+            or self._bind_call(bound) != bound
+        ):
+            return Result("已确认的文件路径发生变化", is_error=True)
         try:
-            result = await self._registry.execute(call.name, call.input)
+            result = await self._registry.execute(bound.name, bound.input)
         except Exception:  # noqa: BLE001
             return Result("工具执行失败", is_error=True)
         return Result(

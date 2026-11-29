@@ -114,6 +114,13 @@ class ZhiswayApp(App[None]):
     #approval-options {
         height: 3;
     }
+    #approval-detail {
+        height: auto;
+        max-height: 8;
+    }
+    #approval-text {
+        height: auto;
+    }
     #composer {
         width: 100%;
         height: 4;
@@ -183,7 +190,8 @@ class ZhiswayApp(App[None]):
             with VerticalScroll(id="streaming-area"):
                 yield Static(id="streaming", markup=False)
             with Vertical(id="approval"):
-                yield Static(id="approval-text", markup=False)
+                with VerticalScroll(id="approval-detail"):
+                    yield Static(id="approval-text", markup=False)
                 yield ApprovalOptions(
                     "1 允许本次",
                     "2 永久允许",
@@ -286,6 +294,7 @@ class ZhiswayApp(App[None]):
         self._approval = request
         self.query_one("#approval-text", Static).update(approval_text(request))
         self.query_one("#approval").display = True
+        self.query_one("#approval-detail", VerticalScroll).scroll_home(animate=False)
         options = self.query_one("#approval-options", ApprovalOptions)
         options.highlighted = 0
         options.focus()

@@ -3,6 +3,9 @@ from pathlib import Path
 _LOCAL_SETTINGS = {
     ".zhisway/settings.yaml",
     ".zhisway/settings.local.yaml",
+    ".zhisway/settings.local.yaml.lock",
+    ".zhisway/config.yaml",
+    ".zhisway.yaml",
 }
 
 
@@ -23,8 +26,14 @@ def project_target(root: Path | None, path: str) -> str | None:
         return None
 
 
-def is_protected_setting(target: str) -> bool:
-    return target.casefold() in _LOCAL_SETTINGS
+def is_protected_setting(root: Path | None, target: str) -> bool:
+    if target.casefold() in _LOCAL_SETTINGS:
+        return True
+    return any(
+        resolved.casefold() == target.casefold()
+        for entry in _LOCAL_SETTINGS
+        if (resolved := project_target(root, entry)) is not None
+    )
 
 
 def search_pattern_is_relative(pattern: str) -> bool:

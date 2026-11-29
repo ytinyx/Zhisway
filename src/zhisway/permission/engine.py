@@ -1,3 +1,4 @@
+import json
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -59,8 +60,8 @@ class Engine:
             if resolved is None:
                 return Decision.DENY, "路径在项目目录之外或无法解析"
             target = resolved
-            if category is Category.WRITE and is_protected_setting(target):
-                return Decision.DENY, "权限设置需要由用户或永久授权更新"
+            if category is Category.WRITE and is_protected_setting(self.root, target):
+                return Decision.DENY, "项目配置需要由用户或永久授权更新"
             if call.name in ("glob", "grep"):
                 key = "pattern" if call.name == "glob" else "glob"
                 pattern = parse_arguments(call.input).get(key, "")
@@ -83,13 +84,24 @@ class Engine:
             else "",
         )
 
+    def bind_file_write(self, call: ToolCall) -> ToolCall | None:
+        if call.name not in ("write_file", "edit_file"):
+            return call
+        target, _, valid = extract_target(call)
+        resolved = project_target(self.root, target) if valid else None
+        if resolved is None or is_protected_setting(self.root, resolved):
+            return None
+        values = parse_arguments(call.input)
+        values["path"] = resolved
+        return ToolCall(call.id, call.name, json.dumps(values, ensure_ascii=False))
+
     def persist_local_allow(self, call: ToolCall, *, registered: bool = False) -> None:
         target, is_file, valid = extract_target(call, registered=registered)
         if not valid or self.root is None:
             raise SettingsError("此调用没有可保存的精确规则")
         if is_file:
             target = project_target(self.root, target)
-            if target is None or is_protected_setting(target):
+            if target is None or is_protected_setting(self.root, target):
                 raise SettingsError("无法保存越界或受保护路径")
         elif hits_blacklist(target):
             raise SettingsError("危险命令不能写入永久规则")

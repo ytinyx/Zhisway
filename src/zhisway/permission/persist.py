@@ -1,4 +1,6 @@
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -8,6 +10,29 @@ from .settings import SettingsError, load_settings
 
 
 def store_allow(path: Path, rule: str) -> dict:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _locked(path.with_suffix(path.suffix + ".lock")):
+        return _update_allow(path, rule)
+
+
+@contextmanager
+def _locked(path: Path) -> Iterator[None]:
+    if path.is_symlink():
+        raise SettingsError("权限锁需要使用普通文件")
+    with path.open("a+b") as file:
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(file.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(file.fileno(), fcntl.LOCK_EX)
+        # Closing the lock file releases the OS lock on either platform.
+        yield
+
+
+def _update_allow(path: Path, rule: str) -> dict:
     data = load_settings(path)
     permissions = data.setdefault("permissions", {})
     choices = permissions.setdefault("allow", [])
@@ -16,7 +41,6 @@ def store_allow(path: Path, rule: str) -> dict:
     if rule in choices:
         return data
     choices.append(rule)
-    path.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
         with NamedTemporaryFile(

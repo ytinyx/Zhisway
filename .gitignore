@@ -4,6 +4,7 @@
 /.zhisway.yaml
 /.zhisway/config.yaml
 /.zhisway/settings.local.yaml
+/.zhisway/settings.local.yaml.lock
 /.zhisway/logs/
 /.zhisway/sessions/
 /.venv/

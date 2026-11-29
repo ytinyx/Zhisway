@@ -70,6 +70,16 @@ class Registry:
     def read_only_definitions(self) -> list[ToolDefinition]:
         return [item for item in self.definitions() if self.is_read_only(item.name)]
 
+    def argument_error(self, name: str, args: str) -> Result | None:
+        tool = self.get(name)
+        if tool is None:
+            return Result("未知工具", is_error=True)
+        try:
+            values = parse_arguments(args)
+        except (TypeError, ValueError):
+            return Result("工具参数必须是有效的 JSON 对象", is_error=True)
+        return _argument_error(tool, values)
+
     async def execute(
         self, name: str, args: str, timeout: float = DEFAULT_TIMEOUT
     ) -> Result:
@@ -82,22 +92,8 @@ class Registry:
         except (TypeError, ValueError):
             return Result("工具参数必须是有效的 JSON 对象", is_error=True)
 
-        schema = tool.parameters()
-        for key in schema.get("required", ()):
-            if key not in values:
-                return Result(f"缺少工具参数：{key}", is_error=True)
-        for key, shape in schema.get("properties", {}).items():
-            if (
-                key not in values
-                or not isinstance(shape, dict)
-                or shape.get("type") != "string"
-            ):
-                continue
-            value = values[key]
-            if not isinstance(value, str):
-                return Result(f"工具参数必须是字符串：{key}", is_error=True)
-            if len(value) < shape.get("minLength", 0):
-                return Result(f"工具参数不能为空：{key}", is_error=True)
+        if invalid := _argument_error(tool, values):
+            return invalid
 
         try:
             payload = json.dumps(values, ensure_ascii=False)
@@ -110,6 +106,26 @@ class Registry:
             return Result("工具的系统操作失败", is_error=True)
         except ValueError:
             return Result("工具的参数不能用于当前操作", is_error=True)
+
+
+def _argument_error(tool: Tool, values: dict[str, Any]) -> Result | None:
+    schema = tool.parameters()
+    for key in schema.get("required", ()):
+        if key not in values:
+            return Result(f"缺少工具参数：{key}", is_error=True)
+    for key, shape in schema.get("properties", {}).items():
+        if (
+            key not in values
+            or not isinstance(shape, dict)
+            or shape.get("type") != "string"
+        ):
+            continue
+        value = values[key]
+        if not isinstance(value, str):
+            return Result(f"工具参数必须是字符串：{key}", is_error=True)
+        if len(value) < shape.get("minLength", 0):
+            return Result(f"工具参数不能为空：{key}", is_error=True)
+    return None
 
 
 async def _run_tool(tool: Tool, payload: str, timeout: float) -> Result:

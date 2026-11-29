@@ -64,7 +64,7 @@ def tool_line(name: str, args_preview: str) -> Text:
 
 
 def approval_text(request: ApprovalRequest) -> Text:
-    return Text(f"待批准  {request.name}({request.args_preview})\n{request.reason}")
+    return Text(f"待批准  {request.name}\n{request.reason}\n{request.details}")
 
 
 def tool_result_summary(result: Result, width: int) -> Padding:
