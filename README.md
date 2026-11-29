@@ -38,6 +38,18 @@ if (-not (Test-Path -LiteralPath '.zhisway/config.yaml')) {
 
 PowerShell 会停在 Zhisway 源码目录。已有的 `.zhisway/config.yaml` 会保留，继续在同一个窗口完成下一步。
 
+#### 已手动复制配置
+
+如果你已在资源管理器把文件放到 Zhisway 源码目录下的 `.zhisway/config.yaml`，可以跳过上面的复制命令。PowerShell 还没进入源码目录时，运行下面两行，在提示处粘贴能看到 `pyproject.toml` 和 `uv.lock` 的那层文件夹路径。
+
+```powershell
+$zhiswaySource = Read-Host '粘贴 Zhisway 源码文件夹的完整路径'
+Set-Location -LiteralPath $zhiswaySource -ErrorAction Stop
+```
+
+- 刚复制的是模板，运行 `notepad '.zhisway/config.yaml'`，按[第 3 步](#3-填写自己的-deepseek-api-key)填好模型和密钥。
+- 已经填好模型和密钥，直接运行 `uv run --locked zhisway`。[启动选项](#4-启动-zhisway)
+
 ### 3. 填写自己的 DeepSeek API Key
 
 在同一个 PowerShell 窗口打开本机模型配置。
