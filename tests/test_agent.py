@@ -503,12 +503,9 @@ def test_agent_runs_one_batch_and_continues_once(tmp_path):
             ToolCall("read", "read_file", '{"path":"qinghe.txt"}'),
         ],
     )
-    ignored = StreamEvent(
-        done=True, finish_reason="tool_calls", tool_calls=[ToolCall("", "bash", "{")]
-    )
     provider = _ScriptProvider(
         [StreamEvent(text=_PREFACE), first],
-        [StreamEvent(text="**青禾**"), ignored],
+        [StreamEvent(text="**青禾**"), StreamEvent(done=True)],
     )
     conv = Conversation()
     events = asyncio.run(
@@ -614,14 +611,21 @@ def test_agent_text_stream_and_rollback(tmp_path):
     previous = conv.messages()
     empty = asyncio.run(_run_agent(agent, conv))
     assert "模型未返回正文" in "".join(event.text for event in empty)
-    assert conv.messages() == previous
+    assert conv.messages()[: len(previous)] == previous
+    assert conv.messages()[-1].content == "模型未返回正文"
+    previous = conv.messages()
     failure = asyncio.run(_run_agent(agent, conv))
     assert isinstance(failure[-1].err, ProviderError)
     assert "stage02-placeholder-key" not in str(failure[-1].err)
-    assert conv.messages() == previous and (tmp_path / "kept.txt").exists()
+    assert conv.messages()[: len(previous)] == previous
+    assert conv.messages()[-2].tool_results[0].tool_call_id == "write"
+    assert conv.messages()[-1].content == "（请求出错，本轮已中断。）"
+    assert (tmp_path / "kept.txt").exists()
+    previous = conv.messages()
     assert asyncio.run(_run_agent(agent, conv))[-1].err is not None
     assert conv.messages() == previous
-    assert asyncio.run(_run_agent(agent, conv))[-1].done and len(conv.messages()) == 4
+    assert asyncio.run(_run_agent(agent, conv))[-1].done
+    assert len(conv.messages()) == len(previous) + 2
 
 
 def test_agent_masks_config_secrets(tmp_path):
@@ -872,7 +876,7 @@ def test_tui_tool_flow_with_sdk(tmp_path, monkeypatch):
         assert len(bodies) == 2
 
 
-def test_sdk_eof_during_continuation_never_commits(tmp_path, monkeypatch):
+def test_sdk_eof_during_continuation_never_commits_partial_text(tmp_path, monkeypatch):
     from zhisway.agent import Agent
     from zhisway.conversation import Conversation
 
@@ -913,7 +917,9 @@ def test_sdk_eof_during_continuation_never_commits(tmp_path, monkeypatch):
                         Agent(active_provider, new_default_registry(tmp_path)), conv
                     )
                     assert events[-1].err is not None
-                    assert conv.messages() == previous
+                    assert conv.messages()[: len(previous)] == previous
+                    assert conv.messages()[-2].tool_results[0].tool_call_id == "read"
+                    assert conv.messages()[-1].content == "（请求出错，本轮已中断。）"
                 finally:
                     await active_provider.aclose()
 
@@ -1066,3 +1072,210 @@ def test_provider_reports_usage_and_system_suffix(tmp_path, monkeypatch):
         else:
             assert body["messages"][0]["content"].endswith("\n\n限定为只读模式")
             assert body["stream_options"] == {"include_usage": True}
+
+
+def test_loop_reads_then_writes_across_batches(tmp_path):
+    from zhisway.agent import Agent
+    from zhisway.conversation import Conversation
+    from zhisway.llm import StreamEvent, Usage
+
+    path = tmp_path / "qinghe.txt"
+    path.write_text("代号=青禾", encoding="utf-8")
+    provider = _ScriptProvider(
+        [
+            StreamEvent(usage=Usage(12, 3)),
+            _calls("first", "read_file", {"path": "qinghe.txt"}),
+        ],
+        [_calls("next", "write_file", {"path": "summary.txt", "content": "青禾"})],
+        [StreamEvent(text="已写好"), StreamEvent(done=True)],
+    )
+    conv = Conversation()
+    events = asyncio.run(
+        _run_agent(Agent(provider, new_default_registry(tmp_path)), conv)
+    )
+    assert [event.iter for event in events if event.iter] == [1, 2, 3]
+    assert [event.usage for event in events if event.usage] == [Usage(12, 3)]
+    assert provider.requests[1][0][-1].tool_results[0].content.endswith("代号=青禾")
+    assert provider.requests[2][0][-1].tool_results[0].tool_call_id == "next"
+    assert (tmp_path / "summary.txt").read_text(encoding="utf-8") == "青禾"
+    assert conv.last_role() == "assistant" and events[-1].done
+
+
+def _calls(call_id, name, arguments=None):
+    from zhisway.llm import StreamEvent
+
+    return StreamEvent(
+        tool_calls=[ToolCall(call_id, name, json.dumps(arguments or {}))],
+        done=True,
+        finish_reason="tool_calls",
+    )
+
+
+def test_loop_stops_on_limits_and_counts_only_consecutive_unknown(tmp_path):
+    from zhisway.agent import (
+        MAX_ITERATIONS,
+        NOTICE_MAX_ITER,
+        NOTICE_UNKNOWN_TOOLS,
+        Agent,
+    )
+    from zhisway.conversation import Conversation
+
+    registry = new_default_registry(tmp_path)
+    for replies, reason, count in [
+        (
+            [
+                [_calls(str(index), "read_file", {"path": "missing.txt"})]
+                for index in range(MAX_ITERATIONS)
+            ],
+            NOTICE_MAX_ITER,
+            25,
+        ),
+        (
+            [[_calls(str(index), "unknown")] for index in range(3)],
+            NOTICE_UNKNOWN_TOOLS,
+            3,
+        ),
+        (
+            [
+                [_calls(str(index), name, {"path": "missing.txt"})]
+                for index, name in enumerate(
+                    ("unknown", "unknown", "read_file", "unknown", "unknown", "unknown")
+                )
+            ],
+            NOTICE_UNKNOWN_TOOLS,
+            6,
+        ),
+    ]:
+        provider = _ScriptProvider(*replies)
+        conv = Conversation()
+        events = asyncio.run(_run_agent(Agent(provider, registry), conv))
+        assert len(provider.requests) == count
+        assert events[-1].notice == reason and events[-1].done
+        assert conv.messages()[-1].content == reason
+
+
+def test_loop_concurrent_reads_preserve_order_and_cancel_placeholders(tmp_path):
+    from zhisway.agent import NOTICE_CANCELLED, Agent, Phase
+    from zhisway.conversation import Conversation
+    from zhisway.llm import StreamEvent
+    from zhisway.tool import Registry, Result
+
+    class Instrument:
+        def __init__(self, name, category, operation):
+            self.key = name
+            self.category = category
+            self.operation = operation
+
+        def name(self):
+            return self.key
+
+        def description(self):
+            return self.key
+
+        def parameters(self):
+            return {"type": "object"}
+
+        async def execute(self, args):
+            return await self.operation(json.loads(args))
+
+    async def run():
+        first_started = asyncio.Event()
+        second_started = asyncio.Event()
+        released = asyncio.Event()
+        ready_to_cancel = asyncio.Event()
+        stopped = asyncio.Event()
+        outcomes = []
+        cancellation = asyncio.Event()
+
+        async def read(data):
+            if data["order"] == 1:
+                first_started.set()
+                await second_started.wait()
+                released.set()
+                return Result("first")
+            second_started.set()
+            await first_started.wait()
+            await released.wait()
+            ready_to_cancel.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+        async def write(data):
+            outcomes.append(data)
+            return Result("write")
+
+        registry = Registry()
+        registry.register(Instrument("read", "read", read))
+        registry.register(Instrument("write", "write", write))
+        first = StreamEvent(
+            done=True,
+            finish_reason="tool_calls",
+            tool_calls=[
+                ToolCall("1", "read", '{"order":1}'),
+                ToolCall("2", "read", '{"order":2}'),
+                ToolCall("3", "write", "{}"),
+            ],
+        )
+        provider = _ScriptProvider([first])
+        conv = Conversation()
+        agent = Agent(provider, registry)
+
+        async def request():
+            return [
+                event async for event in agent.run(conv, "青禾", cancel=cancellation)
+            ]
+
+        task = asyncio.create_task(request())
+        await asyncio.wait_for(ready_to_cancel.wait(), 2)
+        cancellation.set()
+        events = await asyncio.wait_for(task, 2)
+        assert stopped.is_set() and outcomes == []
+        assert events[-1].notice == NOTICE_CANCELLED
+        assert [e.tool.phase for e in events if e.tool] == [
+            Phase.START,
+            Phase.START,
+            Phase.END,
+            Phase.END,
+        ]
+        results = conv.messages()[-2].tool_results
+        assert [item.tool_call_id for item in results] == ["1", "2", "3"]
+        assert results[0].content == "first" and all(
+            item.is_error for item in results[1:]
+        )
+        assert conv.messages()[-1].content == NOTICE_CANCELLED
+
+    asyncio.run(run())
+
+
+def test_loop_plan_blocks_undeclared_effects(tmp_path):
+    from zhisway.agent import Agent, Mode
+    from zhisway.conversation import Conversation
+    from zhisway.llm import StreamEvent
+    from zhisway.prompt import PLAN_MODE_REMINDER
+
+    class PlanProvider(_ScriptProvider):
+        async def stream(self, messages, tools=None, system_suffix=""):
+            assert system_suffix == PLAN_MODE_REMINDER
+            async for event in super().stream(messages, tools):
+                yield event
+
+    provider = PlanProvider(
+        [_calls("write", "write_file", {"path": "blocked.txt", "content": "青禾"})],
+        [StreamEvent(text="计划"), StreamEvent(done=True)],
+    )
+    conv = Conversation()
+
+    async def check():
+        agent = Agent(provider, new_default_registry(tmp_path))
+        return [event async for event in agent.run(conv, _QUESTION, mode=Mode.PLAN)]
+
+    assert asyncio.run(check())[-1].done
+    assert [tool.name for tool in provider.requests[0][1]] == [
+        "read_file",
+        "glob",
+        "grep",
+    ]
+    assert provider.requests[1][0][-1].tool_results[0].is_error
+    assert not (tmp_path / "blocked.txt").exists()
