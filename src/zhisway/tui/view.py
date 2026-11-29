@@ -8,6 +8,7 @@ from rich.padding import Padding
 from rich.table import Table
 from rich.text import Text
 
+from ..agent import ApprovalRequest
 from ..llm import ProviderError, Usage
 from ..tool import Result
 
@@ -60,6 +61,10 @@ def render_markdown(reply: str, elapsed_s: float | None) -> Group:
 
 def tool_line(name: str, args_preview: str) -> Text:
     return Text.assemble(("● ", "bold cyan"), (f"{name}({args_preview})", "bold"))
+
+
+def approval_text(request: ApprovalRequest) -> Text:
+    return Text(f"待批准  {request.name}({request.args_preview})\n{request.reason}")
 
 
 def tool_result_summary(result: Result, width: int) -> Padding:

@@ -49,13 +49,21 @@ def _tick(app: ZhiswayApp) -> None:
 async def _consume_agent_events(app: ZhiswayApp, question: str) -> None:
     provider = app.provider
     assert provider is not None
-    agent = Agent(provider, app._tools, __version__, secrets=app._secrets)
+    agent = Agent(
+        provider,
+        app._tools,
+        __version__,
+        secrets=app._secrets,
+        permission_engine=app._permission_engine,
+    )
 
     try:
         async with aclosing(
             agent.run(app.conv, question, app.mode, app._turn_cancel)
         ) as events:
             async for event in events:
+                if event.approval is not None:
+                    app._show_approval(event.approval)
                 if event.err is not None:
                     app._append_log(error_block(event.err))
                     break

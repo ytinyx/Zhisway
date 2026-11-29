@@ -9,6 +9,8 @@ from zhisway.agent import Agent
 from zhisway.config import load
 from zhisway.conversation import Conversation
 from zhisway.llm import new_provider
+from zhisway.permission import Outcome
+from zhisway.permission.engine import new_engine
 from zhisway.tool import new_default_registry
 
 
@@ -24,12 +26,15 @@ async def smoke(provider_index: int) -> None:
             registry,
             __version__,
             secrets=(config.providers[provider_index].api_key,),
+            permission_engine=new_engine(work_dir),
         )
         for question in (
             "请直接用一句话回答青禾的颜色含义。",
             "请用一句话概括上一条。",
         ):
             async for event in agent.run(history, question):
+                if event.approval:
+                    event.approval.respond.set_result(Outcome.DENY_ONCE)
                 if event.usage:
                     usage = event.usage
                     print(

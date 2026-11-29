@@ -6,6 +6,7 @@ from .agent import NOTICE_STREAM_ERR as NOTICE_STREAM_ERR
 from .agent import NOTICE_UNKNOWN_TOOLS as NOTICE_UNKNOWN_TOOLS
 from .agent import PLAN_REMINDER_INTERVAL as PLAN_REMINDER_INTERVAL
 from .agent import Agent as Agent
+from .agent import ApprovalRequest as ApprovalRequest
 from .agent import Event as Event
 from .agent import Mode as Mode
 from .agent import Phase as Phase

@@ -132,3 +132,30 @@ def test_permanent_rules_are_exact_and_reloaded(tmp_path):
     assert (tmp_path / ".zhisway/settings.local.yaml").read_text(
         encoding="utf-8"
     ).count("Qinghe") == 1
+
+
+def test_search_ignores_link_to_files_outside_project(tmp_path):
+    import asyncio
+
+    import pytest
+
+    from zhisway.tool import new_default_registry
+
+    root = tmp_path / "root"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "note.txt").write_text("外部青禾", encoding="utf-8")
+    (root / "inside.txt").write_text("内部青禾", encoding="utf-8")
+    try:
+        (root / "alias").symlink_to(outside, target_is_directory=True)
+        (root / "alias.txt").symlink_to(outside / "note.txt")
+    except OSError:
+        pytest.skip("环境不允许创建符号链接")
+    registry = new_default_registry(root)
+    result = asyncio.run(
+        registry.execute("grep", '{"pattern":"青禾","glob":"**/*.txt"}')
+    )
+    assert "内部青禾" in result.content and "外部青禾" not in result.content
+    linked = asyncio.run(registry.execute("glob", '{"pattern":"alias/*.txt"}'))
+    assert linked.content == "无匹配"

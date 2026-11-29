@@ -3,7 +3,7 @@ import json
 from collections.abc import AsyncGenerator, Awaitable
 from contextlib import aclosing
 from dataclasses import dataclass
-from enum import Enum, IntEnum
+from enum import Enum
 from itertools import groupby
 from typing import Any
 
@@ -21,6 +21,8 @@ from ..llm import (
     Usage,
     mask_credentials,
 )
+from ..permission import Decision, Mode, Outcome
+from ..permission.engine import Engine
 from ..prompt import build_system_prompt
 from ..prompt.environment import gather_environment
 from ..prompt.reminder import plan_reminder
@@ -34,11 +36,6 @@ NOTICE_MAX_ITER = "（已达最大迭代轮数 25，自动停止；可继续发�
 NOTICE_UNKNOWN_TOOLS = "（连续多轮只请求到未注册的工具，自动停止。）"
 NOTICE_STREAM_ERR = "（请求出错，本轮已中断。）"
 NOTICE_CANCELLED = "（已取消。）"
-
-
-class Mode(IntEnum):
-    NORMAL = 0
-    PLAN = 1
 
 
 class _TurnCancelled(Exception):
@@ -59,6 +56,14 @@ class ToolEvent:
 
 
 @dataclass
+class ApprovalRequest:
+    name: str
+    args_preview: str
+    reason: str
+    respond: asyncio.Future[Outcome]
+
+
+@dataclass
 class Event:
     text: str = ""
     tool: ToolEvent | None = None
@@ -67,6 +72,7 @@ class Event:
     usage: Usage | None = None
     iter: int = 0
     notice: str = ""
+    approval: ApprovalRequest | None = None
 
 
 class Agent:
@@ -77,11 +83,13 @@ class Agent:
         version: str = __version__,
         *,
         secrets: tuple[str, ...] = (),
+        permission_engine: Engine | None = None,
     ) -> None:
         self._provider = provider
         self._registry = registry
         self._secrets = secrets
         self._version = version
+        self._permission_engine = permission_engine
 
     async def run(
         self,
@@ -209,8 +217,43 @@ class Agent:
                         yield Event(tool=ToolEvent(Phase.START, name, args))
                     if cancel is not None and cancel.is_set():
                         break
+                    refused: dict[int, Result] = {}
+                    for index, (name, args) in zip(batch, descriptions, strict=True):
+                        call = calls[index]
+                        decision, reason = self._check_permission(mode, call)
+                        if decision is Decision.DENY:
+                            refused[index] = Result(
+                                mask_credentials(reason, self._secrets), is_error=True
+                            )
+                        elif decision is Decision.ASK:
+                            respond = asyncio.get_running_loop().create_future()
+                            yield Event(
+                                approval=ApprovalRequest(
+                                    name,
+                                    args,
+                                    mask_credentials(reason, self._secrets),
+                                    respond,
+                                )
+                            )
+                            try:
+                                outcome = await _interruptible(respond, cancel)
+                            except _TurnCancelled:
+                                break
+                            if outcome is Outcome.DENY_ONCE:
+                                refused[index] = Result(
+                                    "用户拒绝了本次工具调用", is_error=True
+                                )
+                            elif (
+                                outcome is Outcome.ALLOW_FOREVER
+                                and not await self._persist_allow(call)
+                            ):
+                                yield Event(notice="本次已允许，永久规则保存失败。")
+                    if cancel is not None and cancel.is_set():
+                        break
                     tasks = [
-                        asyncio.create_task(self._execute(calls[index], planning))
+                        asyncio.create_task(
+                            self._execute(calls[index], refused.get(index))
+                        )
                         for index in batch
                     ]
                     try:
@@ -256,9 +299,29 @@ class Agent:
         _finish_turn(conv, staged, NOTICE_MAX_ITER)
         yield Event(notice=NOTICE_MAX_ITER, done=True)
 
-    async def _execute(self, call: ToolCall, planning: bool) -> Result:
-        if planning and not self._registry.is_read_only(call.name):
-            return Result("计划模式仅能使用只读工具", is_error=True)
+    def _check_permission(self, mode: Mode, call: ToolCall) -> tuple[Decision, str]:
+        read_only = self._registry.is_read_only(call.name)
+        if mode is Mode.PLAN and not read_only:
+            return Decision.DENY, "计划模式仅能使用只读工具"
+        if self._permission_engine is None:
+            return Decision.ALLOW, ""
+        if self._registry.get(call.name) is None:
+            return Decision.DENY, "未知工具"
+        return self._permission_engine.check(mode, call, read_only)
+
+    async def _persist_allow(self, call: ToolCall) -> bool:
+        engine = self._permission_engine
+        if engine is None or mask_credentials(call.input, self._secrets) != call.input:
+            return False
+        try:
+            await asyncio.to_thread(engine.persist_local_allow, call)
+        except (OSError, ValueError):
+            return False
+        return True
+
+    async def _execute(self, call: ToolCall, refused: Result | None = None) -> Result:
+        if refused is not None:
+            return refused
         try:
             result = await self._registry.execute(call.name, call.input)
         except Exception:  # noqa: BLE001

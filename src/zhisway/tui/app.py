@@ -16,16 +16,18 @@ from textual.timer import Timer
 from textual.widgets import OptionList, RichLog, Static, TextArea
 
 from .. import __version__
-from ..agent import Mode
+from ..agent import ApprovalRequest, Mode
 from ..config import ProviderConfig
 from ..conversation import Conversation
 from ..llm import Provider, Usage
 from ..llm.call_log import ModelCallLog
+from ..permission import Outcome
+from ..permission.engine import Engine
 from ..prompt import EXECUTE_DIRECTIVE, render_banner
 from ..tool import Registry
 from .select import provider_at, provider_options
 from .stream import _consume_agent_events, _refresh_streaming, _tick
-from .view import NoAltScreenDriver, statusbar, user_block
+from .view import NoAltScreenDriver, approval_text, statusbar, user_block
 
 
 class SessionState(Enum):
@@ -53,11 +55,24 @@ class ChatInput(TextArea):
         self.replace("\n", start, end, maintain_selection_offset=False)
 
 
+class ApprovalOptions(OptionList):
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("1", "choose(0)", show=False, priority=True),
+        Binding("2", "choose(1)", show=False, priority=True),
+        Binding("3", "choose(2)", show=False, priority=True),
+    ]
+
+    def action_choose(self, index: int) -> None:
+        self.highlighted = index
+        self.action_select()
+
+
 class ZhiswayApp(App[None]):
     TITLE = "Zhisway"
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("ctrl+c", "interrupt_or_quit", "取消或退出", priority=True),
         Binding("escape", "cancel_turn", "取消本轮", priority=True),
+        Binding("shift+tab", "cycle_mode", "切换权限模式", priority=True),
     ]
     CSS = """
     Screen {
@@ -86,6 +101,15 @@ class ZhiswayApp(App[None]):
     #streaming {
         width: 100%;
         height: auto;
+    }
+    #approval {
+        height: auto;
+        display: none;
+        padding: 0 1;
+        border: round $primary;
+    }
+    #approval-options {
+        height: 3;
     }
     #composer {
         width: 100%;
@@ -117,6 +141,7 @@ class ZhiswayApp(App[None]):
         *,
         driver_class: type[Driver] | None = None,
         call_log: ModelCallLog | None = None,
+        permission_engine: Engine | None = None,
     ) -> None:
         super().__init__(driver_class=driver_class)
         self.providers = providers
@@ -128,7 +153,13 @@ class ZhiswayApp(App[None]):
         self.conv = Conversation()
         self.turn_start = 0.0
         self.cur_reply = ""
-        self.mode = Mode.NORMAL
+        self._permission_engine = permission_engine
+        self.mode = (
+            permission_engine.start_mode
+            if permission_engine is not None
+            else Mode.NORMAL
+        )
+        self._approval: ApprovalRequest | None = None
         self._cur_tools: list[tuple[str, str]] = []
         self._turn_cancel: asyncio.Event | None = None
         self._iteration = 0
@@ -144,6 +175,15 @@ class ZhiswayApp(App[None]):
             yield RichLog(id="log", min_width=1, wrap=True, auto_scroll=False)
             with VerticalScroll(id="streaming-area"):
                 yield Static(id="streaming", markup=False)
+            with Vertical(id="approval"):
+                yield Static(id="approval-text", markup=False)
+                yield ApprovalOptions(
+                    "1 允许本次",
+                    "2 永久允许",
+                    "3 拒绝本次",
+                    id="approval-options",
+                    markup=False,
+                )
             with Horizontal(id="composer"):
                 yield Static("❯", id="input-prompt", markup=False)
                 yield ChatInput(id="input", placeholder="输入问题 · Shift+Enter 换行")
@@ -161,6 +201,12 @@ class ZhiswayApp(App[None]):
     async def on_option_list_option_selected(
         self, event: OptionList.OptionSelected
     ) -> None:
+        if event.option_list.id == "approval-options":
+            choices = (Outcome.ALLOW_ONCE, Outcome.ALLOW_FOREVER, Outcome.DENY_ONCE)
+            if self._approval is not None and not self._approval.respond.done():
+                self._approval.respond.set_result(choices[event.option_index])
+                self._hide_approval()
+            return
         if self.state is SessionState.SELECTING:
             await self._select_provider(event.option_index)
 
@@ -213,12 +259,29 @@ class ZhiswayApp(App[None]):
         if self.provider is not None:
             self.query_one("#statusbar", Static).update(
                 statusbar(
-                    self.provider.name,
+                    str(self.mode)
+                    if self._permission_engine is not None
+                    else self.provider.name,
                     self.provider.model,
-                    plan_mode=self.mode is Mode.PLAN,
+                    plan_mode=self.mode is Mode.PLAN
+                    and self._permission_engine is None,
                     usage=self._usage,
                 )
             )
+
+    def _show_approval(self, request: ApprovalRequest) -> None:
+        self._approval = request
+        self.query_one("#approval-text", Static).update(approval_text(request))
+        self.query_one("#approval").display = True
+        options = self.query_one("#approval-options", ApprovalOptions)
+        options.highlighted = 0
+        options.focus()
+
+    def _hide_approval(self) -> None:
+        if self._approval is not None:
+            self._approval = None
+            self.query_one("#approval").display = False
+            self.query_one("#input", ChatInput).focus()
 
     def _stop_timer(self) -> None:
         if self._timer is not None:
@@ -230,6 +293,7 @@ class ZhiswayApp(App[None]):
         self._stream_task = None
         self.cur_reply = ""
         self._cur_tools.clear()
+        self._hide_approval()
         self._turn_cancel = None
         self._iteration = 0
         self.query_one("#streaming", Static).update("")
@@ -268,6 +332,11 @@ class ZhiswayApp(App[None]):
     def action_cancel_turn(self) -> None:
         if self._turn_cancel is not None:
             self._turn_cancel.set()
+
+    def action_cycle_mode(self) -> None:
+        if self.state is SessionState.IDLE:
+            self.mode = Mode((int(self.mode) + 1) % len(Mode))
+            self._refresh_status()
 
     async def action_interrupt_or_quit(self) -> None:
         if self.state is SessionState.STREAMING:

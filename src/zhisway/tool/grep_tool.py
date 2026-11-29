@@ -55,7 +55,7 @@ class GrepTool:
         receiver, sender = context.Pipe(duplex=False)
         with receiver, sender:
             worker = context.Process(
-                target=_scan_in_child, args=(sender, root, mask, regex)
+                target=_scan_in_child, args=(sender, root, mask, regex, self._work_dir)
             )
             worker.start()
             sender.close()
@@ -71,11 +71,11 @@ class GrepTool:
 
 
 def _scan_in_child(
-    sender: Connection, root: Path, mask: str, regex: re.Pattern[str]
+    sender: Connection, root: Path, mask: str, regex: re.Pattern[str], work_dir: Path
 ) -> None:
     with sender:
         try:
-            result = _scan(root, mask, regex)
+            result = _scan(root, mask, regex, work_dir)
         except (NotImplementedError, ValueError):
             result = Result("无效的文件匹配模式", is_error=True)
         except OSError:
@@ -83,13 +83,14 @@ def _scan_in_child(
         sender.send(result)
 
 
-def _scan(root: Path, mask: str, regex: re.Pattern[str]) -> Result:
+def _scan(root: Path, mask: str, regex: re.Pattern[str], work_dir: Path) -> Result:
     matches: list[bytes] = []
     used = 0
     incomplete = False
     truncated = False
     paths = sorted(
-        matching_files(root, mask), key=lambda path: path.relative_to(root).as_posix()
+        matching_files(root, mask, project_root=work_dir),
+        key=lambda path: path.relative_to(root).as_posix(),
     )
     for path in paths:
         relative = path.relative_to(root).as_posix()

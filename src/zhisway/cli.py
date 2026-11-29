@@ -3,6 +3,7 @@ from pathlib import Path
 
 from .config import ConfigError, load
 from .llm.call_log import ModelCallLog
+from .permission.engine import new_engine
 from .tool import new_default_registry
 from .tui.app import ZhiswayApp
 from .tui.view import NoAltScreenDriver
@@ -24,6 +25,7 @@ def main() -> None:
             new_default_registry(work_dir),
             driver_class=NoAltScreenDriver,
             call_log=call_log,
+            permission_engine=new_engine(work_dir),
         ).run()
     except KeyboardInterrupt:
         return

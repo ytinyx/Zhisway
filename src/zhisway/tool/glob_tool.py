@@ -6,6 +6,7 @@ from heapq import nsmallest
 from pathlib import Path
 from threading import Event
 
+from ..permission.sandbox import project_target
 from . import SKIP_DIRS, Result, parse_arguments
 from .read_file import TRUNCATION
 
@@ -39,14 +40,20 @@ class GlobTool:
         cancelled = Event()
         root = self._work_dir / values.get("path", ".")
         try:
-            return await asyncio.to_thread(_find, root, values["pattern"], cancelled)
+            return await asyncio.to_thread(
+                _find, root, values["pattern"], cancelled, self._work_dir
+            )
         except asyncio.CancelledError:
             cancelled.set()
             raise
 
 
 def matching_files(
-    root: Path, pattern: str, cancelled: Event | None = None
+    root: Path,
+    pattern: str,
+    cancelled: Event | None = None,
+    *,
+    project_root: Path | None = None,
 ) -> Iterator[Path]:
     mask = Path(pattern)
     if mask.anchor or not pattern:
@@ -54,12 +61,15 @@ def matching_files(
     if any(part.casefold() in SKIP_DIRS for part in root.parts):
         return
     parts = mask.parts
+    boundary = project_root.resolve() if project_root is not None else None
 
     def stopped() -> bool:
         return cancelled is not None and cancelled.is_set()
 
     def walk(directory: Path, index: int) -> Iterator[Path]:
         if stopped():
+            return
+        if boundary is not None and project_target(boundary, str(directory)) is None:
             return
         if index == len(parts):
             if directory.is_file():
@@ -85,7 +95,7 @@ def matching_files(
                         if entry.is_dir(follow_symlinks=False):
                             yield from walk(child, index)
                         elif index == len(parts) - 1 and entry.is_file():
-                            yield child
+                            yield from walk(child, index + 1)
                     elif fnmatch(entry.name, part) and (
                         index + 1 == len(parts) or entry.is_dir()
                     ):
@@ -96,7 +106,7 @@ def matching_files(
     yield from walk(root, 0)
 
 
-def _find(root: Path, pattern: str, cancelled: Event) -> Result:
+def _find(root: Path, pattern: str, cancelled: Event, work_dir: Path) -> Result:
     if not root.is_dir():
         return Result("搜索目录不存在或不可访问", is_error=True)
     try:
@@ -104,7 +114,9 @@ def _find(root: Path, pattern: str, cancelled: Event) -> Result:
             MAX_MATCHES + 1,
             (
                 path.relative_to(root).as_posix()
-                for path in matching_files(root, pattern, cancelled)
+                for path in matching_files(
+                    root, pattern, cancelled, project_root=work_dir
+                )
             ),
         )
     except (ValueError, NotImplementedError):
