@@ -786,12 +786,15 @@ def test_tui_ctrl_c_cleans_pending_tool(tmp_path, monkeypatch):
         async with app.run_test(size=(44, 24)) as pilot:
             await app.submit("慢动作")
             await asyncio.wait_for(entered.wait(), 2)
-            assert app._cur_tool is not None
+            assert app._cur_tools
             task = app._stream_task
             await pilot.press("ctrl+c")
-            assert task.done() and cleaned.is_set() and closed.is_set()
-            assert app._timer is None and app._cur_tool is None
+            await asyncio.wait_for(task, 2)
+            assert task.done() and cleaned.is_set() and not closed.is_set()
+            assert app._timer is None and not app._cur_tools
             assert not app.query_one("#streaming-area").display
+            await pilot.press("ctrl+c")
+            assert closed.is_set()
 
     asyncio.run(check())
 
@@ -1279,3 +1282,60 @@ def test_loop_plan_blocks_undeclared_effects(tmp_path):
     ]
     assert provider.requests[1][0][-1].tool_results[0].is_error
     assert not (tmp_path / "blocked.txt").exists()
+
+
+def test_loop_tui_plan_do_and_usage(tmp_path, monkeypatch):
+    from zhisway.agent import Mode
+    from zhisway.llm import StreamEvent, Usage
+    from zhisway.prompt import EXECUTE_DIRECTIVE, PLAN_MODE_REMINDER
+    from zhisway.tui import select
+    from zhisway.tui.app import ZhiswayApp
+
+    class PlanProvider(_ScriptProvider):
+        def __init__(self, *scripts):
+            super().__init__(*scripts)
+            self.suffixes = []
+
+        async def stream(self, messages, tools=None, system_suffix=""):
+            self.suffixes.append(system_suffix)
+            async for event in super().stream(messages, tools):
+                yield event
+
+    provider = PlanProvider(
+        [
+            StreamEvent(text="先调查"),
+            StreamEvent(usage=Usage(12, 5)),
+            StreamEvent(done=True),
+        ],
+        [_calls("write", "write_file", {"path": "summary.txt", "content": "青禾"})],
+        [
+            StreamEvent(text="写好"),
+            StreamEvent(usage=Usage(13, 2)),
+            StreamEvent(done=True),
+        ],
+    )
+    monkeypatch.setattr(select, "new_provider", lambda _conf: provider)
+    app = ZhiswayApp(
+        [ProviderConfig("stub", "openai", "placeholder", "stub")],
+        new_default_registry(tmp_path),
+    )
+
+    async def check():
+        async with app.run_test(size=(60, 24)) as pilot:
+            await app.submit("/plan")
+            assert app.mode is Mode.PLAN and provider.requests == []
+            await app.submit("做计划")
+            await asyncio.wait_for(app._stream_task, 3)
+            assert app._usage == Usage(12, 5)
+            assert provider.suffixes == [PLAN_MODE_REMINDER]
+            assert not (tmp_path / "summary.txt").exists()
+            await app.submit("/do")
+            await asyncio.wait_for(app._stream_task, 3)
+            assert app.mode is Mode.NORMAL
+            assert provider.requests[1][0][-1].content == EXECUTE_DIRECTIVE
+            assert (tmp_path / "summary.txt").read_text(encoding="utf-8") == "青禾"
+            assert app._usage == Usage(25, 7)
+            assert app._iteration == 0 and not app._cur_tools
+            await pilot.press("ctrl+c")
+
+    asyncio.run(check())

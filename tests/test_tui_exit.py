@@ -22,7 +22,7 @@ class WaitingProvider:
         pass
 
 
-@pytest.mark.parametrize("mode", ["selecting", "idle", "streaming"])
+@pytest.mark.parametrize("mode", ["selecting", "idle"])
 def test_ctrl_c_leaves_prompt_after_visible_history(monkeypatch, mode) -> None:
     exit_rows: list[int] = []
     monkeypatch.setattr(app, "NoAltScreenDriver", HeadlessDriver, raising=False)
@@ -42,23 +42,37 @@ def test_ctrl_c_leaves_prompt_after_visible_history(monkeypatch, mode) -> None:
             if mode != "selecting":
                 log = zhisway.query_one("#log", RichLog)
                 log.write(Text("已完成的回复"))
-                if mode == "streaming":
-                    for index in range(30):
-                        log.write(Text(f"历史 {index}"))
-                    await zhisway.submit("中途退出")
                 await pilot.pause()
 
                 area = log.scrollable_content_region
-                if mode == "streaming":
-                    assert zhisway.cur_reply == "未完成回复"
-                    expected = area.bottom
-                    assert expected <= zhisway.query_one("#streaming-area").region.y
-                else:
-                    assert len(log.lines) < area.height
-                    expected = area.y + len(log.lines)
+                assert len(log.lines) < area.height
+                expected = area.y + len(log.lines)
 
             await pilot.press("ctrl+c")
             assert exit_rows == [expected]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("key", ["escape", "ctrl+c"])
+def test_streaming_cancel_keeps_terminal_open(monkeypatch, key) -> None:
+    provider = WaitingProvider()
+    monkeypatch.setattr(select, "new_provider", lambda _config: provider)
+    config = ProviderConfig("测试模型", "openai", "placeholder-key", "example-chat")
+    zhisway = app.ZhiswayApp([config])
+
+    async def run() -> None:
+        async with zhisway.run_test(size=(44, 24)) as pilot:
+            for question in ("先问", "再问"):
+                await zhisway.submit(question)
+                await pilot.pause()
+                assert zhisway.cur_reply == "未完成回复" and zhisway._iteration == 1
+                task = zhisway._stream_task
+                await pilot.press(key)
+                await asyncio.wait_for(task, 2)
+                assert zhisway.state is app.SessionState.IDLE
+                assert zhisway.provider is provider and zhisway._timer is None
+            await pilot.press("ctrl+c")
 
     asyncio.run(run())
 

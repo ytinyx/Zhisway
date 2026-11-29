@@ -8,7 +8,7 @@ from rich.padding import Padding
 from rich.table import Table
 from rich.text import Text
 
-from ..llm import ProviderError
+from ..llm import ProviderError, Usage
 from ..tool import Result
 
 if sys.platform == "win32":
@@ -91,22 +91,35 @@ def error_block(error: Exception) -> Text:
     return Text(f"● {hint}", style="bold red")
 
 
-def statusbar(name: str, model: str) -> Table:
+def _token_count(value: int) -> str:
+    return str(value) if value < 1000 else f"{value / 1000:.1f}k"
+
+
+def statusbar(
+    name: str, model: str, *, plan_mode: bool = False, usage: Usage | None = None
+) -> Table:
     table = Table.grid(expand=True)
     table.add_column(ratio=1, no_wrap=True, overflow="ellipsis")
     table.add_column(ratio=1, justify="right", no_wrap=True, overflow="ellipsis")
-    table.add_row(Text(name), Text(model))
+    provider = f"{name} [PLAN]" if plan_mode else name
+    if usage is not None:
+        model = f"{model} ↑{_token_count(usage.input_tokens)} ↓{_token_count(usage.output_tokens)} tok"
+    table.add_row(Text(provider), Text(model))
     return table
 
 
 def streaming_block(
-    reply: str, frame: str, elapsed_s: int, tool: tuple[str, str] | None = None
+    reply: str,
+    frame: str,
+    elapsed_s: int,
+    tools: list[tuple[str, str]] | None = None,
+    iteration: int = 0,
 ) -> Group:
-    timer = Text(f"{frame} Imagining… ({elapsed_s}s)", style="dim")
-    if tool is not None:
-        return Group(
-            tool_line(*tool), Text(f"{frame} 执行中 ({elapsed_s}s)", style="dim")
-        )
+    round_text = f" · 第 {iteration} 轮" if iteration else ""
+    state = "执行中" if tools else "Imagining…"
+    timer = Text(f"{frame} {state} ({elapsed_s}s{round_text})", style="dim")
+    if tools:
+        return Group(*(tool_line(*tool) for tool in tools), timer)
     if reply:
         return Group(Text(f"● {reply}"), timer)
     return Group(timer)

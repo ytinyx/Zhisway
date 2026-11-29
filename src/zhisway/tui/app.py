@@ -16,11 +16,12 @@ from textual.timer import Timer
 from textual.widgets import OptionList, RichLog, Static, TextArea
 
 from .. import __version__
+from ..agent import Mode
 from ..config import ProviderConfig
 from ..conversation import Conversation
-from ..llm import Provider
+from ..llm import Provider, Usage
 from ..llm.call_log import ModelCallLog
-from ..prompt import render_banner
+from ..prompt import EXECUTE_DIRECTIVE, render_banner
 from ..tool import Registry
 from .select import provider_at, provider_options
 from .stream import _consume_agent_events, _refresh_streaming, _tick
@@ -55,7 +56,8 @@ class ChatInput(TextArea):
 class ZhiswayApp(App[None]):
     TITLE = "Zhisway"
     BINDINGS: ClassVar[list[BindingType]] = [
-        Binding("ctrl+c", "quit", "退出", priority=True)
+        Binding("ctrl+c", "interrupt_or_quit", "取消或退出", priority=True),
+        Binding("escape", "cancel_turn", "取消本轮", priority=True),
     ]
     CSS = """
     Screen {
@@ -126,7 +128,11 @@ class ZhiswayApp(App[None]):
         self.conv = Conversation()
         self.turn_start = 0.0
         self.cur_reply = ""
-        self._cur_tool: tuple[str, str] | None = None
+        self.mode = Mode.NORMAL
+        self._cur_tools: list[tuple[str, str]] = []
+        self._turn_cancel: asyncio.Event | None = None
+        self._iteration = 0
+        self._usage = Usage()
         self._spinner_index = 0
         self._stream_task: asyncio.Task[None] | None = None
         self._timer: Timer | None = None
@@ -164,9 +170,7 @@ class ZhiswayApp(App[None]):
             await self.query_one("#providers", OptionList).remove()
         self.state = SessionState.IDLE
         self.query_one("#chat").display = True
-        self.query_one("#statusbar", Static).update(
-            statusbar(self.provider.name, self.provider.model)
-        )
+        self._refresh_status()
         self.query_one("#input", TextArea).focus()
 
     async def on_chat_input_submitted(self, event: ChatInput.Submitted) -> None:
@@ -178,8 +182,19 @@ class ZhiswayApp(App[None]):
         if text.strip() == "/exit":
             await self.action_quit()
             return
+        if text.strip() == "/plan":
+            self.mode = Mode.PLAN
+            self.query_one("#input", ChatInput).clear()
+            self._append_log(Text("已进入计划模式（只读工具）", style="dim"))
+            self._refresh_status()
+            return
+        if text.strip() == "/do":
+            self.mode = Mode.NORMAL
+            self._refresh_status()
+            text = EXECUTE_DIRECTIVE
 
         self.state = SessionState.STREAMING
+        self._turn_cancel = asyncio.Event()
         self.turn_start = monotonic()
         self.cur_reply = ""
         self._spinner_index = 0
@@ -194,6 +209,17 @@ class ZhiswayApp(App[None]):
         log = self.query_one("#log", RichLog)
         log.write(block, scroll_end=log.is_vertical_scroll_end)
 
+    def _refresh_status(self) -> None:
+        if self.provider is not None:
+            self.query_one("#statusbar", Static).update(
+                statusbar(
+                    self.provider.name,
+                    self.provider.model,
+                    plan_mode=self.mode is Mode.PLAN,
+                    usage=self._usage,
+                )
+            )
+
     def _stop_timer(self) -> None:
         if self._timer is not None:
             self._timer.stop()
@@ -203,7 +229,9 @@ class ZhiswayApp(App[None]):
         self._stop_timer()
         self._stream_task = None
         self.cur_reply = ""
-        self._cur_tool = None
+        self._cur_tools.clear()
+        self._turn_cancel = None
+        self._iteration = 0
         self.query_one("#streaming", Static).update("")
         self.query_one("#streaming-area").display = False
         self.state = SessionState.IDLE
@@ -236,3 +264,13 @@ class ZhiswayApp(App[None]):
                 await provider.aclose()
         finally:
             self.exit()
+
+    def action_cancel_turn(self) -> None:
+        if self._turn_cancel is not None:
+            self._turn_cancel.set()
+
+    async def action_interrupt_or_quit(self) -> None:
+        if self.state is SessionState.STREAMING:
+            self.action_cancel_turn()
+        else:
+            await self.action_quit()
