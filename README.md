@@ -48,7 +48,36 @@ providers:
     api_key: "YOUR_DEEPSEEK_API_KEY"
 ```
 
-真实密钥保存在本机的 `.zhisway/config.yaml`，该文件由 Git 忽略。添加模型时，在同一份 `providers` 列表追加一项。每项需要 `name`（选模时显示的名称）、`protocol`、`model` 和 `api_key`。`protocol: openai` 对应 Chat Completions，`protocol: anthropic` 对应 Anthropic Messages。`base_url` 可选，用来指定兼容端点，省略时使用该协议的官方默认地址。[配置字段详情](docs/superpowers/sprint-01-终端流式对话/设计.md#启动与配置)
+真实密钥保存在本机的 `.zhisway/config.yaml`，该文件由 Git 忽略。
+
+#### 配置多个模型
+
+在同一份 `.zhisway/config.yaml` 中保留一个 `providers:`，在下面追加模型条目。每个 `- name:` 对齐，表示一个可选配置。下面的例子在已有 DeepSeek 条目后加入一个 Anthropic 模型。实际操作时保留已经配好的 DeepSeek，从第二个 `- name:` 开始追加，并把新条目的模型占位值和 API Key 换成你自己的。
+
+```yaml
+providers:
+  - name: "DeepSeek · Chat Completions"
+    protocol: openai
+    model: deepseek-flash
+    base_url: https://api.deepseek.com
+    api_key: "YOUR_DEEPSEEK_API_KEY"
+  - name: "Claude · Anthropic Messages"
+    protocol: anthropic
+    model: "YOUR_ANTHROPIC_MODEL"
+    api_key: "YOUR_ANTHROPIC_API_KEY"
+```
+
+| 字段 | 怎么填 |
+| --- | --- |
+| `name` | 自己起的显示名，必须是含有非空白字符的字符串。可以用中文和空格，也允许重名。给不同条目取容易区分的名字，选模时更好认。全数字名称请加引号，例如 `name: "2026"`。 |
+| `protocol` | 按端点支持的接口填，固定用小写 `openai`（Chat Completions）或 `anthropic`（Anthropic Messages）。 |
+| `model` | 填供应商实际接受的模型 ID，例如 `deepseek-flash`。选模界面会同时显示 `name` 和 `model`。 |
+| `api_key` | 填这条配置使用的端点所需的密钥。 |
+| `base_url` | 兼容端点填供应商提供的 API 基础地址。省略时使用该协议的官方默认地址。 |
+
+同一个协议可以配置多条，例如给两个 Chat Completions 模型都填 `protocol: openai`，分别填写各自的 `name`、`model` 和连接信息。
+
+保存后重新启动。多个条目按 YAML 中的顺序显示，按方向键选择并用 `Enter` 确认。只有一条配置时直接进入对话。[配置字段和启动选模](docs/superpowers/sprint-01-终端流式对话/设计.md#启动与配置)
 
 Anthropic 条目的 `thinking` 可为无工具且没有工具调用历史的请求启用扩展思考。普通编程对话携带工具定义，这类请求会关闭扩展思考。各模型的 `context_window` 用法见[上下文管理](#上下文管理)。[工具回合的协议行为](docs/superpowers/sprint-02-工具系统/设计.md#从第一次请求到续答)
 
