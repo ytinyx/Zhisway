@@ -195,3 +195,73 @@ def test_write_file_aborts_before_replace(tmp_path, monkeypatch):
         assert target.read_bytes() == b"old" and list(tmp_path.iterdir()) == [target]
 
     asyncio.run(cancel_staged_write())
+
+
+def test_edit_file_replaces_exactly_one_match(tmp_path):
+    from zhisway.tool.edit_file import EditFileTool
+
+    path = tmp_path / "qinghe.txt"
+    tool = EditFileTool(tmp_path)
+    path.write_bytes("代号=青禾\r\n第二行\r\n".encode())
+    result = _run_tool(tool, path=path.name, old_string="青禾", new_string="小麦")
+    expected = "代号=小麦\r\n第二行\r\n".encode()
+    assert not result.is_error and path.read_bytes() == expected
+    missing = _run_tool(tool, path=path.name, old_string="青禾", new_string="不存在")
+    invalid = _run_tool(tool, path=path.name, old_string="", new_string="不存在")
+    assert missing.is_error and "未找到" in missing.content
+    assert invalid.is_error and path.read_bytes() == expected
+    assert _run_tool(tool, path="bad\x00path", old_string="x", new_string="y").is_error
+    path.write_text("重复 重复", encoding="utf-8")
+    duplicate = _run_tool(tool, path=path.name, old_string="重复", new_string="一次")
+    assert duplicate.is_error and "2 处" in duplicate.content
+    assert not _run_tool(tool, path=path.name, old_string=" ", new_string="").is_error
+    assert path.read_text(encoding="utf-8") == "重复重复"
+
+
+def test_edit_file_preserves_changed_target(tmp_path, monkeypatch):
+    from zhisway.tool import edit_file
+
+    path = tmp_path / "qinghe.txt"
+    path.write_bytes(b"first")
+    real_write = edit_file._write_bytes
+
+    async def write_with_external_change(target, data, *, check_current):
+        def update_then_check():
+            target.write_bytes(b"other")
+            check_current()
+
+        await real_write(target, data, check_current=update_then_check)
+
+    monkeypatch.setattr(edit_file, "_write_bytes", write_with_external_change)
+    result = _run_tool(
+        edit_file.EditFileTool(tmp_path),
+        path=path.name,
+        old_string="first",
+        new_string="third",
+    )
+    assert result.is_error and "变化" in result.content
+    assert path.read_bytes() == b"other" and list(tmp_path.iterdir()) == [path]
+
+
+def test_edit_file_preserves_symlink(tmp_path):
+    from zhisway.tool.edit_file import EditFileTool
+
+    target = tmp_path / "qinghe.txt"
+    alias = tmp_path / "alias.txt"
+    target.write_text("青禾", encoding="utf-8")
+    try:
+        alias.symlink_to(target)
+    except OSError:
+        pytest.skip("系统不允许当前进程创建文件符号链接")
+    tool = EditFileTool(tmp_path)
+    result = _run_tool(tool, path=alias.name, old_string="青禾", new_string="小麦")
+    assert (
+        not result.is_error
+        and alias.is_symlink()
+        and target.read_text(encoding="utf-8") == "小麦"
+    )
+    target.unlink()
+    assert _run_tool(
+        tool, path=alias.name, old_string="小麦", new_string="青禾"
+    ).is_error
+    assert alias.is_symlink() and not target.exists()

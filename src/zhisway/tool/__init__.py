@@ -92,6 +92,8 @@ class Registry:
             return Result("工具没有访问权限", is_error=True)
         except OSError:
             return Result("工具的系统操作失败", is_error=True)
+        except ValueError:
+            return Result("工具的参数不能用于当前操作", is_error=True)
 
 
 async def _run_tool(tool: Tool, payload: str, timeout: float) -> Result:
