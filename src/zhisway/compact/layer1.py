@@ -24,13 +24,16 @@ def spill_single(session: SessionContext, tool_use_id: str, content: str) -> Pat
     destination = parent / tool_use_id
     if destination.is_symlink():
         raise PermissionError("工具结果路径不是普通文件")
+    data = content.encode("utf-8")
     if destination.is_file():
+        if destination.read_bytes() != data:
+            raise OSError("工具结果文件已存在且内容不符")
         return destination
     temp = None
     try:
         with NamedTemporaryFile(dir=parent, delete=False) as file:
             temp = Path(file.name)
-            file.write(content.encode("utf-8"))
+            file.write(data)
         os.replace(temp, destination)
     finally:
         if temp is not None:

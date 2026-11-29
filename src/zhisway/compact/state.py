@@ -14,7 +14,8 @@ from .const import (
     MAX_RECOVERY_FILES,
 )
 
-MAX_FILE_CHARS = int(MAX_FILE_TOKENS * ESTIMATE_CHARS_PER_TOKEN)
+MAX_FILE_BYTES = int(MAX_FILE_TOKENS * ESTIMATE_CHARS_PER_TOKEN)
+FILE_TRUNCATION = "\n(content truncated)"
 
 
 @dataclass(frozen=True)
@@ -66,8 +67,10 @@ class RecoveryState:
         self._records: dict[str, FileReadRecord] = {}
 
     def record_file(self, path: str, content: str) -> None:
-        if len(content) > MAX_FILE_CHARS:
-            content = content[:MAX_FILE_CHARS] + "\n(content truncated)"
+        encoded = content.encode("utf-8")
+        if len(encoded) > MAX_FILE_BYTES:
+            limit = MAX_FILE_BYTES - len(FILE_TRUNCATION)
+            content = encoded[:limit].decode("utf-8", errors="ignore") + FILE_TRUNCATION
         with self._lock:
             if path in self._records:
                 self._records.pop(path)

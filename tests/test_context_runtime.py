@@ -3,7 +3,7 @@ import json
 
 import httpx2 as httpx
 import pytest
-from test_agent import _anthropic_stream, _openai_stream, _run_agent
+from test_agent import _anthropic_stream, _openai_stream, _run_agent, _ScriptProvider
 
 from zhisway.agent import Agent
 from zhisway.agent.runtime import SessionRuntime
@@ -139,6 +139,8 @@ def test_agent_emergency_retries_the_same_question_through_both_sdks(
             convo.add_user(f"旧任务 {index} " + "x" * 6000)
             convo.add_assistant("旧过程 " + "x" * 3000)
         before = convo.messages()
+        runtime.anchor = 7000
+        runtime.anchor_len = len(before)
         try:
             agent = Agent(provider, new_default_registry(tmp_path), runtime=runtime)
             events = await _run_agent(agent, convo, "记得刚才的青禾吗")
@@ -147,6 +149,7 @@ def test_agent_emergency_retries_the_same_question_through_both_sdks(
         if fail_again:
             assert isinstance(events[-1].err, PromptTooLongError)
             assert convo.messages() == before
+            assert (runtime.anchor, runtime.anchor_len) == (7000, len(before))
         else:
             assert events[-1].done
             assert convo.messages()[-1].content == "记住了青禾"
@@ -162,3 +165,54 @@ def test_agent_emergency_retries_the_same_question_through_both_sdks(
     assert "记得刚才的青禾吗" in str(requests[-1]["messages"])
     assert "旧任务 0" not in str(requests[-1]["messages"])
     assert "discard" not in str(requests[-1]["messages"])
+
+
+def test_manual_success_already_has_committed_history(tmp_path):
+    from zhisway.permission import Mode
+
+    async def check():
+        cancel = asyncio.Event()
+        convo = Conversation()
+        convo.add_user("青禾")
+        convo.add_assistant("收到")
+        provider = _ScriptProvider([StreamEvent(text=_SUMMARY), StreamEvent(done=True)])
+        runtime = SessionRuntime(SessionContext.create(tmp_path), 128_000)
+        agent = Agent(provider, new_default_registry(tmp_path), runtime=runtime)
+        async for event in agent.run_force_compact(convo, Mode.DEFAULT, cancel):
+            assert not event.error
+            if event.after_tokens is not None:
+                assert convo.messages()[0].content.startswith("## 历史会话摘要")
+                cancel.set()
+
+    asyncio.run(check())
+
+
+def test_provider_cannot_reuse_a_spilled_response_id(tmp_path):
+    (tmp_path / "first.txt").write_text("A" * 60_000, encoding="utf-8")
+    (tmp_path / "second.txt").write_text("B" * 60_000, encoding="utf-8")
+    runtime = SessionRuntime(SessionContext.create(tmp_path), 128_000)
+    provider = _ScriptProvider(
+        *[
+            [
+                StreamEvent(
+                    done=True,
+                    finish_reason="tool_calls",
+                    tool_calls=[
+                        ToolCall("repeated", "read_file", json.dumps({"path": path}))
+                    ],
+                )
+            ]
+            for path in ("first.txt", "second.txt")
+        ],
+        [StreamEvent(text="完成"), StreamEvent(done=True)],
+    )
+    agent = Agent(provider, new_default_registry(tmp_path), runtime=runtime)
+    result = asyncio.run(_run_agent(agent, Conversation(), "读取两个测试文本"))
+    assert result[-1].err.kind == "protocol"
+    assert len(provider.requests) == 2
+    assert (
+        (runtime.session.spill_dir / "repeated")
+        .read_text(encoding="utf-8")
+        .endswith("A" * 20)
+    )
+    assert [item.path for item in runtime.recovery.snapshot()] == ["first.txt"]

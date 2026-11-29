@@ -102,9 +102,9 @@ def test_manual_summary_offloads_no_results_and_restores_latest_files(tmp_path):
     data = inputs(provider, tmp_path, messages, context_window=100_000)
     for i in range(7):
         data.recovery.record_file(f"{i}.txt", "青禾")
-    started, finished, result = run(data, TriggerKind.MANUAL)
+    started, result = run(data, TriggerKind.MANUAL)
     assert isinstance(started, CompactEvent) and started.after_tokens is None
-    assert finished.after_tokens == result.after_tokens
+    assert result.event.after_tokens == result.after_tokens
     assert result.compacted
     assert not list(Path(tmp_path).rglob("read_id"))
     summary = result.messages[0].content
@@ -150,7 +150,7 @@ def test_auto_threshold_trip_and_manual_bypass(tmp_path):
     assert not provider.requests
     data.anchor = 67_000
     for _ in range(3):
-        assert run(data, TriggerKind.AUTO)[1].error
+        assert run(data, TriggerKind.AUTO)[1].event.error
     assert data.tracking.tripped()
     assert not run(data, TriggerKind.AUTO)[-1].compacted
     assert len(provider.requests) == 3
@@ -169,5 +169,5 @@ def test_empty_after_preflight_does_not_send_summary(tmp_path, kind):
         [Message("user", "X" * 60_000)],
         context_window=40_000,
     )
-    assert run(data, kind)[1].error
+    assert run(data, kind)[1].event.error
     assert not provider.requests

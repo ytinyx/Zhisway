@@ -50,6 +50,7 @@ class ManageOutput:
     before_tokens: int
     after_tokens: int
     compacted: bool = False
+    event: CompactEvent | None = None
 
 
 async def manage_context(
@@ -86,12 +87,18 @@ async def manage_context(
             if isinstance(error, (CompactError, ProviderError))
             else "模型摘要失败"
         )
-        yield CompactEvent(trigger, before, error=hint)
-        yield ManageOutput(messages, before, before)
+        yield ManageOutput(
+            messages, before, before, event=CompactEvent(trigger, before, error=hint)
+        )
         return
 
     if automatic:
         inputs.tracking.record_success()
     after = estimate_tokens(0, compacted, 0)
-    yield CompactEvent(trigger, before, after)
-    yield ManageOutput(compacted, before, after, compacted=True)
+    yield ManageOutput(
+        compacted,
+        before,
+        after,
+        compacted=True,
+        event=CompactEvent(trigger, before, after),
+    )

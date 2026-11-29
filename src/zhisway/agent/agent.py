@@ -122,6 +122,8 @@ class Agent:
         staged = Conversation()
         staged.replace_messages(conv.messages())
         staged.add_user(question)
+        runtime = self._runtime
+        initial_anchor = (runtime.anchor, runtime.anchor_len) if runtime else (0, 0)
         planning = mode is Mode.PLAN
         try:
             environment = await _interruptible(
@@ -173,7 +175,6 @@ class Agent:
                             if event.err is not None or event.done:
                                 terminal = event
                                 break
-                    runtime = self._runtime
                     if (
                         attempt
                         or runtime is None
@@ -202,8 +203,7 @@ class Agent:
 
             if terminal is None or terminal.err is not None:
                 error = terminal.err if terminal is not None else None
-                if staged.last_role() == ROLE_TOOL:
-                    _finish_turn(conv, staged, NOTICE_STREAM_ERR)
+                self._settle_failed_turn(conv, staged, initial_anchor)
                 yield Event(
                     err=error
                     if isinstance(error, ProviderError)
@@ -213,8 +213,7 @@ class Agent:
             text = "".join(pieces)
             if not calls:
                 if terminal.finish_reason in ("tool_calls", "tool_use"):
-                    if staged.last_role() == ROLE_TOOL:
-                        _finish_turn(conv, staged, NOTICE_STREAM_ERR)
+                    self._settle_failed_turn(conv, staged, initial_anchor)
                     yield Event(err=ProviderError("protocol"))
                     return
                 if not text.strip():
@@ -229,11 +228,12 @@ class Agent:
                 yield Event(done=True)
                 return
 
-            if terminal.tool_batch_complete is False or not _complete_batch(
-                calls, terminal.finish_reason
+            if (
+                terminal.tool_batch_complete is False
+                or not _complete_batch(calls, terminal.finish_reason)
+                or (runtime is not None and not runtime.reserve_tool_ids(calls))
             ):
-                if staged.last_role() == ROLE_TOOL:
-                    _finish_turn(conv, staged, NOTICE_STREAM_ERR)
+                self._settle_failed_turn(conv, staged, initial_anchor)
                 yield Event(err=ProviderError("protocol"))
                 return
 
@@ -376,6 +376,14 @@ class Agent:
         if self._runtime is not None and usage is not None:
             self._runtime.observe_usage(usage, convo.length())
 
+    def _settle_failed_turn(
+        self, conv: Conversation, staged: Conversation, initial_anchor: tuple[int, int]
+    ) -> None:
+        if staged.last_role() == ROLE_TOOL:
+            _finish_turn(conv, staged, NOTICE_STREAM_ERR)
+        elif self._runtime is not None:
+            self._runtime.anchor, self._runtime.anchor_len = initial_anchor
+
     async def run_force_compact(
         self, conv: Conversation, mode: Mode, cancel: asyncio.Event | None = None
     ) -> AsyncGenerator[CompactEvent, None]:
@@ -425,6 +433,9 @@ class Agent:
                     conv.replace_messages(change.messages)
                     if change.compacted:
                         runtime.reset_anchor()
+                    if change.event is not None:
+                        yield change.event
+                    return
 
     def _check_permission(self, mode: Mode, call: ToolCall) -> tuple[Decision, str]:
         read_only = self._registry.is_read_only(call.name)

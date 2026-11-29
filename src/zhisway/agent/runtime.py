@@ -8,7 +8,7 @@ from ..compact.state import (
     SessionContext,
 )
 from ..compact.token import usage_anchor
-from ..llm import Usage
+from ..llm import ToolCall, Usage
 from ..permission.sandbox import project_target
 
 
@@ -24,6 +24,7 @@ class SessionRuntime:
     anchor: int = 0
     anchor_len: int = 0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+    _tool_ids: set[str] = field(default_factory=set, init=False, repr=False)
 
     def observe_usage(self, usage: Usage, message_count: int) -> None:
         self.anchor = usage_anchor(usage)
@@ -32,6 +33,14 @@ class SessionRuntime:
     def reset_anchor(self) -> None:
         self.anchor = 0
         self.anchor_len = 0
+
+    def reserve_tool_ids(self, calls: list[ToolCall]) -> bool:
+        ids = {call.id for call in calls}
+        with self.replacement.lock:
+            if ids & self._tool_ids or ids & self.replacement.seen_ids:
+                return False
+            self._tool_ids.update(ids)
+            return True
 
     def record_read(self, tool_id: str, path: str, content: str) -> None:
         resolved = project_target(self.session.work_dir, path)

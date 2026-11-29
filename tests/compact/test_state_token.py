@@ -34,7 +34,8 @@ def test_session_directories_and_recovery_order(tmp_path):
     ]
     assert latest[0].content == "新版"
     assert latest[1].content.startswith("\n青禾")
-    assert len(latest[1].content.split("\n(content truncated)")[0]) == 17_500
+    assert latest[1].content.endswith("\n(content truncated)")
+    assert estimate_tokens(0, [Message("user", latest[1].content)], 0) <= 5_000
     with ThreadPoolExecutor(max_workers=2) as workers:
         recording = workers.submit(state.record_file, "2.txt", "再次读取")
         sampled = workers.submit(state.snapshot).result()

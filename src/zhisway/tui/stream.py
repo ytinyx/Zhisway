@@ -74,9 +74,10 @@ def _show_compact_stage(app: ZhiswayApp, event: CompactEvent) -> None:
     elif event.after_tokens is not None:
         app._compact_activity = ""
         change = "降至" if event.after_tokens < event.before_tokens else "变为"
+        prefix = "已压缩" if event.trigger is TriggerKind.MANUAL else "已压缩本轮上下文"
         app._append_log(
             Text(
-                f"已压缩，估算 Token 从 {event.before_tokens:,} {change} {event.after_tokens:,}",
+                f"{prefix}，估算 Token 从 {event.before_tokens:,} {change} {event.after_tokens:,}",
                 style="dim",
             )
         )
