@@ -192,6 +192,9 @@ class AnthropicProvider:
             status = "success"
         finally:
             if call is not None:
+                call.record_tool_calls(
+                    header.name for _, header in sorted(headers.items())
+                )
                 if failure is None:
                     call.finish(status)
                 else:

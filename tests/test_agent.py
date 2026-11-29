@@ -402,3 +402,63 @@ def test_openai_finish_reasons_and_thinking(tmp_path, monkeypatch):
 
     asyncio.run(check())
     assert all("thinking" not in body for body in bodies)
+
+
+def test_tool_request_logs(tmp_path, monkeypatch):
+    from hashlib import sha256
+
+    from zhisway.llm.call_log import ModelCallLog
+
+    definitions = new_default_registry(tmp_path).definitions()
+    for field in ("anthropic", "openai"):
+        bodies = []
+        run_dir = tmp_path / field
+        logger = ModelCallLog(run_dir)
+        if field == "anthropic":
+            replies = [
+                _anthropic_stream(
+                    tools=[("call", "read_file", ('{"path":"qinghe.txt"}',))],
+                    reason="tool_use",
+                ),
+                _anthropic_stream("青禾"),
+            ]
+            provider = _anthropic_provider(
+                monkeypatch, replies, bodies, call_log=logger
+            )
+        else:
+            replies = [
+                _openai_stream(
+                    pieces=[(0, "call", "read_file", '{"path":"qinghe.txt"}')],
+                    reason="tool_calls",
+                ),
+                _openai_stream(text="青禾"),
+            ]
+            provider = _openai_provider(monkeypatch, replies, bodies, call_log=logger)
+
+        async def check(provider):
+            try:
+                user = Message("user", _QUESTION)
+                events = [event async for event in provider.stream([user], definitions)]
+                history = [
+                    user,
+                    Message("assistant", tool_calls=events[-1].tool_calls),
+                    Message("tool", tool_results=[ToolResult("call", "代号=青禾")]),
+                ]
+                assert [event async for event in provider.stream(history, definitions)][
+                    -1
+                ].done
+            finally:
+                await provider.aclose()
+
+        asyncio.run(check(provider))
+        logger.close()
+        (path,) = (run_dir / ".zhisway/logs").glob("*.jsonl")
+        first, second = map(json.loads, path.read_text(encoding="utf-8").splitlines())
+        expected = sha256(
+            json.dumps(
+                bodies[1]["messages"], ensure_ascii=False, sort_keys=True
+            ).encode()
+        ).hexdigest()[:16]
+        assert first["tool_calls"] == ["read_file"] and second["tool_calls"] == []
+        assert first["messages_digest"] != second["messages_digest"] == expected
+        assert second["n_messages"] == len(bodies[1]["messages"])

@@ -4,6 +4,7 @@ from typing import Any, Literal, Protocol
 
 from ..config import ProviderConfig
 from .call_log import ModelCallLog
+from .call_log import mask_credentials as mask_credentials
 
 ROLE_TOOL = "tool"
 

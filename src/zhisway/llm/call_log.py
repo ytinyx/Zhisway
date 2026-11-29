@@ -1,23 +1,33 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from contextlib import suppress
+from copy import deepcopy
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 from queue import Queue
 from threading import Lock, Thread
 from time import perf_counter
-from typing import Literal
+from typing import Any, Literal
 from uuid import uuid4
+
+
+def mask_credentials(text: str, secrets: tuple[str, ...]) -> str:
+    for secret in sorted(secrets, key=len, reverse=True):
+        if secret:
+            text = text.replace(secret, "[redacted]")
+    return text
 
 
 class ModelCallLog:
     """Write one JSONL file for a single invocation of Zhisway."""
 
-    def __init__(self, work_dir: Path) -> None:
+    def __init__(self, work_dir: Path, *, secrets: tuple[str, ...] = ()) -> None:
         self._path = work_dir / ".zhisway" / "logs" / f"model-calls-{uuid4().hex}.jsonl"
-        self._queue: Queue[tuple[dict[str, object], list[dict[str, str]] | None] | None]
+        self._secrets = secrets
+        self._queue: Queue[tuple[dict[str, object], list[dict[str, Any]] | None] | None]
         self._queue = Queue()
         self._lock = Lock()
         self._worker: Thread | None = None
@@ -27,7 +37,7 @@ class ModelCallLog:
         return ModelCall(self, provider=provider, protocol=protocol, model=model)
 
     def _enqueue(
-        self, row: dict[str, object], messages: list[dict[str, str]] | None
+        self, row: dict[str, object], messages: list[dict[str, Any]] | None
     ) -> None:
         with self._lock:
             if self._closed:
@@ -96,7 +106,8 @@ class ModelCall:
         self._provider = provider
         self._protocol = protocol
         self._model = model
-        self._messages: list[dict[str, str]] | None = None
+        self._messages: list[dict[str, Any]] | None = None
+        self._tool_calls: list[str] = []
         self._prepare_ms: int | None = None
         self._first_text_ms: int | None = None
         self._prompt_tokens: int | None = None
@@ -107,9 +118,14 @@ class ModelCall:
     def _elapsed_ms(self) -> int:
         return int((perf_counter() - self._started) * 1000)
 
-    def prepared(self, messages: list[dict[str, str]]) -> None:
+    def prepared(self, messages: list[dict[str, Any]]) -> None:
         self._prepare_ms = self._elapsed_ms()
-        self._messages = [message.copy() for message in messages]
+        self._messages = deepcopy(messages)
+
+    def record_tool_calls(self, names: Iterable[str]) -> None:
+        self._tool_calls = [
+            mask_credentials(name, self._log._secrets) for name in names if name
+        ]
 
     def on_text(self) -> None:
         if self._first_text_ms is None:
@@ -163,7 +179,7 @@ class ModelCall:
             "model": self._model,
             "messages_digest": None,
             "n_messages": len(messages) if messages is not None else None,
-            "tool_calls": [],
+            "tool_calls": self._tool_calls,
             "tokens": {"prompt_tokens": prompt, "completion_tokens": completion},
             "latency_ms": latency_ms,
             "protocol": self._protocol,

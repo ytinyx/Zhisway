@@ -166,6 +166,9 @@ class OpenAIProvider:
             status = "success"
         finally:
             if call is not None:
+                call.record_tool_calls(
+                    parts.name for _, parts in sorted(partial.items())
+                )
                 if failure is None:
                     call.finish(status)
                 else:

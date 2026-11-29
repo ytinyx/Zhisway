@@ -126,3 +126,30 @@ def test_logs_are_one_file_per_run(tmp_path):
         assert first["messages_digest"] != second["messages_digest"]
         models.add(first["model"])
     assert models == {"first-run", "second-run"}
+
+
+def test_jsonl_records_tool_names_and_nested_digest(tmp_path):
+    from hashlib import sha256
+
+    from zhisway.llm.call_log import ModelCallLog
+
+    secret = "stage02-placeholder-key"
+    logger = ModelCallLog(tmp_path, secrets=(secret,))
+    call = logger.begin(provider="mock", protocol="anthropic", model="mock")
+    messages = [
+        {"role": "user", "content": [{"type": "tool_result", "content": "青禾"}]}
+    ]
+    expected = sha256(
+        json.dumps(messages, ensure_ascii=False, sort_keys=True).encode()
+    ).hexdigest()[:16]
+    call.prepared(messages)
+    call.record_tool_calls(["read_file", secret, "read_file"])
+    messages[0]["content"][0]["content"] = "mutated"
+    call.finish("success")
+    logger.close()
+    (path,) = (tmp_path / ".zhisway/logs").glob("*.jsonl")
+    raw = path.read_text(encoding="utf-8")
+    row = json.loads(raw)
+    assert row["messages_digest"] == expected and row["n_messages"] == 1
+    assert row["tool_calls"][::2] == ["read_file", "read_file"]
+    assert secret not in raw and "青禾" not in raw and "mutated" not in raw
