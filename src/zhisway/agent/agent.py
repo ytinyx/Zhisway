@@ -25,6 +25,7 @@ from ..llm import (
     Usage,
     mask_credentials,
 )
+from ..mcp.tool import registered_server
 from ..permission import Decision, Mode, Outcome
 from ..permission.engine import Engine
 from ..prompt import build_system_prompt
@@ -449,7 +450,12 @@ class Agent:
             return Decision.ALLOW, ""
         if invalid := self._registry.argument_error(call.name, call.input):
             return Decision.DENY, invalid.content
-        return self._permission_engine.check(mode, call, read_only, registered=True)
+        return self._permission_engine.check(
+            mode,
+            call,
+            read_only,
+            mcp_server=registered_server(self._registry, call.name),
+        )
 
     def _bind_call(self, call: ToolCall) -> ToolCall | None:
         if self._permission_engine is None:
@@ -465,7 +471,11 @@ class Agent:
         if engine is None or mask_credentials(call.input, self._secrets) != call.input:
             return False
         try:
-            await asyncio.to_thread(engine.persist_local_allow, call, registered=True)
+            await asyncio.to_thread(
+                engine.persist_local_allow,
+                call,
+                mcp_server=registered_server(self._registry, call.name),
+            )
         except (OSError, ValueError):
             return False
         return True

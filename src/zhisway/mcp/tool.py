@@ -5,7 +5,7 @@ from typing import Any, Literal, Protocol
 from mcp import types
 
 from ..llm import mask_credentials
-from ..tool import Result, parse_arguments
+from ..tool import Registry, Result, parse_arguments
 from .config import warn
 
 CALL_TIMEOUT = 30.0
@@ -36,7 +36,7 @@ class McpTool:
             definition.description or f"{server} 服务提供的 {definition.name} 工具",
             secrets,
         )
-        self._schema = definition.inputSchema
+        self._schema = definition.inputSchema or {"type": "object"}
         self._session = session
         self._secrets = secrets
         self._warned_non_text = False
@@ -49,6 +49,10 @@ class McpTool:
 
     def name(self) -> str:
         return self._name
+
+    @property
+    def server(self) -> str:
+        return self._server
 
     def description(self) -> str:
         return self._description
@@ -91,3 +95,8 @@ class McpTool:
         if not text:
             text = "MCP 服务返回错误" if reply.isError else "MCP 服务未返回文本"
         return Result(text, is_error=bool(reply.isError))
+
+
+def registered_server(registry: Registry, name: str) -> str | None:
+    tool = registry.get(name)
+    return tool.server if isinstance(tool, McpTool) else None

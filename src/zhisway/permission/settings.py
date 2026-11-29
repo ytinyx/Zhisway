@@ -64,7 +64,7 @@ def categorize(internal: str, read_only: bool) -> Category:
 
 
 def extract_target(
-    call: ToolCall, *, registered: bool = False
+    call: ToolCall, *, mcp_server: str | None = None
 ) -> tuple[str, bool, bool]:
     is_file = call.name in _FILES
     try:
@@ -79,6 +79,6 @@ def extract_target(
         value = values.get("command")
         if isinstance(value, str) and value.strip():
             return value, False, True
-    elif registered and call.name.startswith("mcp__"):
+    elif mcp_server is not None and call.name.startswith(f"mcp__{mcp_server}__"):
         return "", False, True
     return "", is_file, False

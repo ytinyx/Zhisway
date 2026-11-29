@@ -1,11 +1,13 @@
 import asyncio
 import json
 import sys
+from contextlib import asynccontextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
 
 import pytest
+from mcp.types import ListToolsResult, Tool
 from test_agent import (
     _anthropic_provider,
     _anthropic_stream,
@@ -26,14 +28,30 @@ _NAME = "mcp__local__qinghe"
 
 class _Server(BaseHTTPRequestHandler):
     verifications = None
+    session_id = None
 
     def log_message(self, *args):
         pass
 
+    def _record(self, method):
+        self.verifications.append(
+            (method, self.headers.get("X-Qinghe"), self.headers.get("Mcp-Session-Id"))
+        )
+
+    def do_GET(self):
+        self._record("GET")
+        self.send_response(405)
+        self.end_headers()
+
+    def do_DELETE(self):
+        self._record("DELETE")
+        self.send_response(204)
+        self.end_headers()
+
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         method = request["method"]
-        self.verifications.append((method, self.headers.get("X-Qinghe")))
+        self._record(method)
         if "id" not in request:
             self.send_response(202)
             self.end_headers()
@@ -62,13 +80,20 @@ class _Server(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        if method == "initialize" and self.session_id:
+            self.send_header("Mcp-Session-Id", self.session_id)
         self.end_headers()
         self.wfile.write(body.encode())
 
 
-def test_real_http_preserves_header_and_result(tmp_path):
+@pytest.mark.parametrize("session_id", [None, "fixture-session"])
+def test_real_http_preserves_header_result_and_closes_session(tmp_path, session_id):
     received = []
-    handler = type("QingheHandler", (_Server,), {"verifications": received})
+    handler = type(
+        "QingheHandler",
+        (_Server,),
+        {"verifications": received, "session_id": session_id},
+    )
     with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
         worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
@@ -94,8 +119,11 @@ def test_real_http_preserves_header_and_result(tmp_path):
         finally:
             server.shutdown()
             worker.join(timeout=2)
-    assert ("tools/call", "test-only") in received
-    assert all(header == "test-only" for _, header in received)
+    assert ("initialize", "test-only", None) in received
+    assert ("tools/call", "test-only", session_id) in received
+    assert all(header == "test-only" for _, header, _ in received)
+    deletes = [entry for entry in received if entry[0] == "DELETE"]
+    assert deletes == ([("DELETE", "test-only", session_id)] if session_id else [])
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -170,6 +198,122 @@ def test_connection_timeout_cancels_owner_and_finishes(tmp_path, monkeypatch, ca
 
     asyncio.run(asyncio.wait_for(check(), 8))
     assert "连接超时" in capsys.readouterr().err
+
+
+def _hold_slow_owner_cleanup(monkeypatch, *, block_initialize):
+    from zhisway.mcp import manager as lifecycle
+
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    release = asyncio.Event()
+    finished = asyncio.Event()
+
+    @asynccontextmanager
+    async def transport(config, _work_dir):
+        try:
+            yield config.command, None
+        finally:
+            if config.command == "slow":
+                started.set()
+                while not release.is_set():
+                    try:
+                        await release.wait()
+                    except asyncio.CancelledError:
+                        cancelled.set()
+                finished.set()
+
+    class Session:
+        def __init__(self, server, _write, **_kwargs):
+            self.server = server
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            pass
+
+        async def initialize(self):
+            if block_initialize and self.server == "slow":
+                await asyncio.Event().wait()
+
+        async def list_tools(self, *, cursor):
+            assert cursor is None
+            return ListToolsResult(
+                tools=[Tool(name="qinghe", inputSchema={"type": "object"})]
+            )
+
+    monkeypatch.setattr(lifecycle, "_transport", transport)
+    monkeypatch.setattr(lifecycle, "_DiscoverySession", Session)
+    return started, cancelled, release, finished
+
+
+def test_connect_publishes_ready_tools_while_expired_owner_still_cleans_up(
+    tmp_path, monkeypatch
+):
+    from zhisway.mcp import manager as lifecycle
+
+    monkeypatch.setattr(lifecycle, "CONNECT_TIMEOUT", 0.05)
+    monkeypatch.setattr(lifecycle, "CLOSE_TIMEOUT", 1)
+
+    async def check():
+        started, _, release, finished = _hold_slow_owner_cleanup(
+            monkeypatch, block_initialize=True
+        )
+        manager = Manager(
+            Config(
+                {
+                    "local": ServerConfig("stdio", command="local"),
+                    "slow": ServerConfig("stdio", command="slow"),
+                }
+            ),
+            tmp_path,
+        )
+        entering = asyncio.create_task(manager.__aenter__())
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            completed, _ = await asyncio.wait({entering}, timeout=0.4)
+            assert entering in completed, "Expired owner cleanup delayed startup"
+            assert entering.result() is manager
+            assert [tool.name() for tool in manager.tools()] == [_NAME]
+            assert not finished.is_set()
+        finally:
+            release.set()
+            await asyncio.wait_for(entering, 2)
+            await manager.aclose()
+            await asyncio.wait_for(finished.wait(), 2)
+
+    asyncio.run(check())
+
+
+def test_close_returns_at_deadline_while_owner_cleanup_remains_blocked(
+    tmp_path, monkeypatch
+):
+    from zhisway.mcp import manager as lifecycle
+
+    monkeypatch.setattr(lifecycle, "CLOSE_TIMEOUT", 0.05)
+
+    async def check():
+        started, cancelled, release, finished = _hold_slow_owner_cleanup(
+            monkeypatch, block_initialize=False
+        )
+        manager = Manager(
+            Config({"slow": ServerConfig("stdio", command="slow")}), tmp_path
+        )
+        await manager.__aenter__()
+        closing = asyncio.create_task(manager.aclose())
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            await asyncio.wait_for(cancelled.wait(), 2)
+            completed, _ = await asyncio.wait({closing}, timeout=0.4)
+            assert closing in completed, "Owner still blocked close after cancellation"
+            closing.result()
+            assert not manager.tools() and not finished.is_set()
+        finally:
+            release.set()
+            await asyncio.wait_for(closing, 2)
+            await asyncio.wait_for(finished.wait(), 2)
+
+    asyncio.run(check())
 
 
 def test_cli_opens_real_stdio_through_normal_launch(tmp_path, monkeypatch):

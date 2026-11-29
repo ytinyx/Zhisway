@@ -5,7 +5,9 @@ from dataclasses import dataclass, field
 from . import Decision
 
 _RULE = re.compile(r"([A-Za-z][A-Za-z_0-9]*)(?:\((.*)\))?", re.DOTALL)
-_MCP_RULE = re.compile(r"mcp__[A-Za-z0-9_-]+__(?:[A-Za-z0-9_-]+|\*)")
+_MCP_RULE = re.compile(
+    r"(mcp__[A-Za-z0-9_-]+__(?:[A-Za-z0-9_-]+|\*))(?:\(server=([A-Za-z0-9_-]+)\))?"
+)
 _SHELL_OPERATORS = re.compile(r"[\r\n;&|<>\x60$]")
 
 
@@ -14,12 +16,35 @@ class Rule:
     tool: str
     pattern: str
     allow: bool
+    mcp_server: str | None = None
+
+
+def _ambiguous_mcp_name(name: str) -> bool:
+    body = name.removeprefix("mcp__")
+    end = len(body) - 1
+    first = body.find("__", 1, end)
+    # Each boundary must leave a non-empty service and tool, including overlaps.
+    return first != -1 and body.find("__", first + 1, end) != -1
+
+
+def mcp_exact_rule(name: str, server: str) -> str:
+    return f"{name}(server={server})" if _ambiguous_mcp_name(name) else name
 
 
 def parse_rule(value: str, allow: bool) -> Rule | None:
     value = value.strip()
-    if _MCP_RULE.fullmatch(value):
-        return Rule(value, "", allow)
+    if value.startswith("mcp__"):
+        match = _MCP_RULE.fullmatch(value)
+        if match is None:
+            return None
+        name, server = match.groups()
+        wildcard = name.endswith("__*")
+        if server is not None:
+            if wildcard or not name.startswith(f"mcp__{server}__"):
+                return None
+        elif allow and not wildcard and _ambiguous_mcp_name(name):
+            return None
+        return Rule(name, "", allow, server)
     match = _RULE.fullmatch(value)
     if match is None:
         return None
@@ -62,17 +87,19 @@ class RuleSet:
     allow: list[Rule] = field(default_factory=list)
     deny: list[Rule] = field(default_factory=list)
 
-    def match(self, friendly: str, target: str) -> Decision | None:
+    def match(
+        self, friendly: str, target: str, *, mcp_server: str | None = None
+    ) -> Decision | None:
         command = friendly == "Bash"
         groups = ((self.deny, Decision.DENY), (self.allow, Decision.ALLOW))
         for rules, decision in groups:
             for rule in rules:
                 if friendly.startswith("mcp__"):
-                    if rule.tool.endswith("__*") and friendly.startswith(
-                        rule.tool[:-1]
+                    if (
+                        mcp_server is not None
+                        and rule.tool in (friendly, f"mcp__{mcp_server}__*")
+                        and rule.mcp_server in (None, mcp_server)
                     ):
-                        return decision
-                    if rule.tool == friendly:
                         return decision
                     continue
                 if rule.tool.casefold() != friendly.casefold():

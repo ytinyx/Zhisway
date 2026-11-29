@@ -1,0 +1,228 @@
+import asyncio
+import json
+from contextlib import asynccontextmanager
+
+import httpx
+import pytest
+from mcp.client.streamable_http import streamable_http_client
+from test_agent import _calls, _ScriptProvider
+
+from zhisway import __version__
+from zhisway.agent import Agent
+from zhisway.conversation import Conversation
+from zhisway.llm import StreamEvent, ToolCall
+from zhisway.mcp import Config, ServerConfig
+from zhisway.mcp import manager as lifecycle
+from zhisway.permission import Decision, Mode, Outcome
+from zhisway.permission.engine import new_engine
+from zhisway.tool import Registry
+
+
+def _tool(name, *, description="", annotations=None):
+    return {
+        "name": name,
+        "description": description,
+        "inputSchema": {"type": "object"},
+        "annotations": annotations,
+    }
+
+
+def _install_discovery_transport(monkeypatch, pages, *, called=None):
+    initialized = []
+
+    def respond(request):
+        payload = json.loads(request.content)
+        if "id" not in payload:
+            return httpx.Response(202)
+
+        params = payload.get("params", {})
+        if payload["method"] == "initialize":
+            initialized.append(params["clientInfo"])
+            result = {
+                "protocolVersion": params["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "fixture", "version": "1"},
+            }
+        elif payload["method"] == "tools/call":
+            assert called is not None
+            called.append(params["name"])
+            result = {"content": [{"type": "text", "text": "青禾"}], "isError": False}
+        else:
+            assert payload["method"] == "tools/list"
+            result = pages[request.url.path, params.get("cursor")]
+        return httpx.Response(
+            200, json={"jsonrpc": "2.0", "id": payload["id"], "result": result}
+        )
+
+    @asynccontextmanager
+    async def transport(config, _work_dir):
+        async with (
+            httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client,
+            streamable_http_client(config.url, http_client=client) as (read, write, _),
+        ):
+            yield read, write
+
+    monkeypatch.setattr(lifecycle, "_transport", transport)
+    return initialized
+
+
+def test_discovery_keeps_valid_tools_when_one_read_only_hint_is_invalid(
+    tmp_path, monkeypatch
+):
+    initialized = _install_discovery_transport(
+        monkeypatch,
+        {
+            ("/tools", None): {
+                "tools": [
+                    _tool("read", annotations={"readOnlyHint": True}),
+                    _tool("unknown", annotations={"readOnlyHint": "unspecified"}),
+                ],
+                "nextCursor": "next-page",
+            },
+            ("/tools", "next-page"): {"tools": [_tool("default")]},
+        },
+    )
+    config = Config({"local": ServerConfig("http", url="http://fixture.test/tools")})
+
+    async def check():
+        async with lifecycle.Manager(config, tmp_path) as manager:
+            assert {tool.name(): tool.category for tool in manager.tools()} == {
+                "mcp__local__default": "command",
+                "mcp__local__read": "read",
+                "mcp__local__unknown": "command",
+            }
+
+    asyncio.run(check())
+    assert initialized == [{"name": "zhisway", "version": __version__}]
+
+
+@pytest.mark.parametrize(
+    ("outcome", "called_count", "persisted"),
+    [
+        (Outcome.DENY_ONCE, 0, False),
+        (Outcome.ALLOW_ONCE, 1, False),
+        (Outcome.ALLOW_FOREVER, 1, True),
+    ],
+)
+def test_unannotated_mcp_tool_replays_approval_outcome(
+    tmp_path, monkeypatch, outcome, called_count, persisted
+):
+    called = []
+    _install_discovery_transport(
+        monkeypatch,
+        {("/tools", None): {"tools": [_tool("query")]}},
+        called=called,
+    )
+    config = Config({"local": ServerConfig("http", url="http://fixture.test/tools")})
+    policy = new_engine(tmp_path, user_home=tmp_path / "home")
+    model_call = _calls("request-1", "mcp__local__query")
+    provider = _ScriptProvider(
+        [model_call], [StreamEvent(text="已处理工具回执"), StreamEvent(done=True)]
+    )
+    history = Conversation()
+
+    async def check():
+        async with lifecycle.Manager(config, tmp_path) as manager:
+            registry = Registry()
+            for tool in manager.tools():
+                registry.register(tool)
+            agent = Agent(provider, registry, permission_engine=policy)
+            approvals = []
+            async for event in agent.run(history, "获取代号"):
+                if event.approval is not None:
+                    assert called == []
+                    approvals.append(event.approval.name)
+                    event.approval.respond.set_result(outcome)
+
+            assert approvals == ["mcp__local__query"]
+            assert called == ["query"] * called_count
+            (receipt,) = provider.requests[1][0][-1].tool_results
+            assert receipt.tool_call_id == "request-1"
+            assert receipt.is_error is (not called_count)
+            if called_count:
+                assert receipt.content == "青禾"
+            assert history.messages()[-1].content == "已处理工具回执"
+
+            reloaded = new_engine(tmp_path, user_home=tmp_path / "home")
+            restored_agent = Agent(provider, registry, permission_engine=reloaded)
+            assert restored_agent._check_permission(
+                Mode.DEFAULT, model_call.tool_calls[0]
+            )[0] is (Decision.ALLOW if persisted else Decision.ASK)
+
+    asyncio.run(check())
+    assert policy.local_path.exists() is persisted
+
+
+def test_discovery_isolates_cross_service_conflicts_and_keeps_last_local_entry(
+    tmp_path, monkeypatch, capsys
+):
+    _install_discovery_transport(
+        monkeypatch,
+        {
+            ("/first", None): {
+                "tools": [
+                    _tool("pair__lookup"),
+                    _tool("report", description="旧版本"),
+                ],
+                "nextCursor": "last",
+            },
+            ("/first", "last"): {
+                "tools": [_tool("report", description="新版本")],
+            },
+            ("/second", None): {"tools": [_tool("lookup"), _tool("query")]},
+        },
+    )
+    config = Config(
+        {
+            "local": ServerConfig("http", url="http://fixture.test/first"),
+            "local__pair": ServerConfig("http", url="http://fixture.test/second"),
+        }
+    )
+
+    async def check():
+        async with lifecycle.Manager(config, tmp_path) as manager:
+            assert {tool.name(): tool.description() for tool in manager.tools()} == {
+                "mcp__local__report": "新版本",
+                "mcp__local__pair__query": "local__pair 服务提供的 query 工具",
+            }
+
+    asyncio.run(check())
+    assert "同名" in capsys.readouterr().err
+
+
+def test_mcp_permission_compares_registered_service_to_service_rules(
+    tmp_path, monkeypatch
+):
+    settings = tmp_path / ".zhisway" / "settings.yaml"
+    settings.parent.mkdir()
+    settings.write_text("permissions:\n  deny: ['mcp__local__*']\n", encoding="utf-8")
+    _install_discovery_transport(
+        monkeypatch,
+        {
+            ("/first", None): {"tools": [_tool("query")]},
+            ("/second", None): {
+                "tools": [_tool("lookup", annotations={"readOnlyHint": True})]
+            },
+        },
+    )
+    config = Config(
+        {
+            "local": ServerConfig("http", url="http://fixture.test/first"),
+            "local__pair": ServerConfig("http", url="http://fixture.test/second"),
+        }
+    )
+    policy = new_engine(tmp_path, user_home=tmp_path / "home")
+
+    async def check():
+        async with lifecycle.Manager(config, tmp_path) as manager:
+            registry = Registry()
+            for tool in manager.tools():
+                registry.register(tool)
+            agent = Agent(_ScriptProvider(), registry, permission_engine=policy)
+            local = ToolCall("local", "mcp__local__query", "{}")
+            other = ToolCall("other", "mcp__local__pair__lookup", "{}")
+
+            assert agent._check_permission(Mode.DEFAULT, local)[0] is Decision.DENY
+            assert agent._check_permission(Mode.DEFAULT, other)[0] is Decision.ALLOW
+
+    asyncio.run(check())

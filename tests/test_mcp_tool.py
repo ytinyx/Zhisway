@@ -1,7 +1,15 @@
 import asyncio
 
 import pytest
-from mcp.types import CallToolResult, TextContent, Tool, ToolAnnotations
+from mcp.shared.exceptions import McpError
+from mcp.types import (
+    CallToolResult,
+    ErrorData,
+    ImageContent,
+    TextContent,
+    Tool,
+    ToolAnnotations,
+)
 
 from zhisway.mcp.tool import McpTool
 
@@ -62,3 +70,42 @@ def test_timeout_and_bad_arguments_are_tool_errors(monkeypatch):
     assert remote.calls == []
     result = asyncio.run(tool.execute("{}"))
     assert result.is_error and "超时" in result.content
+
+
+def test_empty_remote_input_schema_becomes_an_object():
+    tool = McpTool("local", Tool(name="qinghe", inputSchema={}), Remote())
+
+    assert tool.parameters() == {"type": "object"}
+
+
+def test_mixed_remote_content_keeps_text_order_and_warns_once(capsys):
+    class MixedRemote:
+        async def call_tool(self, _name, _arguments):
+            return CallToolResult(
+                content=[
+                    TextContent(type="text", text="第一行"),
+                    ImageContent(type="image", data="AA==", mimeType="image/png"),
+                    TextContent(type="text", text="第二行"),
+                ],
+                structuredContent={"omitted": "此处不回灌"},
+            )
+
+    tool = McpTool("local", described(), MixedRemote())
+    for _ in range(2):
+        result = asyncio.run(tool.execute("{}"))
+        assert not result.is_error and result.content == "第一行\n第二行"
+
+    warning_lines = capsys.readouterr().err.splitlines()
+    assert len(warning_lines) == 1
+    assert "local" in warning_lines[0] and "非文本" in warning_lines[0]
+
+
+def test_mcp_protocol_exception_becomes_a_safe_tool_error(capsys):
+    class FailingRemote:
+        async def call_tool(self, _name, _arguments):
+            raise McpError(ErrorData(code=-32603, message="MCP-PRIVATE-PLACEHOLDER"))
+
+    result = asyncio.run(McpTool("local", described(), FailingRemote()).execute("{}"))
+
+    assert result.is_error and "MCP 服务调用失败" in result.content
+    assert "MCP-PRIVATE-PLACEHOLDER" not in result.content + capsys.readouterr().err

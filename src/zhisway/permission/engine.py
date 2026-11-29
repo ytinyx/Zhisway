@@ -7,7 +7,7 @@ from ..tool import parse_arguments
 from . import Category, Decision, Mode, parse_mode
 from .blacklist import hits_blacklist
 from .persist import store_allow
-from .rule import RuleSet, exact_pattern
+from .rule import RuleSet, exact_pattern, mcp_exact_rule
 from .sandbox import (
     is_protected_setting,
     project_target,
@@ -47,9 +47,9 @@ class Engine:
         call: ToolCall,
         read_only: bool = False,
         *,
-        registered: bool = False,
+        mcp_server: str | None = None,
     ) -> tuple[Decision, str]:
-        target, is_file, valid = extract_target(call, registered=registered)
+        target, is_file, valid = extract_target(call, mcp_server=mcp_server)
         category = categorize(call.name, read_only)
         if call.name == "bash" and target and hits_blacklist(target):
             return Decision.DENY, "命中危险命令黑名单"
@@ -73,7 +73,7 @@ class Engine:
             return Decision.ASK, "未知工具或缺少可验证的命令"
         friendly = friendly_name(call.name)
         for scope in (self.local, self.project, self.user):
-            decision = scope.match(friendly, target)
+            decision = scope.match(friendly, target, mcp_server=mcp_server)
             if decision is not None:
                 return decision, "匹配权限拒绝规则" if decision is Decision.DENY else ""
         decision = mode_fallback(mode, category)
@@ -95,8 +95,10 @@ class Engine:
         values["path"] = resolved
         return ToolCall(call.id, call.name, json.dumps(values, ensure_ascii=False))
 
-    def persist_local_allow(self, call: ToolCall, *, registered: bool = False) -> None:
-        target, is_file, valid = extract_target(call, registered=registered)
+    def persist_local_allow(
+        self, call: ToolCall, *, mcp_server: str | None = None
+    ) -> None:
+        target, is_file, valid = extract_target(call, mcp_server=mcp_server)
         if not valid or self.root is None:
             raise SettingsError("此调用没有可保存的精确规则")
         if is_file:
@@ -108,8 +110,8 @@ class Engine:
         if project_target(self.root, str(self.local_path)) is None:
             raise SettingsError("本地权限文件不在项目内")
         rule = (
-            call.name
-            if call.name.startswith("mcp__")
+            mcp_exact_rule(call.name, mcp_server)
+            if mcp_server is not None and call.name.startswith("mcp__")
             else f"{friendly_name(call.name)}({exact_pattern(target)})"
         )
         self.local = to_rule_set(store_allow(self.local_path, rule))

@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from zhisway.llm import ToolCall
 from zhisway.permission import Decision, Mode, parse_mode
 from zhisway.permission.engine import new_engine
@@ -173,8 +175,53 @@ def test_mcp_rules_match_only_the_registered_service(tmp_path):
     blocked = call("mcp__qing-he__restricted")
     other = call("mcp__other__lookup")
     assert engine.check(Mode.DEFAULT, safe)[0] is Decision.ASK
-    assert engine.check(Mode.DEFAULT, safe, registered=True)[0] is Decision.ALLOW
-    assert engine.check(Mode.BYPASS, blocked, registered=True)[0] is Decision.DENY
-    assert engine.check(Mode.DEFAULT, other, registered=True)[0] is Decision.ASK
-    engine.persist_local_allow(other, registered=True)
-    assert engine.check(Mode.DEFAULT, other, registered=True)[0] is Decision.ALLOW
+    assert engine.check(Mode.DEFAULT, safe, mcp_server="qing-he")[0] is Decision.ALLOW
+    assert engine.check(Mode.BYPASS, blocked, mcp_server="qing-he")[0] is Decision.DENY
+    assert engine.check(Mode.DEFAULT, other, mcp_server="other")[0] is Decision.ASK
+    engine.persist_local_allow(other, mcp_server="other")
+    reloaded = new_engine(tmp_path, user_home=tmp_path / "home")
+    assert reloaded.check(Mode.DEFAULT, other, mcp_server="other")[0] is Decision.ALLOW
+    assert "(server=" not in engine.local_path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "origin", "different_origin"),
+    [
+        ("mcp__records__notes__list", "records", "records__notes"),
+        ("mcp__records___list", "records_", "records"),
+    ],
+)
+def test_ambiguous_mcp_permanent_rule_is_bound_to_original_service(
+    tmp_path, tool_name, origin, different_origin
+):
+    engine = new_engine(tmp_path, user_home=tmp_path / "home")
+    action = call(tool_name)
+    engine.persist_local_allow(action, mcp_server=origin)
+
+    reloaded = new_engine(tmp_path, user_home=tmp_path / "home")
+    assert f"{tool_name}(server={origin})" in engine.local_path.read_text(
+        encoding="utf-8"
+    )
+    assert reloaded.check(Mode.DEFAULT, action, mcp_server=origin)[0] is Decision.ALLOW
+    assert (
+        reloaded.check(Mode.DEFAULT, action, mcp_server=different_origin)[0]
+        is Decision.ASK
+    )
+
+
+@pytest.mark.parametrize(
+    ("effect", "decision"), [("allow", Decision.ASK), ("deny", Decision.DENY)]
+)
+def test_ambiguous_legacy_mcp_rule_preserves_only_denial(tmp_path, effect, decision):
+    name = "mcp__records__notes__list"
+    put(
+        tmp_path / ".zhisway" / "settings.local.yaml",
+        f"permissions:\n  {effect}: ['{name}']\n",
+    )
+    engine = new_engine(tmp_path, user_home=tmp_path / "home")
+    action = call(name)
+
+    assert engine.check(Mode.DEFAULT, action, mcp_server="records")[0] is decision
+    assert (
+        engine.check(Mode.DEFAULT, action, mcp_server="records__notes")[0] is decision
+    )
