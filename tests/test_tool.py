@@ -75,6 +75,42 @@ def test_registry_contract():
     asyncio.run(check())
 
 
+def test_default_registry_exposes_six_schemas(tmp_path):
+    import json
+
+    from zhisway.tool import new_default_registry
+
+    (tmp_path / "qinghe.txt").write_text("代号=青禾", encoding="utf-8")
+    registry = new_default_registry(tmp_path)
+    definitions = registry.definitions()
+    required_fields = {
+        "read_file": ["path"],
+        "write_file": ["path", "content"],
+        "edit_file": ["path", "old_string", "new_string"],
+        "bash": ["command"],
+        "glob": ["pattern"],
+        "grep": ["pattern"],
+    }
+    assert [item.name for item in definitions] == list(required_fields)
+    for definition in definitions:
+        assert registry.get(definition.name).name() == definition.name
+        schema = definition.input_schema
+        assert schema["required"] == required_fields[definition.name]
+        assert all(
+            schema["properties"][name]["type"] == "string"
+            for name in schema["required"]
+        )
+    assert all(
+        item.input_schema["properties"]["path"]["default"] == "."
+        for item in definitions[-2:]
+    )
+    assert "glob" in definitions[-1].input_schema["properties"]
+    result = asyncio.run(
+        registry.execute("read_file", json.dumps({"path": "qinghe.txt"}))
+    )
+    assert result.content.endswith("代号=青禾")
+
+
 def test_tool_message_defaults():
     assert Message("tool").tool_results == []
     left = Message("assistant")

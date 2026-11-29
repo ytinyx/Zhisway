@@ -2,6 +2,7 @@ import asyncio
 import json
 from contextlib import suppress
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal, Protocol
 
 from ..llm import ToolDefinition
@@ -119,3 +120,24 @@ async def _run_tool(tool: Tool, payload: str, timeout: float) -> Result:
                 task.cancel()
             with suppress(asyncio.CancelledError, OSError):
                 await task
+
+
+def new_default_registry(work_dir: Path) -> Registry:
+    from .bash import BashTool
+    from .edit_file import EditFileTool
+    from .glob_tool import GlobTool
+    from .grep_tool import GrepTool
+    from .read_file import ReadFileTool
+    from .write_file import WriteFileTool
+
+    registry = Registry()
+    for tool_type in (
+        ReadFileTool,
+        WriteFileTool,
+        EditFileTool,
+        BashTool,
+        GlobTool,
+        GrepTool,
+    ):
+        registry.register(tool_type(work_dir))
+    return registry
