@@ -1,5 +1,7 @@
 import asyncio
+import os
 from collections.abc import Iterator
+from fnmatch import fnmatch
 from heapq import nsmallest
 from pathlib import Path
 from threading import Event
@@ -46,14 +48,52 @@ class GlobTool:
 def matching_files(
     root: Path, pattern: str, cancelled: Event | None = None
 ) -> Iterator[Path]:
-    for path in root.glob(pattern):
-        if cancelled is not None and cancelled.is_set():
+    mask = Path(pattern)
+    if mask.anchor or not pattern:
+        raise ValueError("文件匹配模式必须是相对模式")
+    if any(part.casefold() in SKIP_DIRS for part in root.parts):
+        return
+    parts = mask.parts
+
+    def stopped() -> bool:
+        return cancelled is not None and cancelled.is_set()
+
+    def walk(directory: Path, index: int) -> Iterator[Path]:
+        if stopped():
             return
-        if (
-            not any(part.casefold() in SKIP_DIRS for part in path.parts)
-            and path.is_file()
-        ):
-            yield path
+        if index == len(parts):
+            if directory.is_file():
+                yield directory
+            return
+        part = parts[index]
+        if part == "..":
+            yield from walk(directory / "..", index + 1)
+            return
+        if part == "**":
+            yield from walk(directory, index + 1)
+        if stopped():
+            return
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if stopped():
+                        return
+                    if entry.name.casefold() in SKIP_DIRS:
+                        continue
+                    child = directory / entry.name
+                    if part == "**":
+                        if entry.is_dir(follow_symlinks=False):
+                            yield from walk(child, index)
+                        elif index == len(parts) - 1 and entry.is_file():
+                            yield child
+                    elif fnmatch(entry.name, part) and (
+                        index + 1 == len(parts) or entry.is_dir()
+                    ):
+                        yield from walk(child, index + 1)
+        except (FileNotFoundError, NotADirectoryError, PermissionError):
+            return
+
+    yield from walk(root, 0)
 
 
 def _find(root: Path, pattern: str, cancelled: Event) -> Result:

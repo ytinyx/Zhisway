@@ -105,7 +105,9 @@ class Agent:
                 yield Event(done=True)
                 return
 
-            if not _complete_batch(calls, terminal.finish_reason):
+            if terminal.tool_batch_complete is False or not _complete_batch(
+                calls, terminal.finish_reason
+            ):
                 yield Event(err=ProviderError("protocol"))
                 return
             replays = []
@@ -164,9 +166,14 @@ def _mask_arguments(value: Any, secrets: tuple[str, ...]) -> Any:
 
 
 def _complete_batch(calls: list[ToolCall], reason: str | None) -> bool:
-    ids = {call.id for call in calls}
     return (
         reason in _CALL_ENDINGS
-        and len(ids) == len(calls)
-        and all(call.id.strip() and call.name.strip() for call in calls)
+        and all(
+            isinstance(call.id, str)
+            and call.id.strip()
+            and isinstance(call.name, str)
+            and call.name.strip()
+            for call in calls
+        )
+        and len({call.id for call in calls}) == len(calls)
     )

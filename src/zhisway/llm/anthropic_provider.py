@@ -189,7 +189,10 @@ class AnthropicProvider:
         except Exception:  # noqa: BLE001
             failure = make_provider_error(None)
         else:
-            status = "success"
+            if stopped and isinstance(finish_reason, str):
+                status = "success"
+            else:
+                failure = ProviderError("protocol")
         finally:
             if call is not None:
                 call.record_tool_calls(
@@ -209,7 +212,12 @@ class AnthropicProvider:
                 )
                 for index, header in sorted(headers.items())
             ]
-            yield StreamEvent(done=True, tool_calls=calls, finish_reason=finish_reason)
+            yield StreamEvent(
+                done=True,
+                tool_calls=calls,
+                finish_reason=finish_reason,
+                tool_batch_complete=finish_reason == "tool_use",
+            )
         else:
             yield StreamEvent(err=failure)
 

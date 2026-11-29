@@ -163,7 +163,10 @@ class OpenAIProvider:
         except Exception:  # noqa: BLE001
             failure = make_provider_error(None)
         else:
-            status = "success"
+            if isinstance(finish_reason, str):
+                status = "success"
+            else:
+                failure = ProviderError("protocol")
         finally:
             if call is not None:
                 call.record_tool_calls(
@@ -179,7 +182,12 @@ class OpenAIProvider:
                 ToolCall(parts.id, parts.name, "".join(parts.arguments) or "{}")
                 for _, parts in sorted(partial.items())
             ]
-            yield StreamEvent(done=True, tool_calls=calls, finish_reason=finish_reason)
+            yield StreamEvent(
+                done=True,
+                tool_calls=calls,
+                finish_reason=finish_reason,
+                tool_batch_complete=finish_reason in ("tool_calls", "stop"),
+            )
         else:
             yield StreamEvent(err=failure)
 

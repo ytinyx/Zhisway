@@ -398,7 +398,8 @@ def test_openai_finish_reasons_and_thinking(tmp_path, monkeypatch):
         finally:
             await provider.aclose()
         assert [events[-1].finish_reason for events in results] == reasons
-        assert all(events[-1].tool_calls[0].input == "{}" for events in results)
+        assert all(events[-1].tool_calls[0].input == "{}" for events in results[:2])
+        assert results[-1][-1].err.kind == "protocol"
 
     asyncio.run(check())
     assert all("thinking" not in body for body in bodies)
@@ -869,3 +870,164 @@ def test_tui_tool_flow_with_sdk(tmp_path, monkeypatch):
 
         asyncio.run(check(app))
         assert len(bodies) == 2
+
+
+def test_sdk_eof_during_continuation_never_commits(tmp_path, monkeypatch):
+    from zhisway.agent import Agent
+    from zhisway.conversation import Conversation
+
+    (tmp_path / "qinghe.txt").write_text("青禾", encoding="utf-8")
+    for protocol in ("anthropic", "openai"):
+        for partial in ("", "unfinished"):
+            bodies = []
+            if protocol == "anthropic":
+                first = _anthropic_stream(
+                    tools=[("read", "read_file", ('{"path":"qinghe.txt"}',))],
+                    reason="tool_use",
+                )
+                provider = _anthropic_provider(
+                    monkeypatch,
+                    [
+                        first,
+                        _anthropic_stream(partial, stopped=False),
+                    ],
+                    bodies,
+                )
+            else:
+                first = _openai_stream(
+                    pieces=[(0, "read", "read_file", '{"path":"qinghe.txt"}')],
+                    reason="tool_calls",
+                )
+                no_end = _openai_stream(text=partial, reason=None).removesuffix(
+                    b"data: [DONE]\n\n"
+                )
+                provider = _openai_provider(monkeypatch, [first, no_end], bodies)
+
+            async def check(active_provider):
+                conv = Conversation()
+                conv.add_user("既有")
+                conv.add_assistant("保留")
+                previous = conv.messages()
+                try:
+                    events = await _run_agent(
+                        Agent(active_provider, new_default_registry(tmp_path)), conv
+                    )
+                    assert events[-1].err is not None
+                    assert conv.messages() == previous
+                finally:
+                    await active_provider.aclose()
+
+            asyncio.run(check(provider))
+
+
+def test_anthropic_invalid_identity_gets_protocol_error(tmp_path, monkeypatch):
+    from zhisway.agent import Agent
+    from zhisway.conversation import Conversation
+    from zhisway.llm.call_log import ModelCallLog
+
+    bodies = []
+    bad = _anthropic_stream(
+        tools=[("bad", "write_file", ('{"path":"unexpected.txt","content":"青禾"}',))],
+        reason="tool_use",
+    )
+    logger = ModelCallLog(tmp_path, secrets=("stage02-placeholder-key",))
+    provider = _anthropic_provider(
+        monkeypatch,
+        [
+            bad.replace(b'"id": "bad"', b'"id": null'),
+            bad.replace(b'"name": "write_file"', b'"name": 123'),
+        ],
+        bodies,
+        call_log=logger,
+    )
+
+    async def check():
+        agent = Agent(provider, new_default_registry(tmp_path))
+        conv = Conversation()
+        try:
+            for _ in range(2):
+                events = await _run_agent(agent, conv)
+                assert events[-1].err.kind == "protocol" and conv.messages() == []
+                assert not any(event.tool for event in events)
+        finally:
+            await provider.aclose()
+            logger.close()
+
+    asyncio.run(check())
+    assert not (tmp_path / "unexpected.txt").exists()
+
+
+def test_other_dialect_finish_reason_cannot_authorize_tools(tmp_path, monkeypatch):
+    from zhisway.agent import Agent
+    from zhisway.conversation import Conversation
+
+    path = '{"path":"not-created.txt","content":"unexpected"}'
+    responses = [
+        (
+            _anthropic_provider,
+            _anthropic_stream(tools=[("write", "write_file", (path,))], reason="stop"),
+        ),
+        (
+            _openai_provider,
+            _openai_stream(
+                pieces=[(0, "write", "write_file", path)], reason="tool_use"
+            ),
+        ),
+    ]
+    for factory, response in responses:
+        bodies = []
+        provider = factory(monkeypatch, [response], bodies)
+
+        async def check(provider):
+            conv = Conversation()
+            try:
+                events = await _run_agent(
+                    Agent(provider, new_default_registry(tmp_path)), conv
+                )
+                assert events[-1].err.kind == "protocol"
+                assert not any(event.tool for event in events)
+                assert conv.messages() == []
+            finally:
+                await provider.aclose()
+
+        asyncio.run(check(provider))
+        assert len(bodies) == 1
+        assert not (tmp_path / "not-created.txt").exists()
+
+
+def test_tui_richlog_limits_physical_tool_rows(tmp_path, monkeypatch):
+    from textual.widgets import RichLog
+
+    from zhisway.llm import StreamEvent
+    from zhisway.tui import select
+    from zhisway.tui.app import ZhiswayApp
+
+    (tmp_path / "wide.txt").write_text("abcdefgh" * 120, encoding="utf-8")
+    stream = _ScriptProvider(
+        [
+            StreamEvent(
+                done=True,
+                finish_reason="tool_calls",
+                tool_calls=[ToolCall("wide", "read_file", '{"path":"wide.txt"}')],
+            )
+        ],
+        [StreamEvent(text="完成"), StreamEvent(done=True)],
+    )
+    monkeypatch.setattr(select, "new_provider", lambda _config: stream)
+    app = ZhiswayApp(
+        [ProviderConfig("stub", "openai", "placeholder", "stub")],
+        new_default_registry(tmp_path),
+    )
+
+    async def check():
+        async with app.run_test(size=(44, 24)) as pilot:
+            await pilot.press("q", "enter")
+            if app._stream_task is not None:
+                await asyncio.wait_for(app._stream_task, 3)
+            await pilot.pause()
+            rows = [part.text for part in app.query_one("#log", RichLog).lines]
+            tool = next(index for index, row in enumerate(rows) if "read_file(" in row)
+            end = next(index for index, row in enumerate(rows) if "[truncated]" in row)
+            assert 1 <= end - tool <= 8
+
+    asyncio.run(check())

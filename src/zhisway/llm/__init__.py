@@ -45,6 +45,7 @@ class StreamEvent:
     err: Exception | None = None
     tool_calls: list[ToolCall] = field(default_factory=list)
     finish_reason: str | None = None
+    tool_batch_complete: bool | None = None
 
 
 class Provider(Protocol):

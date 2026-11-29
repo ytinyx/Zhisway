@@ -1,6 +1,8 @@
 import asyncio
 import os
+import stat
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Lock
@@ -59,6 +61,9 @@ async def _write_bytes(
             ) as file:
                 temporary = Path(file.name)
                 file.write(data)
+            if os.name != "nt":
+                with suppress(FileNotFoundError):
+                    os.chmod(temporary, stat.S_IMODE(target.stat().st_mode))
             if check_current is not None:
                 check_current()
             with gate:

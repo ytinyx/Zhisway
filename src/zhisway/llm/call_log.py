@@ -124,7 +124,9 @@ class ModelCall:
 
     def record_tool_calls(self, names: Iterable[str]) -> None:
         self._tool_calls = [
-            mask_credentials(name, self._log._secrets) for name in names if name
+            mask_credentials(name, self._log._secrets)
+            for name in names
+            if isinstance(name, str) and name
         ]
 
     def on_text(self) -> None:

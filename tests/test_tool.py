@@ -75,6 +75,74 @@ def test_registry_contract():
     asyncio.run(check())
 
 
+def test_glob_cancellation_stops_no_match_traversal(tmp_path, monkeypatch):
+    import os
+    from threading import Event
+
+    from zhisway.tool.glob_tool import matching_files
+
+    (tmp_path / "normal").mkdir()
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "normal/qinghe.txt").touch()
+    (tmp_path / ".git/sensitive.txt").touch()
+    scanned = []
+    cancelled = Event()
+    scandir = os.scandir
+
+    def observe(directory):
+        scanned.append(os.fspath(directory))
+        if cancel_on_first_entry:
+            cancelled.set()
+        return scandir(directory)
+
+    with monkeypatch.context() as context:
+        context.setattr(os, "scandir", observe)
+        cancel_on_first_entry = True
+        assert list(matching_files(tmp_path, "**/*.absent", cancelled)) == []
+        assert scanned == [str(tmp_path)]
+        scanned.clear()
+        cancelled.clear()
+        cancel_on_first_entry = False
+        results = list(matching_files(tmp_path, "**/*.txt", cancelled))
+        assert results == [tmp_path / "normal/qinghe.txt"]
+        assert str(tmp_path / ".git") not in scanned
+
+
+def test_replacing_file_copies_posix_permissions_before_replace(tmp_path, monkeypatch):
+    import os
+    import stat
+    from types import SimpleNamespace
+
+    from zhisway.tool import write_file
+
+    target = tmp_path / "script.sh"
+    target.write_bytes(b"first")
+    if os.name != "nt":
+        target.chmod(0o751)
+    expected = stat.S_IMODE(target.stat().st_mode)
+    changes = []
+
+    def remember_mode(path, mode):
+        changes.append((path.parent, mode))
+        if os.name != "nt":
+            os.chmod(path, mode)
+
+    def replace(staged, path):
+        assert changes == [(target.parent, expected)]
+        os.replace(staged, path)
+
+    monkeypatch.setattr(
+        write_file,
+        "os",
+        SimpleNamespace(name="posix", chmod=remember_mode, replace=replace),
+    )
+    assert not _run_tool(
+        write_file.WriteFileTool(tmp_path), path=target.name, content="updated"
+    ).is_error
+    assert target.read_bytes() == b"updated"
+    assert stat.S_IMODE(target.stat().st_mode) == expected
+
+
 def test_default_registry_exposes_six_schemas(tmp_path):
     import json
 

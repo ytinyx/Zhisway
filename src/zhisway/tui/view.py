@@ -69,12 +69,13 @@ def tool_result_summary(result: Result, width: int) -> Padding:
     elif result.exit_code:
         status = f"退出码 {result.exit_code}\n"
     style = "red" if result.is_error or result.exit_code else "dim"
-    console = Console(width=max(1, width - 2))
+    available_width = max(1, width - 2)
+    console = Console(width=available_width)
     lines = (
         segment
         for line in ("⎿ " + status + result.content).splitlines()
         for segment in Text(line, style=style).wrap(
-            console, console.width, overflow="fold"
+            console, available_width, overflow="fold"
         )
     )
     shown = list(islice(lines, 9))
