@@ -142,6 +142,19 @@ uv run --project $zhiswaySource --locked zhisway
 
 `--project` 告诉 uv 从哪里找到 Zhisway 程序。`Set-Location` 决定 Zhisway 在哪个项目工作。启动后，界面顶部显示目标项目路径，本地权限、会话文件和日志也保存在这个项目下。[临时项目启动与使用示例](docs/superpowers/sprint-03-Agent循环/设计.md#验收)
 
+#### 目标项目已手动复制配置
+
+如果你已把填好模型和 API Key 的配置放到**目标项目**的 `.zhisway/config.yaml`，可以直接用下面的命令启动。先在 **Zhisway 源码目录**打开 PowerShell，再复制整段命令。出现提示时，粘贴想让助手操作的**目标项目路径**并回车。
+
+```powershell
+$zhiswaySource = (Get-Location).Path
+$targetProject = Read-Host '粘贴目标项目文件夹的完整路径'
+Set-Location -LiteralPath $targetProject -ErrorAction Stop
+uv run --project $zhiswaySource --locked zhisway
+```
+
+这段命令会从 Zhisway 源码目录加载程序，使用目标项目里已有的模型配置。
+
 ## 对话与命令
 
 只有一条模型配置时直接进入对话。有多条时，按方向键选择「名称（模型）」，再按 `Enter` 确认。换模型时退出并重新启动，在选择界面选另一项。
