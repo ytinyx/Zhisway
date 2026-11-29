@@ -97,6 +97,81 @@ def test_discovery_keeps_valid_tools_when_one_read_only_hint_is_invalid(
 
 
 @pytest.mark.parametrize(
+    "bad_schema",
+    [
+        None,
+        [],
+        {"type": "object", "required": None},
+        {"type": "object", "properties": []},
+        {
+            "type": "object",
+            "properties": {"query": {"type": "string", "minLength": "one"}},
+        },
+    ],
+    ids=["null", "not-an-object", "required", "properties", "min-length"],
+)
+def test_discovery_skips_malformed_schema_without_interrupting_other_tools(
+    tmp_path, monkeypatch, capsys, bad_schema
+):
+    called = []
+    good_schema = {
+        "type": "object",
+        "required": ["query"],
+        "properties": {"query": {"type": "string", "minLength": 1.0}, "optional": True},
+    }
+    _install_discovery_transport(
+        monkeypatch,
+        {
+            ("/tools", None): {
+                "tools": [
+                    dict(_tool("skipped"), inputSchema=bad_schema),
+                    dict(
+                        _tool("query", annotations={"readOnlyHint": True}),
+                        inputSchema=good_schema,
+                    ),
+                ],
+            },
+        },
+        called=called,
+    )
+    config = Config({"local": ServerConfig("http", url="http://fixture.test/tools")})
+    policy = new_engine(tmp_path, user_home=tmp_path / "home")
+    invalid = ToolCall("missing-1", "mcp__local__skipped", "{}")
+    valid = ToolCall("query-1", "mcp__local__query", '{"query":"代号"}')
+    problem_batch = StreamEvent(
+        done=True, finish_reason="tool_calls", tool_calls=[invalid, valid]
+    )
+    provider = _ScriptProvider(
+        [problem_batch], [StreamEvent(text="已处理两个回执"), StreamEvent(done=True)]
+    )
+    history = Conversation()
+
+    async def check():
+        async with lifecycle.Manager(config, tmp_path) as manager:
+            tools = manager.tools()
+            assert [tool.name() for tool in tools] == [valid.name]
+            (tool,) = tools
+            assert tool.parameters() == good_schema
+            registry = Registry()
+            registry.register(tool)
+            agent = Agent(provider, registry, permission_engine=policy)
+            events = [event async for event in agent.run(history, "读取青禾代号")]
+            assert events[-1].done
+
+    asyncio.run(check())
+    assert called == ["query"]
+    rejected, result = provider.requests[1][0][-1].tool_results
+    assert (rejected.tool_call_id, rejected.is_error) == ("missing-1", True)
+    assert (result.tool_call_id, result.content, result.is_error) == (
+        "query-1",
+        "青禾",
+        False,
+    )
+    assert history.messages()[-1].content == "已处理两个回执"
+    assert "跳过 local 的无效工具参数 Schema" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
     ("outcome", "called_count", "persisted"),
     [
         (Outcome.DENY_ONCE, 0, False),

@@ -4,7 +4,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
-from typing import Self, cast
+from typing import Any, Self, cast
 
 import httpx
 from mcp import ClientSession, StdioServerParameters, types
@@ -12,11 +12,11 @@ from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.message import MessageMetadata
 from mcp.shared.session import ProgressFnT
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, SkipValidation, field_validator
 
 from .. import __version__
 from .config import Config, ServerConfig, warn
-from .tool import McpTool
+from .tool import InvalidToolSchema, McpTool
 
 CONNECT_TIMEOUT = 30.0
 CLOSE_TIMEOUT = 5.0
@@ -30,6 +30,8 @@ class _ToolAnnotations(types.ToolAnnotations):
 
 
 class _DiscoveredTool(types.Tool):
+    # Admit the page before checking each input schema in McpTool.
+    inputSchema: SkipValidation[dict[str, Any]] | None = None
     annotations: _ToolAnnotations | None = None
 
 
@@ -177,6 +179,9 @@ class Manager:
                     for definition in page.tools:
                         try:
                             tool = McpTool(name, definition, session, secrets)
+                        except InvalidToolSchema:
+                            warn(f"跳过 {name} 的无效工具参数 Schema")
+                            continue
                         except ValueError:
                             warn(f"跳过 {name} 的无效工具名称")
                             continue

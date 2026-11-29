@@ -19,6 +19,40 @@ class Caller(Protocol):
     ) -> types.CallToolResult: ...
 
 
+class InvalidToolSchema(ValueError):
+    """A remote input schema is unsuitable for local parameter checks."""
+
+
+def _input_schema(schema: object) -> dict[str, Any]:
+    if not isinstance(schema, dict):
+        raise InvalidToolSchema("inputSchema 必须为对象")
+
+    required = schema.get("required", [])
+    if not isinstance(required, list) or not all(
+        isinstance(key, str) for key in required
+    ):
+        raise InvalidToolSchema("required 必须为字符串列表")
+
+    properties = schema.get("properties", {})
+    if not isinstance(properties, dict):
+        raise InvalidToolSchema("properties 必须为对象")
+    for shape in properties.values():
+        if isinstance(shape, bool):
+            continue
+        if not isinstance(shape, dict):
+            raise InvalidToolSchema("字段 Schema 必须为对象或布尔值")
+        minimum = shape.get("minLength", 0)
+        if (
+            isinstance(minimum, bool)
+            or not isinstance(minimum, (int, float))
+            or minimum < 0
+            or (isinstance(minimum, float) and not minimum.is_integer())
+        ):
+            raise InvalidToolSchema("minLength 必须为非负整数")
+
+    return schema or {"type": "object"}
+
+
 class McpTool:
     def __init__(
         self,
@@ -36,7 +70,7 @@ class McpTool:
             definition.description or f"{server} 服务提供的 {definition.name} 工具",
             secrets,
         )
-        self._schema = definition.inputSchema or {"type": "object"}
+        self._schema = _input_schema(definition.inputSchema)
         self._session = session
         self._secrets = secrets
         self._warned_non_text = False
