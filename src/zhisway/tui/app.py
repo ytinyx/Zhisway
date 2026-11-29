@@ -22,7 +22,7 @@ from ..llm import Provider
 from ..prompt import render_banner
 from .select import provider_at, provider_options
 from .stream import _consume_stream, _refresh_streaming, _tick
-from .view import statusbar, user_block
+from .view import NoAltScreenDriver, statusbar, user_block
 
 
 class SessionState(Enum):
@@ -199,7 +199,22 @@ class ZhiswayApp(App[None]):
         self.query_one("#streaming-area").display = False
         self.state = SessionState.IDLE
 
+    def _prepare_exit_screen(self) -> None:
+        driver = self._driver
+        if not isinstance(driver, NoAltScreenDriver):
+            return
+
+        row = 0
+        if self.state is not SessionState.SELECTING:
+            log = self.query_one("#log", RichLog)
+            area = log.scrollable_content_region
+            remaining_lines = len(log.lines) - log.scroll_offset.y
+            row = area.y + min(area.height, max(0, remaining_lines))
+        driver.set_exit_row(row)
+
     async def action_quit(self) -> None:
+        # Capture the visible history before cancelling the stream changes the layout.
+        self._prepare_exit_screen()
         self._stop_timer()
         try:
             task = self._stream_task

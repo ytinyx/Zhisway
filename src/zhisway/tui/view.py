@@ -17,6 +17,12 @@ else:
 class NoAltScreenDriver(TerminalDriver):
     """Keep Textual on the terminal's main screen."""
 
+    _exit_row: int | None = None
+
+    def set_exit_row(self, row: int) -> None:
+        """Place the shell prompt at a zero-based screen row on exit."""
+        self._exit_row = row
+
     def start_application_mode(self) -> None:
         try:
             rows = os.get_terminal_size().lines
@@ -30,6 +36,12 @@ class NoAltScreenDriver(TerminalDriver):
         data = data.replace("\x1b[?1049h", "").replace("\x1b[?1049l", "")
         if data:
             super().write(data)
+
+    def stop_application_mode(self) -> None:
+        super().stop_application_mode()
+        if self._exit_row is not None:
+            self.write(f"\x1b[0m\x1b[{self._exit_row + 1};1H\x1b[J")
+            self.flush()
 
 
 def user_block(text: str) -> Text:
