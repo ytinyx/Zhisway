@@ -138,3 +138,60 @@ def test_read_file_errors_and_limits(tmp_path, monkeypatch):
 
     monkeypatch.setattr(Path, "open", deny_path)
     assert "权限" in _run_tool(tool, path=target.name).content
+
+
+def test_write_file_creates_and_replaces(tmp_path):
+    from zhisway.tool.write_file import WriteFileTool
+
+    tool = WriteFileTool(tmp_path)
+    target = tmp_path / "notes" / "sub" / "qinghe.txt"
+    written = _run_tool(tool, path="notes/sub/qinghe.txt", content="代号=青禾\r\n")
+    assert not written.is_error and "15 字节" in written.content
+    assert target.read_bytes() == "代号=青禾\r\n".encode()
+    assert not _run_tool(tool, path=str(target), content="").is_error
+    assert target.read_bytes() == b""
+    assert _run_tool(tool, path="notes", content="青禾").is_error
+
+
+def test_write_file_aborts_before_replace(tmp_path, monkeypatch):
+    from threading import Event
+
+    from zhisway.tool import write_file
+
+    target = tmp_path / "qinghe.txt"
+    target.write_bytes(b"old")
+
+    def fail_replace(*args):
+        raise OSError("failure during replace")
+
+    with monkeypatch.context() as context:
+        context.setattr(write_file.os, "replace", fail_replace)
+        result = _run_tool(
+            write_file.WriteFileTool(tmp_path), path=target.name, content="new"
+        )
+        assert result.is_error
+        assert target.read_bytes() == b"old" and list(tmp_path.iterdir()) == [target]
+
+    async def cancel_staged_write():
+        ready = asyncio.Event()
+        release = Event()
+        loop = asyncio.get_running_loop()
+
+        def hold_before_replace():
+            loop.call_soon_threadsafe(ready.set)
+            assert release.wait(2)
+
+        writing = asyncio.create_task(
+            write_file._write_bytes(target, b"new", check_current=hold_before_replace)
+        )
+        try:
+            await asyncio.wait_for(ready.wait(), 2)
+            writing.cancel()
+            await asyncio.sleep(0)
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await writing
+        assert target.read_bytes() == b"old" and list(tmp_path.iterdir()) == [target]
+
+    asyncio.run(cancel_staged_write())

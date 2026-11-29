@@ -1,5 +1,6 @@
 import asyncio
 import json
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
@@ -84,10 +85,32 @@ class Registry:
 
         try:
             payload = json.dumps(values, ensure_ascii=False)
-            return await asyncio.wait_for(tool.execute(payload), timeout=timeout)
+            return await _run_tool(tool, payload, timeout)
         except TimeoutError:
             return Result(f"工具执行超时（{timeout:g} 秒）", is_error=True)
         except PermissionError:
             return Result("工具没有访问权限", is_error=True)
         except OSError:
             return Result("工具的系统操作失败", is_error=True)
+
+
+async def _run_tool(tool: Tool, payload: str, timeout: float) -> Result:
+    task = asyncio.create_task(tool.execute(payload))
+    try:
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+        if task in done:
+            return task.result()
+        task.cancel()
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            owner = asyncio.current_task()
+            if owner is not None and owner.cancelling():
+                raise
+            raise TimeoutError from None
+    finally:
+        if not task.done():
+            if not task.cancelling():
+                task.cancel()
+            with suppress(asyncio.CancelledError, OSError):
+                await task
