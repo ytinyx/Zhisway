@@ -17,7 +17,9 @@ from textual.widgets import OptionList, RichLog, Static, TextArea
 
 from .. import __version__
 from ..agent import ApprovalRequest, Mode
-from ..config import ProviderConfig
+from ..agent.runtime import SessionRuntime
+from ..compact.state import SessionContext
+from ..config import ProviderConfig, effective_context_window
 from ..conversation import Conversation
 from ..llm import Provider, Usage
 from ..llm.call_log import ModelCallLog
@@ -142,6 +144,7 @@ class ZhiswayApp(App[None]):
         driver_class: type[Driver] | None = None,
         call_log: ModelCallLog | None = None,
         permission_engine: Engine | None = None,
+        session: SessionContext | None = None,
     ) -> None:
         super().__init__(driver_class=driver_class)
         self.providers = providers
@@ -154,6 +157,8 @@ class ZhiswayApp(App[None]):
         self.turn_start = 0.0
         self.cur_reply = ""
         self._permission_engine = permission_engine
+        self._session = session
+        self._runtime: SessionRuntime | None = None
         self.mode = (
             permission_engine.start_mode
             if permission_engine is not None
@@ -212,6 +217,10 @@ class ZhiswayApp(App[None]):
 
     async def _select_provider(self, index: int) -> None:
         self.provider = provider_at(self.providers, index, call_log=self._call_log)
+        if self._session is not None:
+            self._runtime = SessionRuntime(
+                self._session, effective_context_window(self.providers[index])
+            )
         if self.state is SessionState.SELECTING:
             await self.query_one("#providers", OptionList).remove()
         self.state = SessionState.IDLE

@@ -1,22 +1,26 @@
 import asyncio
 import json
 from collections.abc import AsyncGenerator, Awaitable
-from contextlib import aclosing
+from contextlib import aclosing, nullcontext
 from dataclasses import dataclass
 from enum import Enum
 from itertools import groupby
 from typing import Any
 
 from .. import __version__
+from ..compact.compact import CompactEvent, ManageInput, TriggerKind, manage_context
+from ..compact.const import MANUAL_SAFETY_MARGIN
 from ..conversation import Conversation
 from ..llm import (
     ROLE_TOOL,
+    PromptTooLongError,
     Provider,
     ProviderError,
     Request,
     StreamEvent,
     System,
     ToolCall,
+    ToolDefinition,
     ToolResult,
     Usage,
     mask_credentials,
@@ -27,6 +31,7 @@ from ..prompt import build_system_prompt
 from ..prompt.environment import gather_environment
 from ..prompt.reminder import plan_reminder
 from ..tool import Registry, Result, parse_arguments
+from .runtime import SessionRuntime
 
 _CALL_ENDINGS = {"tool_use", "tool_calls", "stop"}
 MAX_ITERATIONS = 25
@@ -73,6 +78,7 @@ class Event:
     iter: int = 0
     notice: str = ""
     approval: ApprovalRequest | None = None
+    compact: CompactEvent | None = None
 
 
 class Agent:
@@ -84,12 +90,14 @@ class Agent:
         *,
         secrets: tuple[str, ...] = (),
         permission_engine: Engine | None = None,
+        runtime: SessionRuntime | None = None,
     ) -> None:
         self._provider = provider
         self._registry = registry
         self._secrets = secrets
         self._version = version
         self._permission_engine = permission_engine
+        self._runtime = runtime
 
     async def run(
         self,
@@ -98,15 +106,22 @@ class Agent:
         mode: Mode = Mode.NORMAL,
         cancel: asyncio.Event | None = None,
     ) -> AsyncGenerator[Event, None]:
-        history = conv.messages()
+        guard = self._runtime.lock if self._runtime is not None else nullcontext()
+        async with guard, aclosing(self._run(conv, question, mode, cancel)) as events:
+            async for event in events:
+                yield event
+
+    async def _run(
+        self,
+        conv: Conversation,
+        question: str,
+        mode: Mode,
+        cancel: asyncio.Event | None,
+    ) -> AsyncGenerator[Event, None]:
         staged = Conversation()
+        staged.replace_messages(conv.messages())
         staged.add_user(question)
         planning = mode is Mode.PLAN
-        definitions = (
-            self._registry.read_only_definitions()
-            if planning
-            else self._registry.definitions()
-        )
         try:
             environment = await _interruptible(
                 asyncio.to_thread(
@@ -123,33 +138,60 @@ class Agent:
 
         for iteration in range(1, MAX_ITERATIONS + 1):
             yield Event(iter=iteration)
-            pieces: list[str] = []
-            calls: list[ToolCall] = []
-            terminal: StreamEvent | None = None
+            definitions = self._definitions(mode)
             try:
-                if cancel is not None and cancel.is_set():
-                    raise _TurnCancelled
-                reminder = (
-                    plan_reminder((iteration - 1) % PLAN_REMINDER_INTERVAL == 0)
-                    if planning
-                    else ""
-                )
-                request = Request(
-                    history + staged.messages(), definitions, system, reminder
-                )
-                async with aclosing(self._provider.stream(request)) as events:
-                    while (
-                        event := await _interruptible(anext(events, None), cancel)
-                    ) is not None:
-                        if event.text:
-                            pieces.append(event.text)
-                            yield Event(text=event.text)
-                        calls.extend(event.tool_calls)
-                        if event.usage is not None:
-                            yield Event(usage=event.usage)
-                        if event.err is not None or event.done:
-                            terminal = event
-                            break
+                async with aclosing(
+                    self._manage(staged, definitions, TriggerKind.AUTO, cancel)
+                ) as updates:
+                    async for update in updates:
+                        yield Event(compact=update)
+                for attempt in range(2):
+                    if cancel is not None and cancel.is_set():
+                        raise _TurnCancelled
+                    reminder = (
+                        plan_reminder((iteration - 1) % PLAN_REMINDER_INTERVAL == 0)
+                        if planning
+                        else ""
+                    )
+                    request = Request(staged.messages(), definitions, system, reminder)
+                    pieces: list[str] = []
+                    calls: list[ToolCall] = []
+                    terminal: StreamEvent | None = None
+                    usage = None
+                    async with aclosing(self._provider.stream(request)) as events:
+                        while (
+                            event := await _interruptible(anext(events, None), cancel)
+                        ) is not None:
+                            if event.text:
+                                pieces.append(event.text)
+                                yield Event(text=event.text)
+                            calls.extend(event.tool_calls)
+                            if event.usage is not None:
+                                usage = event.usage
+                                yield Event(usage=usage)
+                            if event.err is not None or event.done:
+                                terminal = event
+                                break
+                    runtime = self._runtime
+                    if (
+                        attempt
+                        or runtime is None
+                        or terminal is None
+                        or not isinstance(terminal.err, PromptTooLongError)
+                    ):
+                        break
+                    new_estimate = None
+                    async with aclosing(
+                        self._manage(staged, definitions, TriggerKind.EMERGENCY, cancel)
+                    ) as updates:
+                        async for update in updates:
+                            new_estimate = update.after_tokens
+                            yield Event(compact=update)
+                    if (
+                        new_estimate is None
+                        or new_estimate >= runtime.context_window - MANUAL_SAFETY_MARGIN
+                    ):
+                        break
             except _TurnCancelled:
                 _finish_turn(conv, staged, NOTICE_CANCELLED)
                 yield Event(notice=NOTICE_CANCELLED, done=True)
@@ -182,6 +224,7 @@ class Agent:
                     )
                     yield Event(text=text)
                 _finish_turn(conv, staged, text)
+                self._observe_usage(usage, conv)
                 yield Event(done=True)
                 return
 
@@ -195,6 +238,7 @@ class Agent:
 
             prepared = [self._prepare_call(call) for call in calls]
             staged.add_assistant_with_tool_calls(text, [item[1] for item in prepared])
+            self._observe_usage(usage, staged)
             positions = list(range(len(calls)))
             results: list[ToolResult] = []
             for read_only, indices in groupby(
@@ -270,6 +314,16 @@ class Agent:
                             if task.cancelled()
                             else task.result()
                         )
+                        if (
+                            self._runtime is not None
+                            and result.file_content is not None
+                        ):
+                            call = calls[index]
+                            path = parse_arguments(call.input).get("path")
+                            if call.name == "read_file" and isinstance(path, str):
+                                self._runtime.record_read(
+                                    call.id, path, result.file_content
+                                )
                         results.append(
                             ToolResult(calls[index].id, result.content, result.is_error)
                         )
@@ -298,6 +352,65 @@ class Agent:
 
         _finish_turn(conv, staged, NOTICE_MAX_ITER)
         yield Event(notice=NOTICE_MAX_ITER, done=True)
+
+    def _definitions(self, mode: Mode) -> list[ToolDefinition]:
+        if mode is Mode.PLAN:
+            return self._registry.read_only_definitions()
+        return self._registry.definitions()
+
+    def _observe_usage(self, usage: Usage | None, convo: Conversation) -> None:
+        if self._runtime is not None and usage is not None:
+            self._runtime.observe_usage(usage, convo.length())
+
+    async def run_force_compact(
+        self, conv: Conversation, mode: Mode, cancel: asyncio.Event | None = None
+    ) -> AsyncGenerator[CompactEvent, None]:
+        if self._runtime is None:
+            return
+        async with self._runtime.lock:
+            try:
+                async with aclosing(
+                    self._manage(
+                        conv, self._definitions(mode), TriggerKind.MANUAL, cancel
+                    )
+                ) as updates:
+                    async for update in updates:
+                        yield update
+            except _TurnCancelled:
+                yield CompactEvent(TriggerKind.MANUAL, 0, error="已取消压缩")
+
+    async def _manage(
+        self,
+        conv: Conversation,
+        definitions: list[ToolDefinition],
+        trigger: TriggerKind,
+        cancel: asyncio.Event | None,
+    ) -> AsyncGenerator[CompactEvent, None]:
+        runtime = self._runtime
+        if runtime is None:
+            return
+        inputs = ManageInput(
+            self._provider,
+            conv.messages(),
+            definitions,
+            runtime.session,
+            runtime.replacement,
+            runtime.recovery,
+            runtime.tracking,
+            runtime.context_window,
+            runtime.anchor,
+            runtime.anchor_len,
+        )
+        async with aclosing(manage_context(inputs, trigger)) as updates:
+            while (
+                change := await _interruptible(anext(updates, None), cancel)
+            ) is not None:
+                if isinstance(change, CompactEvent):
+                    yield change
+                else:
+                    conv.replace_messages(change.messages)
+                    if change.compacted:
+                        runtime.reset_anchor()
 
     def _check_permission(self, mode: Mode, call: ToolCall) -> tuple[Decision, str]:
         read_only = self._registry.is_read_only(call.name)
@@ -330,6 +443,9 @@ class Agent:
             mask_credentials(result.content, self._secrets),
             result.is_error,
             result.exit_code,
+            mask_credentials(result.file_content, self._secrets)
+            if result.file_content is not None
+            else None,
         )
 
     def _prepare_call(self, call: ToolCall) -> tuple[str, ToolCall]:
@@ -382,7 +498,7 @@ def _complete_batch(calls: list[ToolCall], reason: str | None) -> bool:
 
 def _finish_turn(conv: Conversation, staged: Conversation, text: str) -> None:
     staged.add_assistant(text)
-    conv.commit_turn(staged.messages())
+    conv.replace_messages(staged.messages())
 
 
 async def _interruptible[T](step: Awaitable[T], cancel: asyncio.Event | None) -> T:

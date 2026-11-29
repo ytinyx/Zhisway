@@ -55,6 +55,7 @@ async def _consume_agent_events(app: ZhiswayApp, question: str) -> None:
         __version__,
         secrets=app._secrets,
         permission_engine=app._permission_engine,
+        runtime=app._runtime,
     )
 
     try:

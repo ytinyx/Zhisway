@@ -2,6 +2,7 @@ import asyncio
 import sys
 from pathlib import Path
 
+from .compact.state import SessionContext
 from .config import ConfigError, ProviderConfig, load
 from .llm.call_log import ModelCallLog
 from .mcp.config import Config as McpConfig
@@ -53,6 +54,7 @@ def _app(
         driver_class=NoAltScreenDriver,
         call_log=call_log,
         permission_engine=new_engine(work_dir),
+        session=SessionContext.create(work_dir),
     )
 
 

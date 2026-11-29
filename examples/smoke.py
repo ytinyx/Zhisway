@@ -6,7 +6,9 @@ from pathlib import Path
 
 from zhisway import __version__
 from zhisway.agent import Agent
-from zhisway.config import load
+from zhisway.agent.runtime import SessionRuntime
+from zhisway.compact.state import SessionContext
+from zhisway.config import effective_context_window, load
 from zhisway.conversation import Conversation
 from zhisway.llm import new_provider
 from zhisway.permission import Outcome
@@ -17,7 +19,8 @@ from zhisway.tool import new_default_registry
 async def smoke(provider_index: int) -> None:
     work_dir = Path.cwd()
     config = load(work_dir / ".zhisway/config.yaml")
-    provider = new_provider(config.providers[provider_index])
+    selected = config.providers[provider_index]
+    provider = new_provider(selected)
     registry = new_default_registry(work_dir)
     history = Conversation()
     try:
@@ -25,8 +28,11 @@ async def smoke(provider_index: int) -> None:
             provider,
             registry,
             __version__,
-            secrets=(config.providers[provider_index].api_key,),
+            secrets=(selected.api_key,),
             permission_engine=new_engine(work_dir),
+            runtime=SessionRuntime(
+                SessionContext.create(work_dir), effective_context_window(selected)
+            ),
         )
         for question in (
             "请直接用一句话回答青禾的颜色含义。",

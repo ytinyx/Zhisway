@@ -45,6 +45,7 @@ def _read_numbered(path: Path, cancelled: Event) -> Result:
 
     try:
         content = bytearray()
+        unnumbered = bytearray()
         truncated = False
         with path.open("rb") as source:
             if b"\0" in source.peek(512)[:512]:
@@ -57,6 +58,7 @@ def _read_numbered(path: Path, cancelled: Event) -> Result:
                     break
                 if number > 1:
                     content.extend(b"\n")
+                unnumbered.extend(raw)
                 content.extend(f"{number:6d}\t".encode())
                 content.extend(raw.rstrip(b"\r\n"))
                 if len(content) > MAX_TEXT_BYTES:
@@ -67,7 +69,10 @@ def _read_numbered(path: Path, cancelled: Event) -> Result:
         if truncated:
             used = MAX_TEXT_BYTES - len(TRUNCATION)
             decoder = codecs.getincrementaldecoder("utf-8")()
-            return Result(decoder.decode(content[:used], final=False) + TRUNCATION)
-        return Result(content.decode("utf-8"))
+            return Result(
+                decoder.decode(content[:used], final=False) + TRUNCATION,
+                file_content=unnumbered[:used].decode("utf-8", errors="ignore"),
+            )
+        return Result(content.decode("utf-8"), file_content=unnumbered.decode("utf-8"))
     except UnicodeDecodeError:
         return Result("读取范围包含无效的 UTF-8 文本", is_error=True)

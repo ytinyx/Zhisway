@@ -1,7 +1,7 @@
 import asyncio
 import json
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
@@ -18,6 +18,7 @@ class Result:
     content: str
     is_error: bool = False
     exit_code: int | None = None
+    file_content: str | None = field(default=None, repr=False, compare=False)
 
 
 class Tool(Protocol):
@@ -85,13 +86,17 @@ class Registry:
         for key in schema.get("required", ()):
             if key not in values:
                 return Result(f"缺少工具参数：{key}", is_error=True)
-        for key, field in schema.get("properties", {}).items():
-            if key not in values or field.get("type") != "string":
+        for key, shape in schema.get("properties", {}).items():
+            if (
+                key not in values
+                or not isinstance(shape, dict)
+                or shape.get("type") != "string"
+            ):
                 continue
             value = values[key]
             if not isinstance(value, str):
                 return Result(f"工具参数必须是字符串：{key}", is_error=True)
-            if len(value) < field.get("minLength", 0):
+            if len(value) < shape.get("minLength", 0):
                 return Result(f"工具参数不能为空：{key}", is_error=True)
 
         try:
