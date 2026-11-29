@@ -64,14 +64,21 @@ uv run --locked zhisway
 
 ### 在另一个项目里使用
 
-在目标项目里也准备一份 `.zhisway/config.yaml`，然后从目标项目目录启动。把示例中的两个目录换成实际路径。
+先确认两个文件夹各自的用途。
+
+1. **Zhisway 源码目录**是你克隆或解压 Zhisway 的文件夹，和上文启动时用的是同一处。里面有 `README.md`、`pyproject.toml` 和 `uv.lock`。先在这个目录打开 PowerShell，下面的命令会自动记下它的路径。
+2. **目标项目目录**是你想让 Zhisway 读文件、改代码或跑测试的那个项目。在资源管理器打开该文件夹，按 `Alt+D` 选中地址栏，再按 `Ctrl+C` 复制完整路径。第一次在这里使用时，在这个目录下准备 `.zhisway/config.yaml`，按上文填好模型和密钥。[模型配置模板](.zhisway/config.yaml.example)
+
+在 Zhisway 源码目录运行下面这段。提示出现时粘贴刚复制的目标项目路径，按回车。
 
 ```powershell
-Set-Location -LiteralPath 'C:\Projects\MyProject'
-uv run --project 'C:\Projects\Zhisway' --locked zhisway
+$zhiswaySource = (Get-Location).Path
+$targetProject = Read-Host '粘贴你想让 Zhisway 操作的项目文件夹路径'
+Set-Location -LiteralPath $targetProject -ErrorAction Stop
+uv run --project $zhiswaySource --locked zhisway
 ```
 
-目标项目是文件工具的工作区，本地权限、会话文件和日志也以该目录为基准。[临时项目启动与使用示例](docs/superpowers/sprint-03-Agent循环/设计.md#验收)
+`--project` 告诉 uv 从哪里找到 Zhisway 程序。`Set-Location` 决定 Zhisway 在哪个项目工作。启动后，界面顶部显示目标项目路径，本地权限、会话文件和日志也保存在这个项目下。[临时项目启动与使用示例](docs/superpowers/sprint-03-Agent循环/设计.md#验收)
 
 ## 对话与命令
 
