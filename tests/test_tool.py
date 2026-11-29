@@ -82,3 +82,59 @@ def test_tool_message_defaults():
     left.tool_calls.append(ToolCall("test", "echo", "{}"))
     assert right.tool_calls == []
     assert StreamEvent().finish_reason is None
+
+
+def _run_tool(tool, **parameters):
+    import json
+
+    registry = Registry()
+    registry.register(tool)
+    return asyncio.run(
+        registry.execute(tool.name(), json.dumps(parameters, ensure_ascii=False))
+    )
+
+
+def test_read_file_numbered_utf8(tmp_path):
+    from zhisway.tool.read_file import ReadFileTool
+
+    target = tmp_path / "qinghe.txt"
+    target.write_bytes("代号=青禾\r\n第二行".encode())
+    tool = ReadFileTool(tmp_path)
+    relative = _run_tool(tool, path="qinghe.txt")
+    assert relative.content.splitlines() == ["     1\t代号=青禾", "     2\t第二行"]
+    assert _run_tool(tool, path=str(target)).content == relative.content
+    target.write_bytes(b"")
+    assert _run_tool(tool, path="qinghe.txt") == Result("")
+
+
+def test_read_file_errors_and_limits(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from zhisway.tool.read_file import ReadFileTool
+
+    tool = ReadFileTool(tmp_path)
+    target = tmp_path / "qinghe.txt"
+    assert _run_tool(tool, path=target.name).is_error
+    assert _run_tool(tool, path=".").is_error
+    target.write_bytes(b"abc\x00def")
+    assert "二进制" in _run_tool(tool, path=target.name).content
+    target.write_bytes(b"\xff\n")
+    assert "UTF-8" in _run_tool(tool, path=target.name).content
+    target.write_bytes(b"x\n" * 2000 + b"\xff\n")
+    limited_lines = _run_tool(tool, path=target.name)
+    assert not limited_lines.is_error and limited_lines.content.endswith("[truncated]")
+    assert len(limited_lines.content.splitlines()) == 2001
+    target.write_text("青禾" * 100_000, encoding="utf-8")
+    limited_bytes = _run_tool(tool, path=target.name)
+    assert not limited_bytes.is_error and limited_bytes.content.endswith("[truncated]")
+    assert len(limited_bytes.content.encode()) <= 256 * 1024
+
+    original_open = Path.open
+
+    def deny_path(path, *args, **kwargs):
+        if path == target:
+            raise PermissionError
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", deny_path)
+    assert "权限" in _run_tool(tool, path=target.name).content
