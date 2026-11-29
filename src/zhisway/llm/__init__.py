@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from typing import Literal, Protocol
 
 from ..config import ProviderConfig
+from .call_log import ModelCallLog
 
 
 @dataclass
@@ -53,13 +54,15 @@ def make_provider_error(
     return ProviderError(kind)
 
 
-def new_provider(cfg: ProviderConfig) -> Provider:
+def new_provider(
+    cfg: ProviderConfig, *, call_log: ModelCallLog | None = None
+) -> Provider:
     if cfg.protocol == "anthropic":
         from .anthropic_provider import AnthropicProvider
 
-        return AnthropicProvider(cfg)
+        return AnthropicProvider(cfg, call_log=call_log)
     if cfg.protocol == "openai":
         from .openai_provider import OpenAIProvider
 
-        return OpenAIProvider(cfg)
+        return OpenAIProvider(cfg, call_log=call_log)
     raise ValueError("未知的模型协议")

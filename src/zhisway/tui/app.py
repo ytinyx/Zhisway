@@ -19,6 +19,7 @@ from .. import __version__
 from ..config import ProviderConfig
 from ..conversation import Conversation
 from ..llm import Provider
+from ..llm.call_log import ModelCallLog
 from ..prompt import render_banner
 from .select import provider_at, provider_options
 from .stream import _consume_stream, _refresh_streaming, _tick
@@ -111,9 +112,11 @@ class ZhiswayApp(App[None]):
         providers: list[ProviderConfig],
         *,
         driver_class: type[Driver] | None = None,
+        call_log: ModelCallLog | None = None,
     ) -> None:
         super().__init__(driver_class=driver_class)
         self.providers = providers
+        self._call_log = call_log
         self.state = SessionState.SELECTING if len(providers) > 1 else SessionState.IDLE
         self.provider: Provider | None = None
         self.conv = Conversation()
@@ -151,7 +154,7 @@ class ZhiswayApp(App[None]):
             await self._select_provider(event.option_index)
 
     async def _select_provider(self, index: int) -> None:
-        self.provider = provider_at(self.providers, index)
+        self.provider = provider_at(self.providers, index, call_log=self._call_log)
         if self.state is SessionState.SELECTING:
             await self.query_one("#providers", OptionList).remove()
         self.state = SessionState.IDLE

@@ -1,0 +1,178 @@
+from __future__ import annotations
+
+import json
+from contextlib import suppress
+from datetime import datetime
+from hashlib import sha256
+from pathlib import Path
+from queue import Queue
+from threading import Lock, Thread
+from time import perf_counter
+from typing import Literal
+from uuid import uuid4
+
+
+class ModelCallLog:
+    """Write one JSONL file for a single invocation of Zhisway."""
+
+    def __init__(self, work_dir: Path) -> None:
+        self._path = work_dir / ".zhisway" / "logs" / f"model-calls-{uuid4().hex}.jsonl"
+        self._queue: Queue[tuple[dict[str, object], list[dict[str, str]] | None] | None]
+        self._queue = Queue()
+        self._lock = Lock()
+        self._worker: Thread | None = None
+        self._closed = False
+
+    def begin(self, *, provider: str, protocol: str, model: str) -> ModelCall:
+        return ModelCall(self, provider=provider, protocol=protocol, model=model)
+
+    def _enqueue(
+        self, row: dict[str, object], messages: list[dict[str, str]] | None
+    ) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            if self._worker is None:
+                worker = Thread(
+                    target=self._write_rows, name="model-call-log", daemon=True
+                )
+                try:
+                    worker.start()
+                except RuntimeError:
+                    self._closed = True
+                    return
+                self._worker = worker
+            self._queue.put_nowait((row, messages))
+
+    def _write_rows(self) -> None:
+        while (item := self._queue.get()) is not None:
+            row, messages = item
+            try:
+                if messages is not None:
+                    encoded = json.dumps(
+                        messages, ensure_ascii=False, sort_keys=True
+                    ).encode("utf-8")
+                    row["messages_digest"] = sha256(encoded).hexdigest()[:16]
+                self._append(row)
+            except (OSError, ValueError):
+                # The conversation proceeds even when the log cannot be written.
+                continue
+
+    def _append(self, row: dict[str, object]) -> None:
+        line = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        with self._path.open("ab", buffering=0) as file:
+            previous_end = file.tell()
+            try:
+                if file.write(line) != len(line):
+                    raise OSError("Incomplete model log write")
+            except OSError:
+                with suppress(OSError):
+                    file.truncate(previous_end)
+                raise
+
+    def close(self) -> None:
+        """Give the writer at most half a second to drain at process exit."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            worker = self._worker
+            if worker is not None:
+                self._queue.put_nowait(None)
+        if worker is not None:
+            worker.join(timeout=0.5)
+
+
+class ModelCall:
+    """Collect timings and usage for one SDK request."""
+
+    def __init__(
+        self, log: ModelCallLog, *, provider: str, protocol: str, model: str
+    ) -> None:
+        self._started = perf_counter()
+        self._time = datetime.now().astimezone().isoformat(timespec="seconds")
+        self._log = log
+        self._provider = provider
+        self._protocol = protocol
+        self._model = model
+        self._messages: list[dict[str, str]] | None = None
+        self._prepare_ms: int | None = None
+        self._first_text_ms: int | None = None
+        self._prompt_tokens: int | None = None
+        self._completion_tokens: int | None = None
+        self._final_usage_received = False
+        self._finished = False
+
+    def _elapsed_ms(self) -> int:
+        return int((perf_counter() - self._started) * 1000)
+
+    def prepared(self, messages: list[dict[str, str]]) -> None:
+        self._prepare_ms = self._elapsed_ms()
+        self._messages = [message.copy() for message in messages]
+
+    def on_text(self) -> None:
+        if self._first_text_ms is None:
+            self._first_text_ms = self._elapsed_ms()
+
+    def add_usage(
+        self,
+        prompt_tokens: int | None,
+        completion_tokens: int | None,
+        *,
+        complete: bool = False,
+    ) -> None:
+        if type(prompt_tokens) is int and prompt_tokens >= 0:
+            self._prompt_tokens = prompt_tokens
+        if type(completion_tokens) is int and completion_tokens >= 0:
+            self._completion_tokens = completion_tokens
+        self._final_usage_received |= complete
+
+    def finish(
+        self,
+        status: Literal["success", "failed", "cancelled"],
+        *,
+        error_type: str | None = None,
+    ) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        latency_ms = self._elapsed_ms()
+        prompt = self._prompt_tokens
+        completion = self._completion_tokens
+        usage_complete = (
+            self._final_usage_received and prompt is not None and completion is not None
+        )
+        output_rate = None
+        if usage_complete and completion is not None and latency_ms > 0:
+            output_rate = completion * 1000 / latency_ms
+
+        messages = self._messages
+        error_stage = None
+        if status != "success":
+            if messages is None:
+                error_stage = "prepare"
+            elif self._first_text_ms is None:
+                error_stage = "waiting"
+            else:
+                error_stage = "streaming"
+
+        row = {
+            "time": self._time,
+            "provider": self._provider,
+            "model": self._model,
+            "messages_digest": None,
+            "n_messages": len(messages) if messages is not None else None,
+            "tool_calls": [],
+            "tokens": {"prompt_tokens": prompt, "completion_tokens": completion},
+            "latency_ms": latency_ms,
+            "protocol": self._protocol,
+            "prepare_ms": self._prepare_ms,
+            "first_text_ms": self._first_text_ms,
+            "usage_complete": usage_complete,
+            "output_tokens_per_second": output_rate,
+            "status": status,
+            "error_type": error_type if status == "failed" else None,
+            "error_stage": error_stage,
+        }
+        self._log._enqueue(row, messages)

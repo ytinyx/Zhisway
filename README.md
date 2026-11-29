@@ -67,4 +67,19 @@ uv run --locked zhisway
 - 本次会话的已完成问答随新请求发送。重启从空历史开始。
 - 空闲时输入 `/exit`，或按 `Ctrl+C` 退出并返回终端。
 
+## 查看模型调用日志
+
+从启动 Zhisway 的目录查看 `.zhisway/logs/`。每次启动用一个 JSONL 文件，首次写入时创建。成功、失败或取消的模型调用各占一行，保存消息摘要和条数、计时、接口返回的 Token 用量及错误类别。日志目录由 Git 忽略。
+
+用 PowerShell 查看最近一次运行的日志。
+
+```powershell
+$latestLog = Get-ChildItem -LiteralPath '.zhisway/logs' -Filter 'model-calls-*.jsonl' |
+    Sort-Object LastWriteTime -Descending |
+    Select-Object -First 1
+Get-Content -LiteralPath $latestLog.FullName -Encoding utf8
+```
+
+`first_text_ms` 是从准备请求到收到首段正文的时间，`latency_ms` 是整轮耗时。失败时看 `error_type` 和 `error_stage`。用量为 `null` 表示未取得对应计数。[DeepSeek 实测读法](docs/superpowers/sprint-01-终端流式对话/验收记录.md#模型调用日志验收)
+
 各阶段的范围、实施进度和验收记录见[路线图](docs/roadmap.md)。
