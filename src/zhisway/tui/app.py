@@ -34,7 +34,7 @@ class SessionState(Enum):
 class ChatInput(TextArea):
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("enter", "submit", "提交", priority=True),
-        Binding("alt+enter,ctrl+j", "newline", "换行", priority=True),
+        Binding("shift+enter,ctrl+j", "newline", "换行", priority=True),
     ]
 
     class Submitted(Message):
@@ -132,7 +132,7 @@ class ZhiswayApp(App[None]):
                 yield Static(id="streaming", markup=False)
             with Horizontal(id="composer"):
                 yield Static("❯", id="input-prompt", markup=False)
-                yield ChatInput(id="input", placeholder="输入问题")
+                yield ChatInput(id="input", placeholder="输入问题 · Shift+Enter 换行")
             yield Static(id="statusbar", markup=False)
 
     async def on_mount(self) -> None:
