@@ -1,13 +1,66 @@
 import asyncio
+import json
 from collections.abc import AsyncGenerator
-from typing import Literal
+from typing import Any, Literal
 
 from anthropic import APIConnectionError, APIStatusError, AsyncAnthropic
 
 from ..config import ProviderConfig
 from ..prompt import SYSTEM_PROMPT
-from . import Message, ProviderError, StreamEvent, make_provider_error
+from . import (
+    ROLE_TOOL,
+    Message,
+    ProviderError,
+    StreamEvent,
+    ToolCall,
+    ToolDefinition,
+    make_provider_error,
+)
 from .call_log import ModelCall, ModelCallLog
+
+
+def _to_anthropic_tools(tools: list[ToolDefinition]) -> list[dict[str, Any]]:
+    return [
+        {
+            "name": tool.name,
+            "description": tool.description,
+            "input_schema": tool.input_schema,
+        }
+        for tool in tools
+    ]
+
+
+def _to_anthropic_messages(messages: list[Message]) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = []
+    for message in messages:
+        if message.role == ROLE_TOOL:
+            blocks = [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": item.tool_call_id,
+                    "content": item.content,
+                    "is_error": item.is_error,
+                }
+                for item in message.tool_results
+            ]
+            result.append({"role": "user", "content": blocks})
+        elif message.tool_calls:
+            content: list[dict[str, Any]] = []
+            if message.content:
+                content.append({"type": "text", "text": message.content})
+            content.extend(
+                {
+                    "type": "tool_use",
+                    "id": call.id,
+                    "name": call.name,
+                    "input": json.loads(call.input or "{}"),
+                }
+                for call in message.tool_calls
+            )
+            result.append({"role": "assistant", "content": content})
+        else:
+            result.append({"role": message.role, "content": message.content})
+    return result
 
 
 def _capture_usage(call: ModelCall, counts: dict[str, int], usage: object) -> bool:
@@ -47,7 +100,7 @@ class AnthropicProvider:
         )
 
     async def stream(
-        self, messages: list[Message]
+        self, messages: list[Message], tools: list[ToolDefinition] | None = None
     ) -> AsyncGenerator[StreamEvent, None]:
         call = (
             self._call_log.begin(
@@ -60,23 +113,44 @@ class AnthropicProvider:
         failure: ProviderError | None = None
         usage_counts: dict[str, int] = {}
         final_output_received = False
+        stopped = False
+        finish_reason = None
+        headers: dict[int, ToolCall] = {}
+        fragments: dict[int, list[str]] = {}
         try:
-            request_messages = [
-                {"role": message.role, "content": message.content}
-                for message in messages
-            ]
+            request_messages = _to_anthropic_messages(messages)
             params = {
                 "model": self.model,
                 "max_tokens": 4096,
                 "system": SYSTEM_PROMPT,
                 "messages": request_messages,
             }
-            if self._thinking:
+            if tools:
+                params["tools"] = _to_anthropic_tools(tools)
+                params["thinking"] = {"type": "disabled"}
+            elif self._thinking:
                 params["thinking"] = {"type": "enabled", "budget_tokens": 2048}
             if call is not None:
                 call.prepared(request_messages)
             async with self._client.messages.stream(**params) as response:
                 async for event in response:
+                    if event.type == "message_stop":
+                        stopped = True
+                    if (
+                        event.type == "content_block_start"
+                        and event.content_block.type == "tool_use"
+                    ):
+                        block = event.content_block
+                        headers[event.index] = ToolCall(
+                            block.id, block.name, json.dumps(block.input)
+                        )
+                    if (
+                        event.type == "content_block_delta"
+                        and event.delta.type == "input_json_delta"
+                    ):
+                        fragments.setdefault(event.index, []).append(
+                            event.delta.partial_json
+                        )
                     if call is not None:
                         if event.type == "message_start":
                             _capture_usage(call, usage_counts, event.message.usage)
@@ -94,6 +168,17 @@ class AnthropicProvider:
                         if call is not None:
                             call.on_text()
                         yield StreamEvent(text=event.delta.text)
+                if stopped:
+                    final = await response.get_final_message()
+                    finish_reason = final.stop_reason
+                    if finish_reason == "tool_use":
+                        headers = {
+                            index: ToolCall(
+                                block.id, block.name, json.dumps(block.input)
+                            )
+                            for index, block in enumerate(final.content)
+                            if block.type == "tool_use"
+                        }
         except asyncio.CancelledError:
             raise
         except APIStatusError as error:
@@ -113,7 +198,15 @@ class AnthropicProvider:
                     call.finish("failed", error_type=failure.kind)
 
         if failure is None:
-            yield StreamEvent(done=True)
+            calls = [
+                ToolCall(
+                    header.id,
+                    header.name,
+                    "".join(fragments[index]) if index in fragments else header.input,
+                )
+                for index, header in sorted(headers.items())
+            ]
+            yield StreamEvent(done=True, tool_calls=calls, finish_reason=finish_reason)
         else:
             yield StreamEvent(err=failure)
 
