@@ -1,5 +1,6 @@
 import json
 import re
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 
 from ..llm import Message
@@ -35,7 +36,7 @@ SUMMARY_PROMPT = f"""你正在整理一段 Zhisway 工作会话。下方 JSON �
 保持文件路径、调用结论和用户约束准确。只输出草稿和摘要标签包住的内容。
 """
 
-_SUMMARY_TAG = re.compile(r"<summary>\s*(.*?)\s*</summary>", re.DOTALL)
+_SUMMARY_TAG = re.compile(r"</?summary>")
 
 
 @dataclass
@@ -66,29 +67,46 @@ def build_summary_prompt(messages: list[Message]) -> list[Message]:
 
 
 def extract_summary(reply: str) -> str:
-    summaries = _SUMMARY_TAG.findall(reply)
-    return summaries[-1].strip() if summaries else ""
+    start = None
+    summary = ""
+    for offset, line in _outside_code_fences(reply, allow_summary_end=True):
+        for tag in _SUMMARY_TAG.finditer(line):
+            if tag.group() == "<summary>":
+                start = offset + tag.end()
+            elif start is not None:
+                summary = reply[start : offset + tag.start()]
+                start = None
+    return summary.strip()
 
 
-def _find_sections(summary: str) -> list[re.Match[str]]:
-    sections = []
+def _outside_code_fences(
+    text: str, *, allow_summary_end: bool = False
+) -> Iterator[tuple[int, str]]:
     opened = ""
     offset = 0
-    for line in summary.splitlines(keepends=True):
+    for line in text.splitlines(keepends=True):
         if fence := _FENCE_LINE.match(line):
             marker, suffix = fence.groups()
             if not opened:
                 opened = marker
-            elif (
-                marker[0] == opened[0]
-                and len(marker) >= len(opened)
-                and not suffix.strip()
-            ):
-                opened = ""
-        elif not opened and (heading := _SECTION_PATTERN.match(summary, offset)):
-            sections.append(heading)
+            elif marker[0] == opened[0] and len(marker) >= len(opened):
+                remainder = suffix.strip()
+                if not remainder:
+                    opened = ""
+                elif allow_summary_end and remainder == "</summary>":
+                    opened = ""
+                    yield offset + fence.start(2), suffix
+        elif not opened:
+            yield offset, line
         offset += len(line)
-    return sections
+
+
+def _find_sections(summary: str) -> list[re.Match[str]]:
+    return [
+        heading
+        for offset, _ in _outside_code_fences(summary)
+        if (heading := _SECTION_PATTERN.match(summary, offset)) is not None
+    ]
 
 
 def restore_user_section(summary: str, originals: tuple[str, ...]) -> str | None:
