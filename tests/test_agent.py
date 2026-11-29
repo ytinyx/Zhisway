@@ -1634,3 +1634,62 @@ def test_loop_reports_confirmed_usage_before_cancellation(tmp_path):
         assert [event async for event in events][-1].notice == NOTICE_CANCELLED
 
     asyncio.run(check())
+
+
+def test_cancelled_openai_tail_usage_is_logged_before_statusbar_update(
+    tmp_path, monkeypatch
+):
+    from openai import AsyncOpenAI
+
+    from zhisway.llm import Usage, openai_provider
+    from zhisway.llm.call_log import ModelCallLog
+    from zhisway.tui.app import SessionState, ZhiswayApp
+
+    async def check():
+        waiting_for_end = asyncio.Event()
+        stream_closed = asyncio.Event()
+
+        class PausedTail(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield _openai_stream(text="青禾").removesuffix(b"data: [DONE]\n\n")
+                waiting_for_end.set()
+                await asyncio.Future()
+
+            async def aclose(self):
+                stream_closed.set()
+
+        def handler(request):
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=PausedTail(),
+            )
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        monkeypatch.setattr(
+            openai_provider,
+            "AsyncOpenAI",
+            lambda **kw: AsyncOpenAI(http_client=client, **kw),
+        )
+        log = ModelCallLog(tmp_path)
+        config = ProviderConfig("Chat", "openai", "placeholder", "stub")
+        app = ZhiswayApp([config], call_log=log)
+        try:
+            async with app.run_test() as pilot:
+                await app.submit(_QUESTION)
+                await asyncio.wait_for(waiting_for_end.wait(), 3)
+                task = app._stream_task
+                assert task is not None
+                await pilot.press("escape")
+                await asyncio.wait_for(task, 3)
+                assert stream_closed.is_set()
+                assert app.state is SessionState.IDLE and app._usage == Usage()
+        finally:
+            log.close()
+
+    asyncio.run(check())
+    (path,) = (tmp_path / ".zhisway" / "logs").glob("*.jsonl")
+    (line,) = path.read_text(encoding="utf-8").splitlines()
+    row = json.loads(line)
+    assert row["status"] == "cancelled" and row["usage_complete"] is True
+    assert row["tokens"] == {"prompt_tokens": 12, "completion_tokens": 5}
