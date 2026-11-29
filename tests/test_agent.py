@@ -2,6 +2,7 @@ import asyncio
 import json
 
 import httpx2 as httpx
+import pytest
 
 from zhisway.config import ProviderConfig
 from zhisway.llm import Message, ToolCall, ToolResult
@@ -1458,6 +1459,157 @@ def test_loop_cancel_prevents_dispatch_at_iteration_or_tool_start(tmp_path):
             assert not (tmp_path / "late.txt").exists()
 
     asyncio.run(check())
+
+
+def test_loop_cancel_completes_started_tool_without_dispatching_it(tmp_path):
+    from zhisway.agent import NOTICE_CANCELLED, Agent, Phase
+    from zhisway.conversation import Conversation
+
+    async def check():
+        cancel = asyncio.Event()
+        conv = Conversation()
+        provider = _ScriptProvider(
+            [_calls("write", "write_file", {"path": "late.txt", "content": "青禾"})]
+        )
+        agent = Agent(provider, new_default_registry(tmp_path))
+        events = agent.run(conv, _QUESTION, cancel=cancel)
+        assert (await anext(events)).iter == 1
+        started = (await anext(events)).tool
+        assert started is not None and started.phase is Phase.START
+        cancel.set()
+        remaining = [event async for event in events]
+
+        assert not (tmp_path / "late.txt").exists()
+        receipt = ToolResult("write", NOTICE_CANCELLED, is_error=True)
+        assert conv.messages()[-2].tool_results == [receipt]
+        assert conv.messages()[-1] == Message("assistant", NOTICE_CANCELLED)
+        ended = [event.tool for event in remaining if event.tool is not None]
+        assert [(tool.phase, tool.name, tool.args_preview) for tool in ended] == [
+            (Phase.END, started.name, started.args_preview)
+        ]
+        assert ended[0].result is not None
+        assert ended[0].result.content == receipt.content and ended[0].result.is_error
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize(
+    ("protocol", "key"), [("anthropic", "escape"), ("openai", "ctrl+c")]
+)
+def test_loop_tui_cancel_in_approval_completes_batch_and_replays_both_sdk_formats(
+    tmp_path, monkeypatch, protocol, key
+):
+    from textual.widgets import RichLog
+
+    from zhisway.agent import NOTICE_CANCELLED
+    from zhisway.compact.state import SessionContext
+    from zhisway.permission.engine import new_engine
+    from zhisway.tui import select
+    from zhisway.tui.app import SessionState, ZhiswayApp
+
+    (tmp_path / "qinghe.txt").write_text("青禾", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    calls = (
+        ("read", "read_file", '{"path":"qinghe.txt"}'),
+        ("write", "write_file", '{"path":"late.txt","content":"青禾"}'),
+        ("later", "read_file", '{"path":"skipped.txt"}'),
+    )
+    bodies = []
+    if protocol == "anthropic":
+        first, second = [
+            _anthropic_stream(
+                tools=[(call_id, name, (args,)) for call_id, name, args in batch],
+                reason="tool_use",
+            )
+            for batch in (calls[:1], calls[1:])
+        ]
+        provider = _anthropic_provider(
+            monkeypatch, [first, second, _anthropic_stream("继续完成")], bodies
+        )
+    else:
+        first, second = [
+            _openai_stream(
+                pieces=[(i, *call) for i, call in enumerate(batch)], reason="tool_calls"
+            )
+            for batch in (calls[:1], calls[1:])
+        ]
+        provider = _openai_provider(
+            monkeypatch, [first, second, _openai_stream(text="继续完成")], bodies
+        )
+
+    monkeypatch.setattr(select, "new_provider", lambda _config: provider)
+    app = ZhiswayApp(
+        [ProviderConfig("stub", protocol, "placeholder", "stub")],
+        new_default_registry(tmp_path),
+        permission_engine=new_engine(tmp_path, user_home=tmp_path / "home"),
+        session=SessionContext.create(tmp_path),
+    )
+
+    async def check():
+        requesting_approval = asyncio.Event()
+        show_approval = app._show_approval
+
+        def signal_approval(request):
+            show_approval(request)
+            requesting_approval.set()
+
+        monkeypatch.setattr(app, "_show_approval", signal_approval)
+        async with app.run_test(size=(64, 30)) as pilot:
+            await app.submit(_QUESTION)
+            task = app._stream_task
+            await asyncio.wait_for(requesting_approval.wait(), 3)
+            approval = app._approval
+            assert approval is not None and approval.name == "write_file"
+            assert app._iteration == 2
+            await pilot.press(key)
+            await asyncio.wait_for(task, 3)
+            assert approval.respond.cancelled() and app._approval is None
+            assert app.state is SessionState.IDLE and not app._cur_tools
+            assert app.conv.messages()[-2].tool_results == [
+                ToolResult("write", NOTICE_CANCELLED, is_error=True),
+                ToolResult("later", NOTICE_CANCELLED, is_error=True),
+            ]
+            assert app.conv.messages()[-1] == Message("assistant", NOTICE_CANCELLED)
+            assert not (tmp_path / "late.txt").exists()
+            assert len(bodies) == 2
+
+            await app.submit("继续")
+            await asyncio.wait_for(app._stream_task, 3)
+            assert app.conv.messages()[-1] == Message("assistant", "继续完成")
+            assert app._usage.input_tokens == 36 and app._usage.output_tokens == 15
+            await pilot.pause()
+            rows = [part.text for part in app.query_one("#log", RichLog).lines]
+            start = next(index for index, row in enumerate(rows) if "read_file(" in row)
+            end = next(
+                (index for index, row in enumerate(rows) if "write_file(" in row), None
+            )
+            assert end is not None and start < end
+            assert NOTICE_CANCELLED in rows[end + 2]
+            assert not any("skipped.txt" in row for row in rows)
+            await pilot.press("ctrl+c")
+
+    asyncio.run(check())
+    assert len(bodies) == 3
+    replay = bodies[2]["messages"]
+    if protocol == "anthropic":
+        results = [
+            block
+            for message in replay
+            if message["role"] == "user" and isinstance(message["content"], list)
+            for block in message["content"]
+            if block["type"] == "tool_result"
+        ]
+        assert [item["tool_use_id"] for item in results] == ["read", "write", "later"]
+        assert [item["is_error"] for item in results] == [False, True, True]
+    else:
+        results = [message for message in replay if message["role"] == "tool"]
+        assert [item["tool_call_id"] for item in results] == ["read", "write", "later"]
+    assert "青禾" in results[0]["content"]
+    assert [item["content"] for item in results[1:]] == [NOTICE_CANCELLED] * 2
+    assert replay[-2:] == [
+        {"role": "assistant", "content": NOTICE_CANCELLED},
+        {"role": "user", "content": "继续"},
+    ]
 
 
 def test_loop_reports_confirmed_usage_before_cancellation(tmp_path):

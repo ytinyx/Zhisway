@@ -260,11 +260,11 @@ class Agent:
                     ]
                     for name, args in descriptions:
                         yield Event(tool=ToolEvent(Phase.START, name, args))
-                    if cancel is not None and cancel.is_set():
-                        break
                     refused: dict[int, Result] = {}
                     executable: dict[int, ToolCall | None] = {}
                     for index, (name, args) in zip(batch, descriptions, strict=True):
+                        if cancel is not None and cancel.is_set():
+                            break
                         call = calls[index]
                         bound = self._bind_call(call)
                         executable[index] = bound
@@ -305,29 +305,33 @@ class Agent:
                             ):
                                 yield Event(notice="本次已允许，永久规则保存失败。")
                     if cancel is not None and cancel.is_set():
-                        break
-                    tasks = [
-                        asyncio.create_task(
-                            self._execute(
-                                calls[index], executable[index], refused.get(index)
+                        batch_results = [
+                            Result(NOTICE_CANCELLED, is_error=True) for _ in batch
+                        ]
+                    else:
+                        tasks = [
+                            asyncio.create_task(
+                                self._execute(
+                                    calls[index], executable[index], refused.get(index)
+                                )
                             )
-                        )
-                        for index in batch
-                    ]
-                    try:
-                        await _interruptible(
-                            asyncio.gather(*tasks, return_exceptions=True), cancel
-                        )
-                    except _TurnCancelled:
-                        pass
-                    for index, task, (name, args) in zip(
-                        batch, tasks, descriptions, strict=True
-                    ):
-                        result = (
+                            for index in batch
+                        ]
+                        try:
+                            await _interruptible(
+                                asyncio.gather(*tasks, return_exceptions=True), cancel
+                            )
+                        except _TurnCancelled:
+                            pass
+                        batch_results = [
                             Result(NOTICE_CANCELLED, is_error=True)
                             if task.cancelled()
                             else task.result()
-                        )
+                            for task in tasks
+                        ]
+                    for index, result, (name, args) in zip(
+                        batch, batch_results, descriptions, strict=True
+                    ):
                         if (
                             self._runtime is not None
                             and result.file_content is not None
