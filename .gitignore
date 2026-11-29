@@ -1,0 +1,14 @@
+/private_rule.md
+/books/
+/zhisway.yaml
+/.zhisway/config.yaml
+/.zhisway/logs/
+/.venv/
+/.uv-cache/
+/.superpowers/sdd/
+__pycache__/
+.pytest_cache/
+*.egg-info/
+/build/
+/dist/
+/.zhisway/migration/

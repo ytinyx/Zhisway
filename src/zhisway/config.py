@@ -1,0 +1,93 @@
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal, cast
+
+import yaml
+
+ProtocolName = Literal["anthropic", "openai"]
+
+
+@dataclass
+class ProviderConfig:
+    name: str
+    protocol: ProtocolName
+    api_key: str = field(repr=False)
+    model: str
+    base_url: str | None = None
+    thinking: bool = False
+
+
+@dataclass
+class Config:
+    providers: list[ProviderConfig]
+
+
+class ConfigError(Exception):
+    """Raised for an unreadable or invalid startup configuration."""
+
+
+def load(path: str | Path) -> Config:
+    path = Path(path)
+    try:
+        source = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise ConfigError(f"配置文件不存在 {path}") from None
+    except (OSError, UnicodeError):
+        raise ConfigError(f"无法读取配置文件 {path}，请检查权限和 UTF-8 编码") from None
+
+    try:
+        data = yaml.safe_load(source)
+    except yaml.YAMLError as error:
+        mark = getattr(error, "problem_mark", None)
+        line = f"第 {mark.line + 1} 行 " if mark is not None else ""
+        raise ConfigError(f"配置文件 {path} 的{line}YAML 格式错误") from None
+
+    return _from_dict(data)
+
+
+def _from_dict(data: object) -> Config:
+    if not isinstance(data, dict):
+        raise ConfigError("配置必须是包含 providers 的 YAML 对象")
+    providers = data.get("providers")
+    if not isinstance(providers, list) or not providers:
+        raise ConfigError("providers 必须是非空列表")
+    return Config(
+        [_parse_provider(item, index) for index, item in enumerate(providers)]
+    )
+
+
+def _parse_provider(item: object, index: int) -> ProviderConfig:
+    location = f"providers[{index}]"
+    if not isinstance(item, dict):
+        raise ConfigError(f"{location} 必须是一个配置对象")
+
+    name = _required_text(item, "name", location)
+    protocol = _required_text(item, "protocol", location)
+    api_key = _required_text(item, "api_key", location)
+    model = _required_text(item, "model", location)
+    if protocol not in ("anthropic", "openai"):
+        raise ConfigError(f"{location}.protocol 只能为 anthropic 或 openai")
+
+    base_url = item.get("base_url")
+    if base_url is not None and not isinstance(base_url, str):
+        raise ConfigError(f"{location}.base_url 必须是字符串")
+
+    thinking = item.get("thinking", False)
+    if not isinstance(thinking, bool):
+        raise ConfigError(f"{location}.thinking 必须为布尔值 true 或 false")
+
+    return ProviderConfig(
+        name=name,
+        protocol=cast(ProtocolName, protocol),
+        api_key=api_key,
+        model=model,
+        base_url=(base_url.strip() or None) if base_url is not None else None,
+        thinking=thinking,
+    )
+
+
+def _required_text(item: dict, key: str, location: str) -> str:
+    value = item.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigError(f"{location}.{key} 必须是非空字符串")
+    return value

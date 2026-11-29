@@ -1,0 +1,12 @@
+providers:
+  - name: Claude
+    protocol: anthropic
+    model: replace-with-a-claude-model
+    api_key: replace-with-a-local-key
+    thinking: true
+
+  # - name: 兼容模型
+  #   protocol: openai
+  #   model: replace-with-a-chat-model
+  #   base_url: https://api.example.com/v1
+  #   api_key: replace-with-a-local-key
