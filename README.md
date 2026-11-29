@@ -75,6 +75,12 @@ uv run --locked zhisway
 
 待批准时用方向键和回车选择，也可以按 `1` 允许本次、`2` 永久允许或 `3` 拒绝本次。永久规则保存到本地 `.zhisway/settings.local.yaml`。如需团队共享规则，可将权限模板复制为 `.zhisway/settings.yaml`。[权限模板](.zhisway/settings.yaml.example)
 
+## 接入 MCP 工具
+
+把 [MCP 配置模板](docs/superpowers/sprint-06-MCP/mcp-servers.example.yaml) 复制到项目根目录并命名为 `.zhisway.yaml`，再从项目根目录启动。对「调用 qinghe-local 服务获取代号」的请求，模型可调用 `mcp__qinghe-local__qinghe`，工具返回 `代号=青禾`。
+
+多个项目共用的服务可放在 `~/.zhisway/config.yaml` 的 `mcp_servers` 中。项目配置中的同名服务整项覆盖用户配置。HTTP 服务用 Streamable HTTP 地址，环境变量和请求头中的 `${VAR}` 会在启动时展开。权限规则可使用 `mcp__qinghe-local__*` 匹配服务提供的工具。
+
 ## 查看模型调用日志
 
 从启动 Zhisway 的目录查看 `.zhisway/logs/`。每次启动用一个 JSONL 文件，首次写入时创建。成功、失败或取消的模型调用各占一行，保存消息摘要和条数、计时、接口返回的 Token 用量及错误类别。日志目录由 Git 忽略。
