@@ -65,3 +65,17 @@ def test_tool_history_commits_and_copies_nested_messages():
     ]
     assert conv.messages()[2].tool_results[0].content == "青禾"
     assert conv.messages()[-1].content == "**青禾**"
+
+
+def test_last_role():
+    from zhisway.conversation import Conversation
+    from zhisway.llm import ToolResult
+
+    conv = Conversation()
+    assert conv.last_role() == ""
+    conv.add_user("问题")
+    assert conv.last_role() == "user"
+    conv.add_tool_results([ToolResult("id", "结果")])
+    assert conv.last_role() == "tool"
+    conv.add_assistant("回答")
+    assert conv.last_role() == "assistant"

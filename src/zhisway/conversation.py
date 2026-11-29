@@ -24,3 +24,6 @@ class Conversation:
 
     def messages(self) -> list[Message]:
         return deepcopy(self._messages)
+
+    def last_role(self) -> str:
+        return self._messages[-1].role if self._messages else ""

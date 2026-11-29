@@ -179,6 +179,20 @@ def test_default_registry_exposes_six_schemas(tmp_path):
     assert result.content.endswith("代号=青禾")
 
 
+def test_registry_read_only_tools(tmp_path):
+    from zhisway.tool import new_default_registry
+
+    registry = new_default_registry(tmp_path)
+    assert [definition.name for definition in registry.read_only_definitions()] == [
+        "read_file",
+        "glob",
+        "grep",
+    ]
+    assert registry.is_read_only("glob")
+    assert not registry.is_read_only("write_file")
+    assert not registry.is_read_only("absent")
+
+
 def test_tool_message_defaults():
     assert Message("tool").tool_results == []
     left = Message("assistant")
