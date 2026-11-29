@@ -144,7 +144,21 @@ uv run --project $zhiswaySource --locked zhisway
 
 #### 目标项目已手动复制配置
 
-如果你已把填好模型和 API Key 的配置放到**目标项目**的 `.zhisway/config.yaml`，可以直接用下面的命令启动。先在 **Zhisway 源码目录**打开 PowerShell，再复制整段命令。出现提示时，粘贴想让助手操作的**目标项目路径**并回车。
+如果目标项目的 `.zhisway/config.yaml` 已经填好模型和 API Key，按 PowerShell 当前所在目录选择下面的启动方式。
+
+**PowerShell 已在目标项目目录**
+
+直接运行这一行。将引号里的 `C:\Projects\Zhisway` 换成你自己的 **Zhisway 源码目录**，也就是包含 Zhisway 的 `pyproject.toml` 和 `uv.lock` 的文件夹。
+
+```powershell
+uv run --project 'C:\Projects\Zhisway' --locked zhisway
+```
+
+这条命令从 `--project` 指定的目录加载程序，保留当前目录作为工作区，并读取当前目录下的 `.zhisway/config.yaml`。
+
+**PowerShell 还在 Zhisway 源码目录**
+
+复制下面整段命令。出现提示时，粘贴想让助手操作的目标项目路径并回车。
 
 ```powershell
 $zhiswaySource = (Get-Location).Path
@@ -152,8 +166,6 @@ $targetProject = Read-Host '粘贴目标项目文件夹的完整路径'
 Set-Location -LiteralPath $targetProject -ErrorAction Stop
 uv run --project $zhiswaySource --locked zhisway
 ```
-
-这段命令会从 Zhisway 源码目录加载程序，使用目标项目里已有的模型配置。
 
 ## 对话与命令
 
