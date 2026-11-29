@@ -110,6 +110,64 @@ def test_mode_cycle_keeps_loaded_rules(tmp_path, monkeypatch):
             for mode in (Mode.ACCEPT_EDITS, Mode.PLAN, Mode.BYPASS, Mode.DEFAULT):
                 await pilot.press("shift+tab")
                 assert app.mode is mode and app._permission_engine is policy
+
             await pilot.press("ctrl+c")
 
     asyncio.run(check())
+
+
+def test_single_file_and_configured_test_command(tmp_path, monkeypatch):
+    import os
+    import shlex
+    import subprocess
+    import sys
+
+    program = [sys.executable, "-m", "unittest", "test_qinghe"]
+    command = (
+        subprocess.list2cmdline(program) if os.name == "nt" else shlex.join(program)
+    )
+    (tmp_path / "test_qinghe.py").write_text(
+        "import unittest\nfrom pathlib import Path\n"
+        "class TestFile(unittest.TestCase):\n"
+        "    def test_summary(self):\n"
+        "        self.assertEqual(Path('summary.txt').read_text(encoding='utf-8'), '青禾')\n",
+        encoding="utf-8",
+    )
+    policy = new_engine(tmp_path, user_home=tmp_path / "home")
+    run_tests = _calls("test", "bash", {"command": command})
+    policy.persist_local_allow(run_tests.tool_calls[0])
+    (tmp_path / "summary.txt").write_text("旧代号", encoding="utf-8")
+    write = _calls(
+        "write",
+        "edit_file",
+        {"path": "summary.txt", "old_string": "旧代号", "new_string": "青禾"},
+    )
+    provider = _ScriptProvider(
+        [write], [run_tests], [StreamEvent(text="完成"), StreamEvent(done=True)]
+    )
+    monkeypatch.setattr(select, "new_provider", lambda _conf: provider)
+    app = ZhiswayApp(
+        [ProviderConfig("Stub", "openai", "placeholder", "stub")],
+        new_default_registry(tmp_path),
+        permission_engine=policy,
+    )
+
+    async def check():
+        async with app.run_test(size=(60, 30)) as pilot:
+            await app.submit("写摘要，再运行这个项目的测试")
+            async with asyncio.timeout(5):
+                while app._approval is None:
+                    await asyncio.sleep(0.01)
+            assert app._approval.name == "edit_file"
+            assert (tmp_path / "summary.txt").read_text(encoding="utf-8") == "旧代号"
+            await pilot.press("enter")
+            if app._stream_task is not None:
+                await asyncio.wait_for(app._stream_task, 6)
+            assert app._approval is None
+            history = app.conv.messages()
+            assert "exit_code: 0" in history[-2].tool_results[0].content
+            assert "Ran 1 test" in history[-2].tool_results[0].content
+            await pilot.press("ctrl+c")
+
+    asyncio.run(check())
+    assert (tmp_path / "summary.txt").read_text(encoding="utf-8") == "青禾"
