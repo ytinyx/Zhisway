@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "anthropic>=0.40",
+    "mcp>=1.26,<2",
     "openai>=1.50",
     "pyyaml>=6",
     "rich>=13",

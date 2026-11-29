@@ -1,0 +1,12 @@
+# 项目用 .zhisway.yaml，用户级用 ~/.zhisway/config.yaml。
+# 同名服务由项目配置完整覆盖。环境与请求头从变量读取凭据。
+mcp_servers:
+  qinghe-local:
+    type: stdio
+    command: python
+    args: ["examples/mcp_qinghe.py"]
+  example-http:
+    type: http
+    url: "https://mcp.example.com/mcp"
+    headers:
+      Authorization: "Bearer ${EXAMPLE_MCP_TOKEN}"
