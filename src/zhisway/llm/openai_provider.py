@@ -172,7 +172,7 @@ class OpenAIProvider:
         except asyncio.CancelledError:
             raise
         except APIStatusError as error:
-            failure = make_provider_error(error.status_code)
+            failure = make_provider_error(error.status_code, body=error.body)
         except (APIConnectionError, OSError):
             failure = make_provider_error(None, network=True)
         # Compatible endpoints can also raise errors outside the SDK's own classes.

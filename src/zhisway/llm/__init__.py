@@ -90,6 +90,7 @@ _ERROR_MESSAGES = {
     "model_or_endpoint": "模型或端点不可用，请检查模型名与请求地址。",
     "network": "模型连接中断或超时，请检查网络后再试。",
     "protocol": "模型工具响应格式不完整，请重试。",
+    "prompt_too_long": "模型上下文超过当前窗口。",
     "request": "模型请求失败，请检查配置或稍后再试。",
 }
 _STATUS_KINDS = {401: "auth", 403: "auth", 404: "model_or_endpoint", 429: "rate_limit"}
@@ -101,9 +102,44 @@ class ProviderError(Exception):
         super().__init__(_ERROR_MESSAGES.get(kind, _ERROR_MESSAGES["request"]))
 
 
+class PromptTooLongError(ProviderError):
+    def __init__(self) -> None:
+        super().__init__("prompt_too_long")
+
+
+def _is_context_limit(status_code: int | None, body: object) -> bool:
+    if status_code not in (400, 413):
+        return False
+    details = body.get("error", body) if isinstance(body, dict) else body
+    if isinstance(details, dict):
+        codes = (
+            "prompt_too_long",
+            "context_length_exceeded",
+            "context_window_exceeded",
+        )
+        if details.get("code") in codes or details.get("type") in codes:
+            return True
+        details = details.get("message")
+    if not isinstance(details, str):
+        return False
+    message = details.casefold()
+    return any(
+        phrase in message
+        for phrase in (
+            "prompt is too long",
+            "prompt too long",
+            "maximum context length",
+            "context length exceeded",
+            "context window exceeded",
+        )
+    )
+
+
 def make_provider_error(
-    status_code: int | None, *, network: bool = False
+    status_code: int | None, *, network: bool = False, body: object = None
 ) -> ProviderError:
+    if _is_context_limit(status_code, body):
+        return PromptTooLongError()
     kind = "network" if network else _STATUS_KINDS.get(status_code, "request")
     return ProviderError(kind)
 

@@ -220,7 +220,7 @@ class AnthropicProvider:
         except asyncio.CancelledError:
             raise
         except APIStatusError as error:
-            failure = make_provider_error(error.status_code)
+            failure = make_provider_error(error.status_code, body=error.body)
         except (APIConnectionError, OSError):
             failure = make_provider_error(None, network=True)
         # Compatible endpoints can also raise errors outside the SDK's own classes.
@@ -250,6 +250,7 @@ class AnthropicProvider:
                         usage_counts["output_tokens"],
                         cache_write=usage_counts.get("cache_creation_input_tokens", 0),
                         cache_read=usage_counts.get("cache_read_input_tokens", 0),
+                        input_includes_cache=True,
                     )
                 )
             calls = [
