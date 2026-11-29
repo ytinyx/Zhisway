@@ -1,0 +1,93 @@
+import asyncio
+import json
+from dataclasses import dataclass
+from typing import Any, Literal, Protocol
+
+from ..llm import ToolDefinition
+
+DEFAULT_TIMEOUT = 30.0
+
+
+@dataclass
+class Result:
+    content: str
+    is_error: bool = False
+    exit_code: int | None = None
+
+
+class Tool(Protocol):
+    category: Literal["read", "write", "command"]
+
+    def name(self) -> str: ...
+
+    def description(self) -> str: ...
+
+    def parameters(self) -> dict[str, Any]: ...
+
+    async def execute(self, args: str) -> Result: ...
+
+
+def _reject_constant(value: str) -> None:
+    raise ValueError("不支持非有限 JSON 数值")
+
+
+def parse_arguments(args: str) -> dict[str, Any]:
+    value = json.loads(args or "{}", parse_constant=_reject_constant)
+    if not isinstance(value, dict):
+        raise TypeError("工具参数必须是 JSON 对象")
+    return value
+
+
+class Registry:
+    def __init__(self) -> None:
+        self._tools: dict[str, Tool] = {}
+
+    def register(self, tool: Tool) -> None:
+        name = tool.name()
+        if name in self._tools:
+            raise ValueError(f"工具名称重复：{name}")
+        self._tools[name] = tool
+
+    def get(self, name: str) -> Tool | None:
+        return self._tools.get(name)
+
+    def definitions(self) -> list[ToolDefinition]:
+        return [
+            ToolDefinition(tool.name(), tool.description(), tool.parameters())
+            for tool in self._tools.values()
+        ]
+
+    async def execute(
+        self, name: str, args: str, timeout: float = DEFAULT_TIMEOUT
+    ) -> Result:
+        tool = self.get(name)
+        if tool is None:
+            return Result("未知工具", is_error=True)
+
+        try:
+            values = parse_arguments(args)
+        except (TypeError, ValueError):
+            return Result("工具参数必须是有效的 JSON 对象", is_error=True)
+
+        schema = tool.parameters()
+        for key in schema.get("required", ()):
+            if key not in values:
+                return Result(f"缺少工具参数：{key}", is_error=True)
+        for key, field in schema.get("properties", {}).items():
+            if key not in values or field.get("type") != "string":
+                continue
+            value = values[key]
+            if not isinstance(value, str):
+                return Result(f"工具参数必须是字符串：{key}", is_error=True)
+            if len(value) < field.get("minLength", 0):
+                return Result(f"工具参数不能为空：{key}", is_error=True)
+
+        try:
+            payload = json.dumps(values, ensure_ascii=False)
+            return await asyncio.wait_for(tool.execute(payload), timeout=timeout)
+        except TimeoutError:
+            return Result(f"工具执行超时（{timeout:g} 秒）", is_error=True)
+        except PermissionError:
+            return Result("工具没有访问权限", is_error=True)
+        except OSError:
+            return Result("工具的系统操作失败", is_error=True)

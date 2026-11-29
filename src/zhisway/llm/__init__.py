@@ -1,15 +1,40 @@
 from collections.abc import AsyncGenerator
-from dataclasses import dataclass
-from typing import Literal, Protocol
+from dataclasses import dataclass, field
+from typing import Any, Literal, Protocol
 
 from ..config import ProviderConfig
 from .call_log import ModelCallLog
 
+ROLE_TOOL = "tool"
+
+
+@dataclass
+class ToolDefinition:
+    name: str
+    description: str
+    input_schema: dict[str, Any]
+
+
+@dataclass
+class ToolCall:
+    id: str
+    name: str
+    input: str
+
+
+@dataclass
+class ToolResult:
+    tool_call_id: str
+    content: str
+    is_error: bool = False
+
 
 @dataclass
 class Message:
-    role: Literal["user", "assistant"]
-    content: str
+    role: Literal["user", "assistant", "tool"]
+    content: str = ""
+    tool_calls: list[ToolCall] = field(default_factory=list)
+    tool_results: list[ToolResult] = field(default_factory=list)
 
 
 @dataclass
@@ -17,6 +42,8 @@ class StreamEvent:
     text: str = ""
     done: bool = False
     err: Exception | None = None
+    tool_calls: list[ToolCall] = field(default_factory=list)
+    finish_reason: str | None = None
 
 
 class Provider(Protocol):
@@ -26,7 +53,9 @@ class Provider(Protocol):
     @property
     def model(self) -> str: ...
 
-    def stream(self, messages: list[Message]) -> AsyncGenerator[StreamEvent, None]: ...
+    def stream(
+        self, messages: list[Message], tools: list[ToolDefinition] | None = None
+    ) -> AsyncGenerator[StreamEvent, None]: ...
 
     async def aclose(self) -> None: ...
 
@@ -36,6 +65,7 @@ _ERROR_MESSAGES = {
     "rate_limit": "模型请求受到限流，请稍后再试。",
     "model_or_endpoint": "模型或端点不可用，请检查模型名与请求地址。",
     "network": "模型连接中断或超时，请检查网络后再试。",
+    "protocol": "模型工具响应格式不完整，请重试。",
     "request": "模型请求失败，请检查配置或稍后再试。",
 }
 _STATUS_KINDS = {401: "auth", 403: "auth", 404: "model_or_endpoint", 429: "rate_limit"}
