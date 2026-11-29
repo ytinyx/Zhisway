@@ -1,0 +1,134 @@
+import json
+
+from zhisway.llm import ToolCall
+from zhisway.permission import Decision, Mode, parse_mode
+from zhisway.permission.engine import new_engine
+
+
+def call(tool, **arguments):
+    return ToolCall("id", tool, json.dumps(arguments, ensure_ascii=False))
+
+
+def checked(engine, mode, tool, **arguments):
+    return engine.check(mode, call(tool, **arguments))[0]
+
+
+def put(path, source):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(source, encoding="utf-8")
+
+
+def test_modes_hard_blocks_and_safe_defaults(tmp_path):
+    engine = new_engine(tmp_path, user_home=tmp_path / "user")
+    assert parse_mode("ACCEPTEDITS") == (Mode.ACCEPT_EDITS, True)
+    assert parse_mode("wrong") == (Mode.DEFAULT, False)
+    for mode in Mode:
+        assert checked(engine, mode, "bash", command="rm -rf /") is Decision.DENY
+        assert (
+            checked(engine, mode, "read_file", path="../outside.txt") is Decision.DENY
+        )
+        assert (
+            checked(
+                engine,
+                mode,
+                "write_file",
+                path=".zhisway/settings.local.yaml",
+                content="x",
+            )
+            is Decision.DENY
+        )
+        assert (
+            checked(engine, mode, "glob", path=".", pattern="../*.txt") is Decision.DENY
+        )
+        assert (
+            checked(engine, mode, "read_file", path="notes/qinghe.txt")
+            is Decision.ALLOW
+        )
+        assert checked(engine, mode, "unknown") is not Decision.ALLOW
+        assert checked(engine, mode, "bash") is not Decision.ALLOW
+    assert (
+        checked(
+            engine, Mode.DEFAULT, "write_file", path="new/deep/file.txt", content="x"
+        )
+        is Decision.ASK
+    )
+    assert (
+        checked(
+            engine,
+            Mode.ACCEPT_EDITS,
+            "write_file",
+            path="new/deep/file.txt",
+            content="x",
+        )
+        is Decision.ALLOW
+    )
+    assert (
+        checked(engine, Mode.ACCEPT_EDITS, "bash", command="pytest -q") is Decision.ASK
+    )
+    assert checked(engine, Mode.BYPASS, "bash", command="pytest -q") is Decision.ALLOW
+    assert (
+        checked(engine, Mode.PLAN, "edit_file", path="new/deep/file.txt")
+        is Decision.ASK
+    )
+    assert (
+        engine.check(Mode.BYPASS, ToolCall("bad", "read_file", "{"), True)[0]
+        is Decision.DENY
+    )
+
+
+def test_rules_priorities_degrade_and_keep_boundaries(tmp_path):
+    user = tmp_path / "user"
+    put(
+        user / ".zhisway/settings.yaml",
+        "default_mode: bypassPermissions\npermissions:\n  allow: ['Write(docs/**)']\n",
+    )
+    put(
+        tmp_path / ".zhisway/settings.yaml",
+        "defaultMode: acceptEdits\npermissions:\n"
+        "  allow: ['Bash(git *)', 'Write(src/**)', 'Write(src/*.txt)']\n"
+        "  deny: ['Bash(git push)', 'Write(docs/a.txt)']\n",
+    )
+    put(
+        tmp_path / ".zhisway/settings.local.yaml",
+        "default_mode: plan\npermissions:\n  allow: ['Write(docs/a.txt)']\n",
+    )
+    engine = new_engine(tmp_path, user_home=user)
+    assert engine.start_mode is Mode.PLAN
+    assert checked(engine, Mode.DEFAULT, "bash", command="git status") is Decision.ALLOW
+    assert checked(engine, Mode.DEFAULT, "bash", command="git push") is Decision.DENY
+    assert (
+        checked(engine, Mode.DEFAULT, "bash", command="git status && echo Qinghe")
+        is Decision.ASK
+    )
+    assert (
+        checked(engine, Mode.DEFAULT, "write_file", path="src/deep/a.txt")
+        is Decision.ALLOW
+    )
+    assert (
+        checked(engine, Mode.DEFAULT, "write_file", path="docs/a.txt") is Decision.ALLOW
+    )
+    put(tmp_path / ".zhisway/settings.local.yaml", "broken: [")
+    degraded = new_engine(tmp_path, user_home=user)
+    assert degraded.start_mode is Mode.ACCEPT_EDITS
+    assert (
+        checked(degraded, Mode.DEFAULT, "write_file", path="docs/a.txt")
+        is Decision.DENY
+    )
+    assert (
+        checked(degraded, Mode.DEFAULT, "write_file", path="docs/another.txt")
+        is Decision.ALLOW
+    )
+
+
+def test_permanent_rules_are_exact_and_reloaded(tmp_path):
+    action = call("bash", command="echo Qinghe*")
+    engine = new_engine(tmp_path, user_home=tmp_path / "home")
+    assert engine.check(Mode.DEFAULT, action)[0] is Decision.ASK
+    engine.persist_local_allow(action)
+    engine.persist_local_allow(action)
+    again = new_engine(tmp_path, user_home=tmp_path / "home")
+    assert again.check(Mode.DEFAULT, action)[0] is Decision.ALLOW
+    assert checked(again, Mode.DEFAULT, "bash", command="echo Qinghe2") is Decision.ASK
+    assert (tmp_path / ".zhisway/settings.local.yaml").read_text(
+        encoding="utf-8"
+    ).count("Qinghe") == 1

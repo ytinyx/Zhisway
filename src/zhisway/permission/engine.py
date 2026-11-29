@@ -1,0 +1,123 @@
+from dataclasses import dataclass
+from pathlib import Path
+
+from ..llm import ToolCall
+from ..tool import parse_arguments
+from . import Category, Decision, Mode, parse_mode
+from .blacklist import hits_blacklist
+from .persist import store_allow
+from .rule import RuleSet, exact_pattern
+from .sandbox import (
+    is_protected_setting,
+    project_target,
+    resolve_root,
+    search_pattern_is_relative,
+)
+from .settings import (
+    SettingsError,
+    categorize,
+    extract_target,
+    friendly_name,
+    load_settings,
+    to_rule_set,
+)
+
+
+def mode_fallback(mode: Mode, category: Category) -> Decision:
+    if category is Category.READ or mode is Mode.BYPASS:
+        return Decision.ALLOW
+    if mode is Mode.ACCEPT_EDITS and category is Category.WRITE:
+        return Decision.ALLOW
+    return Decision.ASK
+
+
+@dataclass
+class Engine:
+    root: Path | None
+    user: RuleSet
+    project: RuleSet
+    local: RuleSet
+    local_path: Path
+    start_mode: Mode
+
+    def check(
+        self, mode: Mode, call: ToolCall, read_only: bool = False
+    ) -> tuple[Decision, str]:
+        target, is_file, valid = extract_target(call)
+        category = categorize(call.name, read_only)
+        if call.name == "bash" and target and hits_blacklist(target):
+            return Decision.DENY, "命中危险命令黑名单"
+        if is_file:
+            if not valid:
+                return Decision.DENY, "无法解析文件路径参数"
+            resolved = project_target(self.root, target)
+            if resolved is None:
+                return Decision.DENY, "路径在项目目录之外或无法解析"
+            target = resolved
+            if category is Category.WRITE and is_protected_setting(target):
+                return Decision.DENY, "权限设置需要由用户或永久授权更新"
+            if call.name in ("glob", "grep"):
+                key = "pattern" if call.name == "glob" else "glob"
+                pattern = parse_arguments(call.input).get(key, "")
+                if not isinstance(pattern, str) or not search_pattern_is_relative(
+                    pattern
+                ):
+                    return Decision.DENY, "搜索模式必须留在项目目录内"
+        elif not valid:
+            return Decision.ASK, "未知工具或缺少可验证的命令"
+        friendly = friendly_name(call.name)
+        for scope in (self.local, self.project, self.user):
+            decision = scope.match(friendly, target)
+            if decision is not None:
+                return decision, "匹配权限拒绝规则" if decision is Decision.DENY else ""
+        decision = mode_fallback(mode, category)
+        return (
+            decision,
+            f"{mode} 模式下需要确认{'文件写入' if category is Category.WRITE else '命令执行'}"
+            if decision is Decision.ASK
+            else "",
+        )
+
+    def persist_local_allow(self, call: ToolCall) -> None:
+        target, is_file, valid = extract_target(call)
+        if not valid or self.root is None:
+            raise SettingsError("此调用没有可保存的精确规则")
+        if is_file:
+            target = project_target(self.root, target)
+            if target is None or is_protected_setting(target):
+                raise SettingsError("无法保存越界或受保护路径")
+        elif hits_blacklist(target):
+            raise SettingsError("危险命令不能写入永久规则")
+        if project_target(self.root, str(self.local_path)) is None:
+            raise SettingsError("本地权限文件不在项目内")
+        rule = f"{friendly_name(call.name)}({exact_pattern(target)})"
+        self.local = to_rule_set(store_allow(self.local_path, rule))
+
+
+def new_engine(root: Path, *, user_home: Path | None = None) -> Engine:
+    local_path = root / ".zhisway/settings.local.yaml"
+    try:
+        resolved = resolve_root(root)
+    except (OSError, RuntimeError, ValueError):
+        return Engine(None, RuleSet(), RuleSet(), RuleSet(), local_path, Mode.DEFAULT)
+    local_path = resolved / ".zhisway/settings.local.yaml"
+    home = user_home if user_home is not None else Path.home()
+    settings = []
+    for path in (
+        home / ".zhisway/settings.yaml",
+        resolved / ".zhisway/settings.yaml",
+        local_path,
+    ):
+        try:
+            settings.append(load_settings(path))
+        except SettingsError:
+            settings.append({})
+    start = Mode.DEFAULT
+    for entry in reversed(settings):
+        value = entry.get("default_mode", entry.get("defaultMode"))
+        if isinstance(value, str):
+            start, valid = parse_mode(value)
+            if valid:
+                break
+    user, project, local = (to_rule_set(entry) for entry in settings)
+    return Engine(resolved, user, project, local, local_path, start)

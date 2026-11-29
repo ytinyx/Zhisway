@@ -1,0 +1,9 @@
+# 用户、项目、本地三个层级读取同一结构。
+# 复制为 .zhisway/settings.yaml 可共享项目规则。
+default_mode: default
+permissions:
+  allow:
+    - Bash(git status)
+  deny:
+    - Read(.env)
+    - Write(.env)

@@ -2,6 +2,7 @@
 /books/
 /zhisway.yaml
 /.zhisway/config.yaml
+/.zhisway/settings.local.yaml
 /.zhisway/logs/
 /.venv/
 /.uv-cache/
