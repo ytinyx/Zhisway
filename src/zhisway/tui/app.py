@@ -1,12 +1,18 @@
+import asyncio
+from contextlib import suppress
 from enum import Enum
 from pathlib import Path
+from time import monotonic
 from typing import ClassVar
 
+from rich.console import RenderableType
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.driver import Driver
+from textual.message import Message
+from textual.timer import Timer
 from textual.widgets import OptionList, RichLog, Static, TextArea
 
 from .. import __version__
@@ -15,13 +21,33 @@ from ..conversation import Conversation
 from ..llm import Provider
 from ..prompt import render_banner
 from .select import provider_at, provider_options
-from .view import statusbar
+from .stream import _consume_stream, _refresh_streaming, _tick
+from .view import statusbar, user_block
 
 
 class SessionState(Enum):
     SELECTING = "selecting"
     IDLE = "idle"
     STREAMING = "streaming"
+
+
+class ChatInput(TextArea):
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("enter", "submit", "提交", priority=True),
+        Binding("alt+enter,ctrl+j", "newline", "换行", priority=True),
+    ]
+
+    class Submitted(Message):
+        def __init__(self, text: str) -> None:
+            super().__init__()
+            self.text = text
+
+    def action_submit(self) -> None:
+        self.post_message(self.Submitted(self.text))
+
+    def action_newline(self) -> None:
+        start, end = self.selection
+        self.replace("\n", start, end, maintain_selection_offset=False)
 
 
 class ZhiswayApp(App[None]):
@@ -91,6 +117,11 @@ class ZhiswayApp(App[None]):
         self.state = SessionState.SELECTING if len(providers) > 1 else SessionState.IDLE
         self.provider: Provider | None = None
         self.conv = Conversation()
+        self.turn_start = 0.0
+        self.cur_reply = ""
+        self._spinner_index = 0
+        self._stream_task: asyncio.Task[None] | None = None
+        self._timer: Timer | None = None
 
     def compose(self) -> ComposeResult:
         if self.state is SessionState.SELECTING:
@@ -101,7 +132,7 @@ class ZhiswayApp(App[None]):
                 yield Static(id="streaming", markup=False)
             with Horizontal(id="composer"):
                 yield Static("❯", id="input-prompt", markup=False)
-                yield TextArea(id="input", placeholder="输入问题")
+                yield ChatInput(id="input", placeholder="输入问题")
             yield Static(id="statusbar", markup=False)
 
     async def on_mount(self) -> None:
@@ -130,9 +161,54 @@ class ZhiswayApp(App[None]):
         )
         self.query_one("#input", TextArea).focus()
 
+    async def on_chat_input_submitted(self, event: ChatInput.Submitted) -> None:
+        await self.submit(event.text)
+
+    async def submit(self, text: str) -> None:
+        if self.state is not SessionState.IDLE or not text.strip():
+            return
+        if text.strip() == "/exit":
+            await self.action_quit()
+            return
+
+        self.state = SessionState.STREAMING
+        self.turn_start = monotonic()
+        self.cur_reply = ""
+        self._spinner_index = 0
+        self._append_log(user_block(text))
+        self.query_one("#input", ChatInput).clear()
+        self.query_one("#streaming-area").display = True
+        _refresh_streaming(self)
+        self._timer = self.set_interval(0.1, lambda: _tick(self))
+        self._stream_task = asyncio.create_task(_consume_stream(self, text))
+
+    def _append_log(self, block: RenderableType) -> None:
+        log = self.query_one("#log", RichLog)
+        log.write(block, scroll_end=log.is_vertical_scroll_end)
+
+    def _stop_timer(self) -> None:
+        if self._timer is not None:
+            self._timer.stop()
+            self._timer = None
+
+    def _finish_streaming(self) -> None:
+        self._stop_timer()
+        self._stream_task = None
+        self.cur_reply = ""
+        self.query_one("#streaming", Static).update("")
+        self.query_one("#streaming-area").display = False
+        self.state = SessionState.IDLE
+
     async def action_quit(self) -> None:
+        self._stop_timer()
         try:
+            task = self._stream_task
+            if task is not None and not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
             if self.provider is not None:
-                await self.provider.aclose()
+                provider, self.provider = self.provider, None
+                await provider.aclose()
         finally:
             self.exit()
