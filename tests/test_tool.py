@@ -414,3 +414,84 @@ def test_glob_reports_limits_and_errors(tmp_path):
     assert _run_tool(tool, pattern="**/*.txt") == Result("无匹配")
     assert _run_tool(tool, pattern="*.py", path="absent").is_error
     assert _run_tool(tool, pattern=str(tmp_path / "*.py")).is_error
+
+
+def _slow_grep_worker(sender, *args):
+    import time
+
+    time.sleep(15)
+    sender.close()
+
+
+def test_grep_matches_lines_and_glob(tmp_path):
+    from zhisway.tool.grep_tool import GrepTool
+
+    (tmp_path / "notes").mkdir()
+    (tmp_path / "notes/qinghe.txt").write_text("标题\n代号=青禾\n", encoding="utf-8")
+    (tmp_path / "skip.py").write_text("代号=青禾", encoding="utf-8")
+    (tmp_path / "notes/bin.txt").write_bytes(b"\x00" + "代号=青禾".encode())
+    tool = GrepTool(tmp_path)
+    matched = _run_tool(tool, pattern="^代号=", glob="*.txt")
+    assert matched.content == "notes/qinghe.txt:2:代号=青禾"
+    assert (
+        _run_tool(tool, pattern="青禾", glob="notes/*.txt").content == matched.content
+    )
+    assert "正则" in _run_tool(tool, pattern="[").content
+    assert _run_tool(tool, pattern="missing").content == "无命中"
+    assert _run_tool(tool, pattern="青禾", path="absent").is_error
+
+
+def test_grep_bounded_scan(tmp_path):
+    from zhisway.tool.grep_tool import GrepTool
+
+    file = tmp_path / "qinghe.txt"
+    file.write_bytes(
+        b"heading\n" + b"x" * (1024 * 1024 + 17) + "\n代号=青禾\n".encode() + b"\xff\n"
+    )
+    tool = GrepTool(tmp_path)
+    after_long_line = _run_tool(tool, pattern="青禾")
+    assert "qinghe.txt:3:代号=青禾" in after_long_line.content
+    assert "未完整搜索" in after_long_line.content
+
+    file.write_text("青禾\n" * 101, encoding="utf-8")
+    bounded = _run_tool(tool, pattern="青禾")
+    assert len(bounded.content.splitlines()) == 101
+    assert bounded.content.endswith("[truncated]")
+
+    file.write_text("青禾" * 50_000, encoding="utf-8")
+    bounded = _run_tool(tool, pattern="青禾")
+    assert len(bounded.content.encode()) <= 256 * 1024
+    assert bounded.content.endswith("[truncated]")
+
+
+def test_grep_reaps_worker_on_timeout_and_cancel(tmp_path, monkeypatch):
+    import json
+    import multiprocessing
+
+    from zhisway.tool import grep_tool
+
+    process_type = type(multiprocessing.get_context("spawn").Process())
+    original_close = process_type.close
+    exit_codes = []
+
+    def record_close(process):
+        exit_codes.append(process.exitcode)
+        original_close(process)
+
+    monkeypatch.setattr(process_type, "close", record_close)
+    monkeypatch.setattr(grep_tool, "_scan_in_child", _slow_grep_worker)
+    registry = Registry()
+    registry.register(grep_tool.GrepTool(tmp_path))
+    args = json.dumps({"pattern": "青禾"})
+
+    async def check():
+        timed = await asyncio.wait_for(registry.execute("grep", args, timeout=0.3), 4)
+        assert timed.is_error and "超时" in timed.content and exit_codes[0] is not None
+        task = asyncio.create_task(registry.execute("grep", args))
+        await asyncio.sleep(0.12)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 4)
+        assert exit_codes[1] is not None
+
+    asyncio.run(check())
