@@ -107,7 +107,17 @@ def matching_files(
         except (FileNotFoundError, NotADirectoryError, PermissionError):
             return
 
-    yield from walk(root, 0)
+    matches = walk(root, 0)
+    if parts.count("**") < 2 and ".." not in parts:
+        yield from matches
+        return
+
+    seen_paths: set[str] = set()
+    for path in matches:
+        spelling = path.as_posix()
+        if spelling not in seen_paths:
+            seen_paths.add(spelling)
+            yield path
 
 
 def _find(root: Path, pattern: str, cancelled: Event, work_dir: Path) -> Result:

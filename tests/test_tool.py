@@ -618,6 +618,24 @@ def test_glob_adjacent_recursive_segments_match_each_path_once(tmp_path, pattern
     assert result.content.splitlines() == ["main.py", "notes/archive/sample.py"]
 
 
+@pytest.mark.parametrize("count", [51, 101])
+def test_glob_separated_recursive_segments_count_unique_sorted_paths(tmp_path, count):
+    from zhisway.tool.glob_tool import GlobTool
+
+    nested = tmp_path / "notes" / "archive"
+    nested.mkdir(parents=True)
+    for index in reversed(range(count)):
+        (nested / f"{index:03d}.py").touch()
+
+    result = _run_tool(GlobTool(tmp_path), pattern="**/*/**/*.py")
+
+    expected = [f"notes/archive/{index:03d}.py" for index in range(min(count, 100))]
+    if count > 100:
+        expected.append("[truncated]")
+    assert not result.is_error
+    assert result.content.splitlines() == expected
+
+
 def test_glob_reports_limits_and_errors(tmp_path):
     from zhisway.tool.glob_tool import GlobTool
 
@@ -656,6 +674,18 @@ def test_grep_matches_lines_and_glob(tmp_path):
     assert "正则" in _run_tool(tool, pattern="[").content
     assert _run_tool(tool, pattern="missing").content == "无命中"
     assert _run_tool(tool, pattern="青禾", path="absent").is_error
+
+
+def test_grep_separated_recursive_segments_scan_each_path_once(tmp_path):
+    from zhisway.tool.grep_tool import GrepTool
+
+    nested = tmp_path / "notes" / "archive"
+    nested.mkdir(parents=True)
+    (nested / "qinghe.txt").write_text("标题\n代号=青禾\n", encoding="utf-8")
+
+    result = _run_tool(GrepTool(tmp_path), pattern="^代号=", glob="**/*/**/*.txt")
+
+    assert result == Result("notes/archive/qinghe.txt:2:代号=青禾")
 
 
 def test_grep_bounded_scan(tmp_path):
