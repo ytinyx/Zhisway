@@ -25,10 +25,11 @@ from ..llm import Provider, Usage
 from ..llm.call_log import ModelCallLog
 from ..permission import Outcome
 from ..permission.engine import Engine
-from ..prompt import EXECUTE_DIRECTIVE, render_banner
+from ..prompt import render_banner
 from ..tool import Registry
+from .commands import dispatch_command
 from .select import provider_at, provider_options
-from .stream import _consume_agent_events, _refresh_streaming, _tick
+from .stream import _consume_agent_events, _consume_compact, _refresh_streaming, _tick
 from .view import NoAltScreenDriver, approval_text, statusbar, user_block
 
 
@@ -156,6 +157,7 @@ class ZhiswayApp(App[None]):
         self.conv = Conversation()
         self.turn_start = 0.0
         self.cur_reply = ""
+        self._compact_activity = ""
         self._permission_engine = permission_engine
         self._session = session
         self._runtime: SessionRuntime | None = None
@@ -234,31 +236,33 @@ class ZhiswayApp(App[None]):
     async def submit(self, text: str) -> None:
         if self.state is not SessionState.IDLE or not text.strip():
             return
-        if text.strip() == "/exit":
-            await self.action_quit()
-            return
-        if text.strip() == "/plan":
-            self.mode = Mode.PLAN
-            self.query_one("#input", ChatInput).clear()
-            self._append_log(Text("已进入计划模式（只读工具）", style="dim"))
-            self._refresh_status()
-            return
-        if text.strip() == "/do":
-            self.mode = Mode.NORMAL
-            self._refresh_status()
-            text = EXECUTE_DIRECTIVE
+        self.query_one("#input", ChatInput).clear()
+        if text.strip().startswith("/"):
+            await dispatch_command(self, text.strip())
+        else:
+            self._start_turn(text)
 
+    def _start_turn(self, text: str) -> None:
+        self._begin_streaming()
+        self._append_log(user_block(text))
+        self._stream_task = asyncio.create_task(_consume_agent_events(self, text))
+
+    def _start_compact(self) -> None:
+        if self._runtime is None:
+            self._append_log(Text("当前会话未启用上下文管理", style="dim"))
+            return
+        self._begin_streaming()
+        self._stream_task = asyncio.create_task(_consume_compact(self))
+
+    def _begin_streaming(self) -> None:
         self.state = SessionState.STREAMING
         self._turn_cancel = asyncio.Event()
         self.turn_start = monotonic()
         self.cur_reply = ""
         self._spinner_index = 0
-        self._append_log(user_block(text))
-        self.query_one("#input", ChatInput).clear()
         self.query_one("#streaming-area").display = True
         _refresh_streaming(self)
         self._timer = self.set_interval(0.1, lambda: _tick(self))
-        self._stream_task = asyncio.create_task(_consume_agent_events(self, text))
 
     def _append_log(self, block: RenderableType) -> None:
         log = self.query_one("#log", RichLog)
@@ -301,6 +305,7 @@ class ZhiswayApp(App[None]):
         self._stop_timer()
         self._stream_task = None
         self.cur_reply = ""
+        self._compact_activity = ""
         self._cur_tools.clear()
         self._hide_approval()
         self._turn_cancel = None

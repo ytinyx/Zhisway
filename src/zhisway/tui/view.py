@@ -119,10 +119,14 @@ def streaming_block(
     elapsed_s: int,
     tools: list[tuple[str, str]] | None = None,
     iteration: int = 0,
+    *,
+    activity: str = "",
 ) -> Group:
     round_text = f" · 第 {iteration} 轮" if iteration else ""
-    state = "执行中" if tools else "Imagining…"
+    state = activity or ("执行中" if tools else "Imagining…")
     timer = Text(f"{frame} {state} ({elapsed_s}s{round_text})", style="dim")
+    if activity:
+        return Group(timer)
     if tools:
         return Group(*(tool_line(*tool) for tool in tools), timer)
     if reply:

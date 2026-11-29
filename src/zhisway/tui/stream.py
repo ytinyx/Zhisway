@@ -11,6 +11,7 @@ from textual.widgets import RichLog, Static
 
 from .. import __version__
 from ..agent import Agent, Phase
+from ..compact.compact import CompactEvent, TriggerKind
 from ..llm import ProviderError, Usage
 from .view import (
     error_block,
@@ -32,7 +33,14 @@ def _refresh_streaming(app: ZhiswayApp) -> None:
     frame = _SPINNER_FRAMES[app._spinner_index]
     elapsed_s = int(monotonic() - app.turn_start)
     app.query_one("#streaming", Static).update(
-        streaming_block(app.cur_reply, frame, elapsed_s, app._cur_tools, app._iteration)
+        streaming_block(
+            app.cur_reply,
+            frame,
+            elapsed_s,
+            app._cur_tools,
+            app._iteration,
+            activity=app._compact_activity,
+        )
     )
     if follow:
         area.scroll_end(animate=False)
@@ -46,10 +54,10 @@ def _tick(app: ZhiswayApp) -> None:
         _refresh_streaming(app)
 
 
-async def _consume_agent_events(app: ZhiswayApp, question: str) -> None:
+def _agent(app: ZhiswayApp) -> Agent:
     provider = app.provider
     assert provider is not None
-    agent = Agent(
+    return Agent(
         provider,
         app._tools,
         __version__,
@@ -58,11 +66,47 @@ async def _consume_agent_events(app: ZhiswayApp, question: str) -> None:
         runtime=app._runtime,
     )
 
+
+def _show_compact_stage(app: ZhiswayApp, event: CompactEvent) -> None:
+    if event.error:
+        app._compact_activity = ""
+        app._append_log(Text(f"压缩结束 · {event.error}", style="dim"))
+    elif event.after_tokens is not None:
+        app._compact_activity = ""
+        change = "降至" if event.after_tokens < event.before_tokens else "变为"
+        app._append_log(
+            Text(
+                f"已压缩，估算 Token 从 {event.before_tokens:,} {change} {event.after_tokens:,}",
+                style="dim",
+            )
+        )
+    elif event.trigger is TriggerKind.EMERGENCY:
+        app.cur_reply = ""
+        app._compact_activity = "上下文撞墙，自动压缩中"
+    else:
+        app._compact_activity = "正在压缩上下文"
+    _refresh_streaming(app)
+
+
+async def _consume_compact(app: ZhiswayApp) -> None:
     try:
         async with aclosing(
-            agent.run(app.conv, question, app.mode, app._turn_cancel)
+            _agent(app).run_force_compact(app.conv, app.mode, app._turn_cancel)
         ) as events:
             async for event in events:
+                _show_compact_stage(app, event)
+    finally:
+        app._finish_streaming()
+
+
+async def _consume_agent_events(app: ZhiswayApp, question: str) -> None:
+    try:
+        async with aclosing(
+            _agent(app).run(app.conv, question, app.mode, app._turn_cancel)
+        ) as events:
+            async for event in events:
+                if event.compact is not None:
+                    _show_compact_stage(app, event.compact)
                 if event.approval is not None:
                     app._show_approval(event.approval)
                 if event.err is not None:
