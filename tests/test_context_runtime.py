@@ -11,11 +11,30 @@ from zhisway.compact.compact import TriggerKind
 from zhisway.compact.state import SessionContext
 from zhisway.config import ProviderConfig
 from zhisway.conversation import Conversation
-from zhisway.llm import PromptTooLongError, StreamEvent, ToolCall, Usage, new_provider
+from zhisway.llm import (
+    PromptTooLongError,
+    ProviderError,
+    StreamEvent,
+    ToolCall,
+    ToolResult,
+    Usage,
+    new_provider,
+)
 from zhisway.permission.engine import new_engine
 from zhisway.tool import new_default_registry
 
-_SUMMARY = "<analysis>discard</analysis><summary>此前用代号青禾沟通。继续回答最新问题。</summary>"
+_SUMMARY = """<analysis>discard</analysis><summary>
+## 1 主要请求和意图
+此前用代号青禾沟通。继续回答最新问题。
+## 2 关键技术概念
+## 3 文件和代码段
+## 4 错误和修复
+## 5 问题解决过程
+## 6 所有用户消息原文
+## 7 待办任务
+## 8 当前工作
+## 9 可能的下一步
+</summary>"""
 
 
 def test_history_replacement_copies_input_and_output():
@@ -137,7 +156,7 @@ def test_agent_emergency_retries_the_same_question_through_both_sdks(
         convo = Conversation()
         for index in range(8):
             convo.add_user(f"旧任务 {index} " + "x" * 6000)
-            convo.add_assistant("旧过程 " + "x" * 3000)
+            convo.add_assistant(f"旧过程 {index} " + "x" * 3000)
         before = convo.messages()
         runtime.anchor = 7000
         runtime.anchor_len = len(before)
@@ -163,7 +182,8 @@ def test_agent_emergency_retries_the_same_question_through_both_sdks(
     assert "tools" not in requests[1]
     assert requests[0]["tools"] == requests[-1]["tools"]
     assert "记得刚才的青禾吗" in str(requests[-1]["messages"])
-    assert "旧任务 0" not in str(requests[-1]["messages"])
+    assert "旧任务 0" in str(requests[-1]["messages"])
+    assert "旧过程 0" not in str(requests[-1]["messages"])
     assert "discard" not in str(requests[-1]["messages"])
 
 
@@ -183,6 +203,38 @@ def test_manual_success_already_has_committed_history(tmp_path):
             if event.after_tokens is not None:
                 assert convo.messages()[0].content.startswith("## 历史会话摘要")
                 cancel.set()
+
+    asyncio.run(check())
+
+
+def test_agent_recomputes_covered_anchor_when_reapplying_spill_after_failure(tmp_path):
+    async def check():
+        convo = Conversation()
+        convo.add_user("打开青禾笔记")
+        convo.add_assistant_with_tool_calls(
+            "", [ToolCall("read_old", "read_file", "{}")]
+        )
+        convo.add_tool_results([ToolResult("read_old", "青" * 18_000)])
+        convo.add_assistant("读到了")
+        initial = convo.messages()
+        runtime = SessionRuntime(SessionContext.create(tmp_path), 100_000)
+        runtime.anchor, runtime.anchor_len = 67_000, convo.length()
+        provider = _ScriptProvider(
+            [StreamEvent(err=ProviderError("request"))],
+            [StreamEvent(text="原文已保存"), StreamEvent(done=True)],
+        )
+        agent = Agent(provider, new_default_registry(tmp_path), runtime=runtime)
+
+        failed = await _run_agent(agent, convo, "第一次追问")
+        assert failed[-1].err is not None and not any(e.compact for e in failed)
+        assert convo.messages() == initial
+        assert (runtime.anchor, runtime.anchor_len) == (67_000, len(initial))
+
+        succeeded = await _run_agent(agent, convo, "再问一次")
+        assert succeeded[-1].done and not any(e.compact for e in succeeded)
+        assert len(provider.requests) == 2
+        assert "原文保存到" in convo.messages()[2].tool_results[0].content
+        assert (runtime.anchor, runtime.anchor_len) == (0, 0)
 
     asyncio.run(check())
 

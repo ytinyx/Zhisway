@@ -2,8 +2,6 @@ import asyncio
 import json
 from collections.abc import AsyncGenerator, Awaitable
 from contextlib import aclosing, nullcontext
-from dataclasses import dataclass
-from enum import Enum
 from itertools import groupby
 from typing import Any
 
@@ -32,6 +30,7 @@ from ..prompt import build_system_prompt
 from ..prompt.environment import gather_environment
 from ..prompt.reminder import plan_reminder
 from ..tool import Registry, Result, parse_arguments
+from .event import ApprovalRequest, Event, Phase, ToolEvent
 from .runtime import SessionRuntime
 
 _CALL_ENDINGS = {"tool_use", "tool_calls", "stop"}
@@ -46,41 +45,6 @@ NOTICE_CANCELLED = "（已取消。）"
 
 class _TurnCancelled(Exception):
     pass
-
-
-class Phase(Enum):
-    START = "start"
-    END = "end"
-
-
-@dataclass
-class ToolEvent:
-    phase: Phase
-    name: str
-    args_preview: str
-    result: Result | None = None
-
-
-@dataclass
-class ApprovalRequest:
-    name: str
-    args_preview: str
-    reason: str
-    respond: asyncio.Future[Outcome]
-    details: str = ""
-
-
-@dataclass
-class Event:
-    text: str = ""
-    tool: ToolEvent | None = None
-    done: bool = False
-    err: Exception | None = None
-    usage: Usage | None = None
-    iter: int = 0
-    notice: str = ""
-    approval: ApprovalRequest | None = None
-    compact: CompactEvent | None = None
 
 
 class Agent:
@@ -162,10 +126,8 @@ class Agent:
                     calls: list[ToolCall] = []
                     terminal: StreamEvent | None = None
                     usage = None
-                    async with aclosing(self._provider.stream(request)) as events:
-                        while (
-                            event := await _interruptible(anext(events, None), cancel)
-                        ) is not None:
+                    async with aclosing(self._stream_once(request, cancel)) as events:
+                        async for event in events:
                             if event.text:
                                 pieces.append(event.text)
                                 yield Event(text=event.text)
@@ -377,6 +339,15 @@ class Agent:
             return self._registry.read_only_definitions()
         return self._registry.definitions()
 
+    async def _stream_once(
+        self, request: Request, cancel: asyncio.Event | None
+    ) -> AsyncGenerator[StreamEvent, None]:
+        async with aclosing(self._provider.stream(request)) as events:
+            while (
+                event := await _interruptible(anext(events, None), cancel)
+            ) is not None:
+                yield event
+
     def _observe_usage(self, usage: Usage | None, convo: Conversation) -> None:
         if self._runtime is not None and usage is not None:
             self._runtime.observe_usage(usage, convo.length())
@@ -436,7 +407,7 @@ class Agent:
                     yield change
                 else:
                     conv.replace_messages(change.messages)
-                    if change.compacted:
+                    if change.compacted or change.anchor_invalidated:
                         runtime.reset_anchor()
                     if change.event is not None:
                         yield change.event

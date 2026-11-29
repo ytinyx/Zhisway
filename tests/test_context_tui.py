@@ -1,6 +1,7 @@
 import asyncio
 
 import pytest
+from test_context_runtime import _SUMMARY
 from textual.widgets import RichLog
 
 from zhisway.compact.state import SessionContext
@@ -10,8 +11,6 @@ from zhisway.permission import Mode
 from zhisway.tool import new_default_registry
 from zhisway.tui import select
 from zhisway.tui.app import SessionState, ZhiswayApp
-
-_SUMMARY = "<analysis>草稿</analysis><summary>用户用代号青禾。正在继续任务。</summary>"
 
 
 class FixtureProvider:

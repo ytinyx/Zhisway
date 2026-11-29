@@ -20,7 +20,12 @@ from .const import (
 )
 from .recovery import build_recovery_attachment
 from .state import RecoveryState
-from .summary_prompt import build_summary_prompt, extract_summary
+from .summary_prompt import (
+    SummaryMessage,
+    build_summary_prompt,
+    extract_summary,
+    restore_user_section,
+)
 from .token import estimate_tokens, message_chars
 
 
@@ -108,12 +113,29 @@ async def run_summary(
 ) -> list[Message]:
     files = recovery.snapshot()
     summary = await ptl_retry(provider, messages, context_window)
-    recent = pick_recent_tail(messages)
+    prior = (
+        messages[0] if messages and isinstance(messages[0], SummaryMessage) else None
+    )
+    history = messages[1 + prior.has_bridge :] if prior is not None else messages
+    earlier = prior.omitted_user_messages if prior is not None else ()
+    originals = earlier + tuple(msg.content for msg in history if msg.role == "user")
+    summary = restore_user_section(summary, originals)
+    if summary is None:
+        raise CompactError("模型摘要缺少完整的九个小节")
+
+    recent = pick_recent_tail(history)
+    replaced = history[: len(history) - len(recent)]
+    omitted = earlier + tuple(msg.content for msg in replaced if msg.role == "user")
     attachment = build_recovery_attachment(files, tools)
-    latest_user = next((msg for msg in reversed(messages) if msg.role == "user"), None)
-    if latest_user is not None and latest_user not in recent:
-        attachment += "\n\n## 最近一条用户请求原文\n" + latest_user.content
-    recovered = [Message("user", f"## 历史会话摘要\n{summary}\n\n{attachment}")]
-    if recent and recent[0].role == "user":
+    has_bridge = bool(recent and recent[0].role == "user")
+    recovered: list[Message] = [
+        SummaryMessage(
+            "user",
+            f"## 历史会话摘要\n{summary}\n\n{attachment}",
+            omitted_user_messages=omitted,
+            has_bridge=has_bridge,
+        )
+    ]
+    if has_bridge:
         recovered.append(Message("assistant", "已加载上下文摘要与恢复信息。"))
     return recovered + recent

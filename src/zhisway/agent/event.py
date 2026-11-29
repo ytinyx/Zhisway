@@ -1,0 +1,43 @@
+from asyncio import Future
+from dataclasses import dataclass
+from enum import Enum
+
+from ..compact.compact import CompactEvent
+from ..llm import Usage
+from ..permission import Outcome
+from ..tool import Result
+
+
+class Phase(Enum):
+    START = "start"
+    END = "end"
+
+
+@dataclass
+class ToolEvent:
+    phase: Phase
+    name: str
+    args_preview: str
+    result: Result | None = None
+
+
+@dataclass
+class ApprovalRequest:
+    name: str
+    args_preview: str
+    reason: str
+    respond: Future[Outcome]
+    details: str = ""
+
+
+@dataclass
+class Event:
+    text: str = ""
+    tool: ToolEvent | None = None
+    done: bool = False
+    err: Exception | None = None
+    usage: Usage | None = None
+    iter: int = 0
+    notice: str = ""
+    approval: ApprovalRequest | None = None
+    compact: CompactEvent | None = None
