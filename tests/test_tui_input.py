@@ -12,6 +12,7 @@ from zhisway.tui.app import ChatInput, ZhiswayApp
 @pytest.mark.parametrize("newline_key", ["shift+enter", "ctrl+j"])
 def test_multiline_draft_is_sent_only_by_enter(monkeypatch, newline_key) -> None:
     requests: list[list[Message]] = []
+    request_received = asyncio.Event()
 
     class RecordingProvider:
         name = "测试模型"
@@ -19,6 +20,7 @@ def test_multiline_draft_is_sent_only_by_enter(monkeypatch, newline_key) -> None
 
         async def stream(self, request: Request) -> AsyncGenerator[StreamEvent, None]:
             requests.append(request.messages)
+            request_received.set()
             yield StreamEvent(text="收到")
             yield StreamEvent(done=True)
 
@@ -37,6 +39,7 @@ def test_multiline_draft_is_sent_only_by_enter(monkeypatch, newline_key) -> None
             assert not requests
 
             await pilot.press("enter")
+            await asyncio.wait_for(request_received.wait(), timeout=2)
             assert composer.text == ""
             assert requests == [[Message("user", "a\nb")]]
 
