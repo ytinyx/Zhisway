@@ -1,10 +1,15 @@
+import asyncio
 import sys
 from pathlib import Path
 
-from .config import ConfigError, load
+from .config import ConfigError, ProviderConfig, load
 from .llm.call_log import ModelCallLog
+from .mcp.config import Config as McpConfig
+from .mcp.config import load_config as load_mcp_config
+from .mcp.config import warn
+from .mcp.manager import Manager
 from .permission.engine import new_engine
-from .tool import new_default_registry
+from .tool import Registry, new_default_registry
 from .tui.app import ZhiswayApp
 from .tui.view import NoAltScreenDriver
 
@@ -20,13 +25,13 @@ def main() -> None:
     secrets = tuple(provider.api_key for provider in config.providers)
     call_log = ModelCallLog(work_dir, secrets=secrets)
     try:
-        ZhiswayApp(
-            config.providers,
-            new_default_registry(work_dir),
-            driver_class=NoAltScreenDriver,
-            call_log=call_log,
-            permission_engine=new_engine(work_dir),
-        ).run()
+        mcp = load_mcp_config(work_dir)
+        if mcp.servers:
+            asyncio.run(_run_with_mcp(config.providers, work_dir, call_log, mcp))
+        else:
+            _app(
+                config.providers, work_dir, call_log, new_default_registry(work_dir)
+            ).run()
     except KeyboardInterrupt:
         return
     except Exception:  # noqa: BLE001
@@ -34,3 +39,34 @@ def main() -> None:
         raise SystemExit(1) from None
     finally:
         call_log.close()
+
+
+def _app(
+    providers: list[ProviderConfig],
+    work_dir: Path,
+    call_log: ModelCallLog,
+    registry: Registry,
+) -> ZhiswayApp:
+    return ZhiswayApp(
+        providers,
+        registry,
+        driver_class=NoAltScreenDriver,
+        call_log=call_log,
+        permission_engine=new_engine(work_dir),
+    )
+
+
+async def _run_with_mcp(
+    providers: list[ProviderConfig],
+    work_dir: Path,
+    call_log: ModelCallLog,
+    config: McpConfig,
+) -> None:
+    registry = new_default_registry(work_dir)
+    async with Manager(config, work_dir) as manager:
+        for tool in manager.tools():
+            try:
+                registry.register(tool)
+            except ValueError:
+                warn("跳过与已注册工具同名的 MCP 工具")
+        await _app(providers, work_dir, call_log, registry).run_async()

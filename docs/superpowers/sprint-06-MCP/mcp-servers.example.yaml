@@ -5,8 +5,9 @@ mcp_servers:
     type: stdio
     command: python
     args: ["examples/mcp_qinghe.py"]
-  example-http:
-    type: http
-    url: "https://mcp.example.com/mcp"
-    headers:
-      Authorization: "Bearer ${EXAMPLE_MCP_TOKEN}"
+  # 使用时取消注释并填写实际服务地址。
+  # example-http:
+  #   type: http
+  #   url: "https://mcp.example.com/mcp"
+  #   headers:
+  #     Authorization: "Bearer ${EXAMPLE_MCP_TOKEN}"

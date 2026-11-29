@@ -63,7 +63,9 @@ def categorize(internal: str, read_only: bool) -> Category:
     return Category.EXEC
 
 
-def extract_target(call: ToolCall) -> tuple[str, bool, bool]:
+def extract_target(
+    call: ToolCall, *, registered: bool = False
+) -> tuple[str, bool, bool]:
     is_file = call.name in _FILES
     try:
         values = parse_arguments(call.input)
@@ -77,4 +79,6 @@ def extract_target(call: ToolCall) -> tuple[str, bool, bool]:
         value = values.get("command")
         if isinstance(value, str) and value.strip():
             return value, False, True
+    elif registered and call.name.startswith("mcp__"):
+        return "", False, True
     return "", is_file, False

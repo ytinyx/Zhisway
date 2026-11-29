@@ -41,9 +41,14 @@ class Engine:
     start_mode: Mode
 
     def check(
-        self, mode: Mode, call: ToolCall, read_only: bool = False
+        self,
+        mode: Mode,
+        call: ToolCall,
+        read_only: bool = False,
+        *,
+        registered: bool = False,
     ) -> tuple[Decision, str]:
-        target, is_file, valid = extract_target(call)
+        target, is_file, valid = extract_target(call, registered=registered)
         category = categorize(call.name, read_only)
         if call.name == "bash" and target and hits_blacklist(target):
             return Decision.DENY, "命中危险命令黑名单"
@@ -78,8 +83,8 @@ class Engine:
             else "",
         )
 
-    def persist_local_allow(self, call: ToolCall) -> None:
-        target, is_file, valid = extract_target(call)
+    def persist_local_allow(self, call: ToolCall, *, registered: bool = False) -> None:
+        target, is_file, valid = extract_target(call, registered=registered)
         if not valid or self.root is None:
             raise SettingsError("此调用没有可保存的精确规则")
         if is_file:
@@ -90,7 +95,11 @@ class Engine:
             raise SettingsError("危险命令不能写入永久规则")
         if project_target(self.root, str(self.local_path)) is None:
             raise SettingsError("本地权限文件不在项目内")
-        rule = f"{friendly_name(call.name)}({exact_pattern(target)})"
+        rule = (
+            call.name
+            if call.name.startswith("mcp__")
+            else f"{friendly_name(call.name)}({exact_pattern(target)})"
+        )
         self.local = to_rule_set(store_allow(self.local_path, rule))
 
 

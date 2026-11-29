@@ -307,14 +307,14 @@ class Agent:
             return Decision.ALLOW, ""
         if self._registry.get(call.name) is None:
             return Decision.DENY, "未知工具"
-        return self._permission_engine.check(mode, call, read_only)
+        return self._permission_engine.check(mode, call, read_only, registered=True)
 
     async def _persist_allow(self, call: ToolCall) -> bool:
         engine = self._permission_engine
         if engine is None or mask_credentials(call.input, self._secrets) != call.input:
             return False
         try:
-            await asyncio.to_thread(engine.persist_local_allow, call)
+            await asyncio.to_thread(engine.persist_local_allow, call, registered=True)
         except (OSError, ValueError):
             return False
         return True

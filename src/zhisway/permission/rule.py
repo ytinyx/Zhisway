@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from . import Decision
 
 _RULE = re.compile(r"([A-Za-z][A-Za-z_0-9]*)(?:\((.*)\))?", re.DOTALL)
+_MCP_RULE = re.compile(r"mcp__[A-Za-z0-9_-]+__(?:[A-Za-z0-9_-]+|\*)")
 _SHELL_OPERATORS = re.compile(r"[\r\n;&|<>\x60$]")
 
 
@@ -16,7 +17,10 @@ class Rule:
 
 
 def parse_rule(value: str, allow: bool) -> Rule | None:
-    match = _RULE.fullmatch(value.strip())
+    value = value.strip()
+    if _MCP_RULE.fullmatch(value):
+        return Rule(value, "", allow)
+    match = _RULE.fullmatch(value)
     if match is None:
         return None
     return Rule(match[1], match[2] or "", allow)
@@ -63,6 +67,14 @@ class RuleSet:
         groups = ((self.deny, Decision.DENY), (self.allow, Decision.ALLOW))
         for rules, decision in groups:
             for rule in rules:
+                if friendly.startswith("mcp__"):
+                    if rule.tool.endswith("__*") and friendly.startswith(
+                        rule.tool[:-1]
+                    ):
+                        return decision
+                    if rule.tool == friendly:
+                        return decision
+                    continue
                 if rule.tool.casefold() != friendly.casefold():
                     continue
                 if (

@@ -159,3 +159,22 @@ def test_search_ignores_link_to_files_outside_project(tmp_path):
     assert "内部青禾" in result.content and "外部青禾" not in result.content
     linked = asyncio.run(registry.execute("glob", '{"pattern":"alias/*.txt"}'))
     assert linked.content == "无匹配"
+
+
+def test_mcp_rules_match_only_the_registered_service(tmp_path):
+    put(
+        tmp_path / ".zhisway/settings.yaml",
+        "permissions:\n"
+        "  allow: ['mcp__qing-he__*']\n"
+        "  deny: ['mcp__qing-he__restricted']\n",
+    )
+    engine = new_engine(tmp_path, user_home=tmp_path / "home")
+    safe = call("mcp__qing-he__lookup")
+    blocked = call("mcp__qing-he__restricted")
+    other = call("mcp__other__lookup")
+    assert engine.check(Mode.DEFAULT, safe)[0] is Decision.ASK
+    assert engine.check(Mode.DEFAULT, safe, registered=True)[0] is Decision.ALLOW
+    assert engine.check(Mode.BYPASS, blocked, registered=True)[0] is Decision.DENY
+    assert engine.check(Mode.DEFAULT, other, registered=True)[0] is Decision.ASK
+    engine.persist_local_allow(other, registered=True)
+    assert engine.check(Mode.DEFAULT, other, registered=True)[0] is Decision.ALLOW
