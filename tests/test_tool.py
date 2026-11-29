@@ -265,3 +265,105 @@ def test_edit_file_preserves_symlink(tmp_path):
         tool, path=alias.name, old_string="小麦", new_string="青禾"
     ).is_error
     assert alias.is_symlink() and not target.exists()
+
+
+def _python_command(*args):
+    import os
+    import shlex
+    import subprocess
+    import sys
+
+    argv = [sys.executable, *args]
+    return subprocess.list2cmdline(argv) if os.name == "nt" else shlex.join(argv)
+
+
+def test_bash_captures_output_and_exit_code(tmp_path, monkeypatch):
+    from zhisway.tool import bash
+
+    tool = bash.BashTool(tmp_path)
+    echo = _run_tool(tool, command="echo Qinghe")
+    assert echo.exit_code == 0 and "Qinghe" in echo.content
+    script = tmp_path / "exit_seven.py"
+    script.write_text(
+        "import os, sys\nprint(os.getcwd())\nprint('error', file=sys.stderr)\nraise SystemExit(7)\n"
+    )
+    failed = _run_tool(tool, command=_python_command(str(script)))
+    assert failed.exit_code == 7 and not failed.is_error
+    assert "stdout:" in failed.content and "stderr:" in failed.content
+    assert str(tmp_path) in failed.content and "error" in failed.content
+
+    async def fail(*args, **kwargs):
+        raise OSError
+
+    with monkeypatch.context() as context:
+        context.setattr(bash, "_start_command", fail)
+        assert _run_tool(tool, command="echo Qinghe").is_error
+
+
+def test_bash_times_out_and_reaps_children(tmp_path):
+    import json
+    import os
+    import time
+
+    from zhisway.tool.bash import BashTool
+
+    parent = tmp_path / "parent.py"
+    parent.write_text(
+        "import pathlib, subprocess, sys\n"
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'])\n"
+        "pathlib.Path('child.pid').write_text(str(p.pid))\n"
+    )
+
+    async def check():
+        registry = Registry()
+        registry.register(BashTool(tmp_path))
+        start = time.monotonic()
+        result = await asyncio.wait_for(
+            registry.execute(
+                "bash",
+                json.dumps({"command": _python_command(str(parent))}),
+                timeout=1.5,
+            ),
+            6,
+        )
+        assert result.is_error and "超时" in result.content
+        assert time.monotonic() - start < 6
+        pid = int((tmp_path / "child.pid").read_text())
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel.OpenProcess.restype = wintypes.HANDLE
+            kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+            if handle := kernel.OpenProcess(0x00100000, False, pid):
+                try:
+                    assert kernel.WaitForSingleObject(handle, 1000) == 0
+                finally:
+                    kernel.CloseHandle(handle)
+
+        active = asyncio.create_task(
+            registry.execute(
+                "bash", json.dumps({"command": _python_command(str(parent))})
+            )
+        )
+        await asyncio.sleep(0.1)
+        active.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(active, 5)
+
+    asyncio.run(check())
+
+
+def test_bash_bounds_combined_output(tmp_path):
+    from zhisway.tool.bash import BashTool
+
+    script = tmp_path / "output.py"
+    script.write_text(
+        "import sys\nprint('a' * 50000)\nprint('b' * 50000, file=sys.stderr)\n"
+    )
+    result = _run_tool(BashTool(tmp_path), command=_python_command(str(script)))
+    assert result.exit_code == 0 and not result.is_error
+    assert len(result.content) <= 30_000 and result.content.endswith("[truncated]")
+    assert "aaaa" in result.content and "bbbb" in result.content
