@@ -81,6 +81,12 @@ uv run --locked zhisway
 
 多个项目共用的服务可放在 `~/.zhisway/config.yaml` 的 `mcp_servers` 中。项目配置中的同名服务整项覆盖用户配置。HTTP 服务用 Streamable HTTP 地址，环境变量和请求头中的 `${VAR}` 会在启动时展开。权限规则可使用 `mcp__qinghe-local__*` 匹配服务提供的工具。
 
+## 上下文管理
+
+长对话会在接近模型窗口时自动压缩。输入 `/compact` 可主动生成摘要，界面显示压缩前后的 Token 估算，按 `Esc` 可取消。每个模型可以配置 `context_window`，单位为 Token。缺省值为 Messages 200,000、Chat Completions 128,000。自动摘要在估算达到窗口减 33,000 时触发，窗口不大于 33,000 时只执行工具结果预算。
+
+超大的工具结果保存在本地 `.zhisway/sessions/<运行ID>/tool-results/`，工具回执携带重读路径。退出后仍可在磁盘查看这些文件，聊天历史随进程结束清空。[上下文验收记录](docs/superpowers/sprint-07-上下文管理/验收记录.md)
+
 ## 查看模型调用日志
 
 从启动 Zhisway 的目录查看 `.zhisway/logs/`。每次启动用一个 JSONL 文件，首次写入时创建。成功、失败或取消的模型调用各占一行，保存消息摘要和条数、计时、接口返回的 Token 用量及错误类别。日志目录由 Git 忽略。
