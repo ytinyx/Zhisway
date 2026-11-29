@@ -5,6 +5,7 @@
 /.zhisway/config.yaml
 /.zhisway/settings.local.yaml
 /.zhisway/logs/
+/.zhisway/sessions/
 /.venv/
 /.uv-cache/
 /.superpowers/sdd/

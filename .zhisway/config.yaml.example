@@ -4,9 +4,12 @@ providers:
     model: replace-with-a-claude-model
     api_key: replace-with-a-local-key
     thinking: true
+    # 单位 Token。省略或填 0 使用协议默认值。
+    context_window: 200000
 
   # - name: 兼容模型
   #   protocol: openai
   #   model: replace-with-a-chat-model
   #   base_url: https://api.example.com/v1
   #   api_key: replace-with-a-local-key
+  #   context_window: 128000

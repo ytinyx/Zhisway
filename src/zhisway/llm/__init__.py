@@ -44,6 +44,7 @@ class Usage:
     output_tokens: int = 0
     cache_write: int = 0
     cache_read: int = 0
+    input_includes_cache: bool = field(default=False, repr=False, compare=False)
 
 
 @dataclass(frozen=True)

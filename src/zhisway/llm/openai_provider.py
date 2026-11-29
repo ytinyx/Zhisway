@@ -149,6 +149,7 @@ class OpenAIProvider:
                                 cache_read=cache
                                 if type(cache) is int and cache >= 0
                                 else 0,
+                                input_includes_cache=True,
                             )
                     if not choices:
                         continue

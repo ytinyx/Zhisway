@@ -5,6 +5,8 @@ from typing import Literal, cast
 import yaml
 
 ProtocolName = Literal["anthropic", "openai"]
+DEFAULT_ANTHROPIC_CONTEXT_WINDOW = 200_000
+DEFAULT_OPENAI_CONTEXT_WINDOW = 128_000
 
 
 @dataclass
@@ -15,6 +17,15 @@ class ProviderConfig:
     model: str
     base_url: str | None = None
     thinking: bool = False
+    context_window: int = 0
+
+
+def effective_context_window(provider: ProviderConfig) -> int:
+    if provider.context_window > 0:
+        return provider.context_window
+    if provider.protocol == "openai":
+        return DEFAULT_OPENAI_CONTEXT_WINDOW
+    return DEFAULT_ANTHROPIC_CONTEXT_WINDOW
 
 
 @dataclass
@@ -76,6 +87,10 @@ def _parse_provider(item: object, index: int) -> ProviderConfig:
     if not isinstance(thinking, bool):
         raise ConfigError(f"{location}.thinking 必须为布尔值 true 或 false")
 
+    context_window = item.get("context_window", 0)
+    if type(context_window) is not int or context_window < 0:
+        raise ConfigError(f"{location}.context_window 必须是非负整数（单位 Token）")
+
     return ProviderConfig(
         name=name,
         protocol=cast(ProtocolName, protocol),
@@ -83,6 +98,7 @@ def _parse_provider(item: object, index: int) -> ProviderConfig:
         model=model,
         base_url=(base_url.strip() or None) if base_url is not None else None,
         thinking=thinking,
+        context_window=context_window,
     )
 
 
