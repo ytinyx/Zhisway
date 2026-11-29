@@ -2,6 +2,7 @@ import asyncio
 import sys
 from pathlib import Path
 
+from . import __version__
 from .compact.state import SessionContext
 from .config import ConfigError, ProviderConfig, load
 from .llm.call_log import ModelCallLog
@@ -16,6 +17,10 @@ from .tui.view import NoAltScreenDriver
 
 
 def main() -> None:
+    if sys.argv[1:] == ["--version"]:
+        print(f"Zhisway {__version__}")
+        return
+
     work_dir = Path.cwd()
     try:
         config = load(work_dir / ".zhisway" / "config.yaml")
