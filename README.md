@@ -64,19 +64,31 @@ uv run --locked zhisway
 
 ### 在另一个项目里使用
 
-先确认两个文件夹各自的用途。
+如果你已经用 DeepSeek 跑通过，可以整份复制现有配置，直接复用模型和 API Key。
 
 1. **Zhisway 源码目录**是你克隆或解压 Zhisway 的文件夹，和上文启动时用的是同一处。里面有 `README.md`、`pyproject.toml` 和 `uv.lock`。先在这个目录打开 PowerShell，下面的命令会自动记下它的路径。
-2. **目标项目目录**是你想让 Zhisway 读文件、改代码或跑测试的那个项目。在资源管理器打开该文件夹，按 `Alt+D` 选中地址栏，再按 `Ctrl+C` 复制完整路径。第一次在这里使用时，在这个目录下准备 `.zhisway/config.yaml`，按上文填好模型和密钥。[模型配置模板](.zhisway/config.yaml.example)
+2. **目标项目目录**是你想让 Zhisway 读文件、改代码或跑测试的那个项目。在资源管理器打开该文件夹，按 `Alt+D` 选中地址栏，再按 `Ctrl+C` 复制完整路径。目标项目用 Git 时，先在它自己的 `.gitignore` 里加一行 `/.zhisway/config.yaml`，让含密钥的配置留在本机。
 
-在 Zhisway 源码目录运行下面这段。提示出现时粘贴刚复制的目标项目路径，按回车。
+在 Zhisway 源码目录运行下面这段。提示出现时粘贴目标项目路径并按回车。脚本会把源码目录下的 `.zhisway/config.yaml` 复制到目标项目的相同位置。目标项目已有这份文件时，直接用现有配置启动。
 
 ```powershell
 $zhiswaySource = (Get-Location).Path
+$sourceConfig = Join-Path $zhiswaySource '.zhisway/config.yaml'
 $targetProject = Read-Host '粘贴你想让 Zhisway 操作的项目文件夹路径'
 Set-Location -LiteralPath $targetProject -ErrorAction Stop
+
+if (-not (Test-Path -LiteralPath '.zhisway/config.yaml')) {
+    if (-not (Test-Path -LiteralPath $sourceConfig -PathType Leaf)) {
+        throw '找不到 Zhisway 源码目录下的 .zhisway/config.yaml，请先完成模型配置。'
+    }
+    New-Item -Path '.zhisway' -ItemType Directory -Force -ErrorAction Stop | Out-Null
+    Copy-Item -LiteralPath $sourceConfig -Destination '.zhisway/config.yaml' -ErrorAction Stop
+}
+
 uv run --project $zhiswaySource --locked zhisway
 ```
+
+`config.yaml` 在各项目中是独立副本。以后更换模型或 API Key 时，更新你正在使用的项目里的那份配置。
 
 `--project` 告诉 uv 从哪里找到 Zhisway 程序。`Set-Location` 决定 Zhisway 在哪个项目工作。启动后，界面顶部显示目标项目路径，本地权限、会话文件和日志也保存在这个项目下。[临时项目启动与使用示例](docs/superpowers/sprint-03-Agent循环/设计.md#验收)
 
