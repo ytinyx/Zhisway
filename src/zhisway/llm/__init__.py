@@ -42,6 +42,22 @@ class Message:
 class Usage:
     input_tokens: int = 0
     output_tokens: int = 0
+    cache_write: int = 0
+    cache_read: int = 0
+
+
+@dataclass(frozen=True)
+class System:
+    stable: str = ""
+    environment: str = ""
+
+
+@dataclass
+class Request:
+    messages: list[Message] = field(default_factory=list)
+    tools: list[ToolDefinition] = field(default_factory=list)
+    system: System = field(default_factory=System)
+    reminder: str = ""
 
 
 @dataclass
@@ -62,12 +78,7 @@ class Provider(Protocol):
     @property
     def model(self) -> str: ...
 
-    def stream(
-        self,
-        messages: list[Message],
-        tools: list[ToolDefinition] | None = None,
-        system_suffix: str = "",
-    ) -> AsyncGenerator[StreamEvent, None]: ...
+    def stream(self, request: Request) -> AsyncGenerator[StreamEvent, None]: ...
 
     async def aclose(self) -> None: ...
 

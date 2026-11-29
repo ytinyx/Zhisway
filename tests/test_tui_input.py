@@ -4,7 +4,7 @@ from collections.abc import AsyncGenerator
 import pytest
 
 from zhisway.config import ProviderConfig
-from zhisway.llm import Message, StreamEvent
+from zhisway.llm import Message, Request, StreamEvent
 from zhisway.tui import select
 from zhisway.tui.app import ChatInput, ZhiswayApp
 
@@ -17,10 +17,8 @@ def test_multiline_draft_is_sent_only_by_enter(monkeypatch, newline_key) -> None
         name = "测试模型"
         model = "example-chat"
 
-        async def stream(
-            self, messages: list[Message]
-        ) -> AsyncGenerator[StreamEvent, None]:
-            requests.append(messages)
+        async def stream(self, request: Request) -> AsyncGenerator[StreamEvent, None]:
+            requests.append(request.messages)
             yield StreamEvent(text="收到")
             yield StreamEvent(done=True)
 

@@ -6,11 +6,11 @@ from typing import Any, Literal
 from anthropic import APIConnectionError, APIStatusError, AsyncAnthropic
 
 from ..config import ProviderConfig
-from ..prompt import effective_system
 from . import (
     ROLE_TOOL,
     Message,
     ProviderError,
+    Request,
     StreamEvent,
     ToolCall,
     ToolDefinition,
@@ -64,6 +64,38 @@ def _to_anthropic_messages(messages: list[Message]) -> list[dict[str, Any]]:
     return result
 
 
+def _request_messages(request: Request) -> list[dict[str, Any]]:
+    messages = _to_anthropic_messages(request.messages)
+    if request.reminder:
+        reminder = {"type": "text", "text": request.reminder}
+        if messages and messages[-1]["role"] == "user":
+            content = messages[-1]["content"]
+            blocks = (
+                [{"type": "text", "text": content}]
+                if isinstance(content, str)
+                else content
+            )
+            messages[-1]["content"] = [*blocks, reminder]
+        else:
+            messages.append({"role": "user", "content": [reminder]})
+    return messages
+
+
+def _system_blocks(request: Request) -> list[dict[str, Any]]:
+    blocks: list[dict[str, Any]] = []
+    if request.system.stable:
+        blocks.append(
+            {
+                "type": "text",
+                "text": request.system.stable,
+                "cache_control": {"type": "ephemeral"},
+            }
+        )
+    if request.system.environment:
+        blocks.append({"type": "text", "text": request.system.environment})
+    return blocks
+
+
 def _capture_usage(
     call: ModelCall | None, counts: dict[str, int], usage: object
 ) -> bool:
@@ -107,12 +139,7 @@ class AnthropicProvider:
             max_retries=0,
         )
 
-    async def stream(
-        self,
-        messages: list[Message],
-        tools: list[ToolDefinition] | None = None,
-        system_suffix: str = "",
-    ) -> AsyncGenerator[StreamEvent, None]:
+    async def stream(self, request: Request) -> AsyncGenerator[StreamEvent, None]:
         call = (
             self._call_log.begin(
                 provider=self.name, protocol="anthropic", model=self.model
@@ -129,15 +156,16 @@ class AnthropicProvider:
         headers: dict[int, ToolCall] = {}
         fragments: dict[int, list[str]] = {}
         try:
-            request_messages = _to_anthropic_messages(messages)
+            request_messages = _request_messages(request)
             params = {
                 "model": self.model,
                 "max_tokens": 4096,
-                "system": effective_system(system_suffix),
+                "system": _system_blocks(request),
                 "messages": request_messages,
             }
-            if tools:
-                params["tools"] = _to_anthropic_tools(tools)
+            if request.tools:
+                params["tools"] = _to_anthropic_tools(request.tools)
+            if request.tools or any(message.tool_calls for message in request.messages):
                 params["thinking"] = {"type": "disabled"}
             elif self._thinking:
                 params["thinking"] = {"type": "enabled", "budget_tokens": 2048}
@@ -217,7 +245,12 @@ class AnthropicProvider:
             input_total = _input_total(usage_counts)
             if input_total is not None and final_output_received:
                 yield StreamEvent(
-                    usage=Usage(input_total, usage_counts["output_tokens"])
+                    usage=Usage(
+                        input_total,
+                        usage_counts["output_tokens"],
+                        cache_write=usage_counts.get("cache_creation_input_tokens", 0),
+                        cache_read=usage_counts.get("cache_read_input_tokens", 0),
+                    )
                 )
             calls = [
                 ToolCall(

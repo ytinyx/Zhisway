@@ -91,6 +91,15 @@ def _http_replies(replies, bodies):
     return httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
 
+def _sdk_stream(provider, messages, definitions=None, environment=""):
+    from zhisway.llm import Request, System
+    from zhisway.prompt import build_system_prompt
+
+    return provider.stream(
+        Request(messages, definitions or [], System(build_system_prompt(), environment))
+    )
+
+
 def _anthropic_provider(monkeypatch, replies, bodies, *, call_log=None):
     from anthropic import AsyncAnthropic
 
@@ -130,7 +139,9 @@ def test_anthropic_tool_stream_and_replay(tmp_path, monkeypatch):
     async def check():
         try:
             user = Message("user", _QUESTION)
-            first = [event async for event in provider.stream([user], definitions)]
+            first = [
+                event async for event in _sdk_stream(provider, [user], definitions)
+            ]
             assert "".join(event.text for event in first) == _PREFACE
             terminal = first[-1]
             assert terminal.done and terminal.finish_reason == "tool_use"
@@ -152,9 +163,11 @@ def test_anthropic_tool_stream_and_replay(tmp_path, monkeypatch):
                     ],
                 ),
             ]
-            replay = [event async for event in provider.stream(history, definitions)]
+            replay = [
+                event async for event in _sdk_stream(provider, history, definitions)
+            ]
             assert "".join(event.text for event in replay) == "**青禾**"
-            assert [event async for event in provider.stream([user])][-1].done
+            assert [event async for event in _sdk_stream(provider, [user])][-1].done
         finally:
             await provider.aclose()
 
@@ -201,8 +214,8 @@ def test_anthropic_raw_arguments_and_failed_stream(tmp_path, monkeypatch):
                 events.append(
                     [
                         event
-                        async for event in provider.stream(
-                            [Message("user", _QUESTION)], definitions
+                        async for event in _sdk_stream(
+                            provider, [Message("user", _QUESTION)], definitions
                         )
                     ]
                 )
@@ -320,7 +333,9 @@ def test_openai_tool_stream_and_replay(tmp_path, monkeypatch):
     async def check():
         try:
             user = Message("user", _QUESTION)
-            events = [event async for event in provider.stream([user], definitions)]
+            events = [
+                event async for event in _sdk_stream(provider, [user], definitions)
+            ]
             assert "".join(event.text for event in events) == _PREFACE
             terminal = events[-1]
             assert terminal.done and terminal.finish_reason == "tool_calls"
@@ -342,9 +357,11 @@ def test_openai_tool_stream_and_replay(tmp_path, monkeypatch):
                     ],
                 ),
             ]
-            replay = [event async for event in provider.stream(history, definitions)]
+            replay = [
+                event async for event in _sdk_stream(provider, history, definitions)
+            ]
             assert "".join(event.text for event in replay) == "**青禾**"
-            assert [event async for event in provider.stream([user])][-1].done
+            assert [event async for event in _sdk_stream(provider, [user])][-1].done
         finally:
             await provider.aclose()
 
@@ -389,8 +406,8 @@ def test_openai_finish_reasons_and_thinking(tmp_path, monkeypatch):
             results = [
                 [
                     event
-                    async for event in provider.stream(
-                        [Message("user", _QUESTION)], definitions
+                    async for event in _sdk_stream(
+                        provider, [Message("user", _QUESTION)], definitions
                     )
                 ]
                 for _ in reasons
@@ -439,15 +456,17 @@ def test_tool_request_logs(tmp_path, monkeypatch):
         async def check(provider):
             try:
                 user = Message("user", _QUESTION)
-                events = [event async for event in provider.stream([user], definitions)]
+                events = [
+                    event async for event in _sdk_stream(provider, [user], definitions)
+                ]
                 history = [
                     user,
                     Message("assistant", tool_calls=events[-1].tool_calls),
                     Message("tool", tool_results=[ToolResult("call", "代号=青禾")]),
                 ]
-                assert [event async for event in provider.stream(history, definitions)][
-                    -1
-                ].done
+                assert [
+                    event async for event in _sdk_stream(provider, history, definitions)
+                ][-1].done
             finally:
                 await provider.aclose()
 
@@ -473,8 +492,8 @@ class _ScriptProvider:
         self.scripts = scripts
         self.requests = []
 
-    async def stream(self, messages, tools=None):
-        self.requests.append((messages, tools))
+    async def stream(self, request):
+        self.requests.append((request.messages, request.tools or None))
         for event in self.scripts[len(self.requests) - 1]:
             if isinstance(event, Exception):
                 raise event
@@ -1042,7 +1061,7 @@ def test_tui_richlog_limits_physical_tool_rows(tmp_path, monkeypatch):
     asyncio.run(check())
 
 
-def test_provider_reports_usage_and_system_suffix(tmp_path, monkeypatch):
+def test_provider_reports_usage_and_environment(tmp_path, monkeypatch):
     from zhisway.llm import Usage
 
     definitions = new_default_registry(tmp_path).definitions()
@@ -1057,8 +1076,11 @@ def test_provider_reports_usage_and_system_suffix(tmp_path, monkeypatch):
             try:
                 return [
                     event
-                    async for event in active.stream(
-                        [Message("user", _QUESTION)], definitions, "限定为只读模式"
+                    async for event in _sdk_stream(
+                        active,
+                        [Message("user", _QUESTION)],
+                        definitions,
+                        "限定为只读模式",
                     )
                 ]
             finally:
@@ -1071,7 +1093,7 @@ def test_provider_reports_usage_and_system_suffix(tmp_path, monkeypatch):
         assert events[-1].done
         body = requests[0]
         if factory is _anthropic_provider:
-            assert body["system"].endswith("\n\n限定为只读模式")
+            assert body["system"][-1]["text"] == "限定为只读模式"
         else:
             assert body["messages"][0]["content"].endswith("\n\n限定为只读模式")
             assert body["stream_options"] == {"include_usage": True}
@@ -1256,12 +1278,12 @@ def test_loop_plan_blocks_undeclared_effects(tmp_path):
     from zhisway.agent import Agent, Mode
     from zhisway.conversation import Conversation
     from zhisway.llm import StreamEvent
-    from zhisway.prompt import PLAN_MODE_REMINDER
+    from zhisway.prompt.reminder import plan_reminder
 
     class PlanProvider(_ScriptProvider):
-        async def stream(self, messages, tools=None, system_suffix=""):
-            assert system_suffix == PLAN_MODE_REMINDER
-            async for event in super().stream(messages, tools):
+        async def stream(self, request):
+            assert request.reminder == plan_reminder(not self.requests)
+            async for event in super().stream(request):
                 yield event
 
     provider = PlanProvider(
@@ -1287,7 +1309,7 @@ def test_loop_plan_blocks_undeclared_effects(tmp_path):
 def test_loop_tui_plan_do_and_usage(tmp_path, monkeypatch):
     from zhisway.agent import Mode
     from zhisway.llm import StreamEvent, Usage
-    from zhisway.prompt import EXECUTE_DIRECTIVE, PLAN_MODE_REMINDER
+    from zhisway.prompt.reminder import EXECUTE_DIRECTIVE, plan_reminder
     from zhisway.tui import select
     from zhisway.tui.app import ZhiswayApp
 
@@ -1296,9 +1318,9 @@ def test_loop_tui_plan_do_and_usage(tmp_path, monkeypatch):
             super().__init__(*scripts)
             self.suffixes = []
 
-        async def stream(self, messages, tools=None, system_suffix=""):
-            self.suffixes.append(system_suffix)
-            async for event in super().stream(messages, tools):
+        async def stream(self, request):
+            self.suffixes.append(request.reminder)
+            async for event in super().stream(request):
                 yield event
 
     provider = PlanProvider(
@@ -1327,7 +1349,7 @@ def test_loop_tui_plan_do_and_usage(tmp_path, monkeypatch):
             await app.submit("做计划")
             await asyncio.wait_for(app._stream_task, 3)
             assert app._usage == Usage(12, 5)
-            assert provider.suffixes == [PLAN_MODE_REMINDER]
+            assert provider.suffixes == [plan_reminder(True)]
             assert not (tmp_path / "summary.txt").exists()
             await app.submit("/do")
             await asyncio.wait_for(app._stream_task, 3)

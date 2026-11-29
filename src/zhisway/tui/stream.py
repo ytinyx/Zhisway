@@ -9,6 +9,7 @@ from rich.text import Text
 from textual.containers import VerticalScroll
 from textual.widgets import RichLog, Static
 
+from .. import __version__
 from ..agent import Agent, Phase
 from ..llm import ProviderError, Usage
 from .view import (
@@ -48,7 +49,7 @@ def _tick(app: ZhiswayApp) -> None:
 async def _consume_agent_events(app: ZhiswayApp, question: str) -> None:
     provider = app.provider
     assert provider is not None
-    agent = Agent(provider, app._tools, secrets=app._secrets)
+    agent = Agent(provider, app._tools, __version__, secrets=app._secrets)
 
     try:
         async with aclosing(

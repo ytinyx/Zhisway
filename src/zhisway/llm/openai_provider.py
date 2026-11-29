@@ -7,11 +7,10 @@ from urllib.parse import urlsplit
 from openai import APIConnectionError, APIStatusError, AsyncOpenAI
 
 from ..config import ProviderConfig
-from ..prompt import effective_system
 from . import (
     ROLE_TOOL,
-    Message,
     ProviderError,
+    Request,
     StreamEvent,
     ToolCall,
     ToolDefinition,
@@ -35,13 +34,16 @@ def _to_openai_tools(tools: list[ToolDefinition]) -> list[dict[str, Any]]:
     ]
 
 
-def _to_openai_messages(
-    messages: list[Message], system_suffix: str = ""
-) -> list[dict[str, Any]]:
-    result: list[dict[str, Any]] = [
-        {"role": "system", "content": effective_system(system_suffix)}
-    ]
-    for message in messages:
+def _to_openai_messages(request: Request) -> list[dict[str, Any]]:
+    prompt = "\n\n".join(
+        section
+        for section in (request.system.stable, request.system.environment)
+        if section
+    )
+    result: list[dict[str, Any]] = (
+        [{"role": "system", "content": prompt}] if prompt else []
+    )
+    for message in request.messages:
         if message.role == ROLE_TOOL:
             result.extend(
                 {
@@ -71,6 +73,8 @@ def _to_openai_messages(
             )
         else:
             result.append({"role": message.role, "content": message.content})
+    if request.reminder:
+        result.append({"role": "user", "content": request.reminder})
     return result
 
 
@@ -96,12 +100,7 @@ class OpenAIProvider:
             max_retries=0,
         )
 
-    async def stream(
-        self,
-        messages: list[Message],
-        tools: list[ToolDefinition] | None = None,
-        system_suffix: str = "",
-    ) -> AsyncGenerator[StreamEvent, None]:
+    async def stream(self, request: Request) -> AsyncGenerator[StreamEvent, None]:
         call = (
             self._call_log.begin(
                 provider=self.name, protocol="openai", model=self.model
@@ -115,7 +114,7 @@ class OpenAIProvider:
         finish_reason = None
         final_usage = None
         try:
-            request_messages = _to_openai_messages(messages, system_suffix)
+            request_messages = _to_openai_messages(request)
             if call is not None:
                 call.prepared(request_messages)
             params: dict[str, Any] = {
@@ -124,8 +123,8 @@ class OpenAIProvider:
                 "stream": True,
                 "stream_options": {"include_usage": True},
             }
-            if tools:
-                params["tools"] = _to_openai_tools(tools)
+            if request.tools:
+                params["tools"] = _to_openai_tools(request.tools)
                 if self._is_deepseek:
                     params["extra_body"] = {"thinking": {"type": "disabled"}}
             response = await self._client.chat.completions.create(**params)
@@ -142,7 +141,15 @@ class OpenAIProvider:
                         if call is not None:
                             call.add_usage(prompt, completion, complete=complete)
                         if complete and type(prompt) is int and prompt >= 0:
-                            final_usage = Usage(prompt, completion)
+                            details = getattr(usage, "prompt_tokens_details", None)
+                            cache = getattr(details, "cached_tokens", None)
+                            final_usage = Usage(
+                                prompt,
+                                completion,
+                                cache_read=cache
+                                if type(cache) is int and cache >= 0
+                                else 0,
+                            )
                     if not choices:
                         continue
                     choice = choices[0]
