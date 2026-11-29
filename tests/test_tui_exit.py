@@ -14,7 +14,11 @@ class WaitingProvider:
     name = "测试模型"
     model = "example-chat"
 
+    def __init__(self):
+        self.started = asyncio.Event()
+
     async def stream(self, _messages):
+        self.started.set()
         yield StreamEvent(text="未完成回复")
         await asyncio.Event().wait()
 
@@ -64,7 +68,9 @@ def test_streaming_cancel_keeps_terminal_open(monkeypatch, key) -> None:
     async def run() -> None:
         async with zhisway.run_test(size=(44, 24)) as pilot:
             for question in ("先问", "再问"):
+                provider.started.clear()
                 await zhisway.submit(question)
+                await asyncio.wait_for(provider.started.wait(), 3)
                 await pilot.pause()
                 assert zhisway.cur_reply == "未完成回复" and zhisway._iteration == 1
                 task = zhisway._stream_task
