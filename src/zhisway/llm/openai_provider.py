@@ -111,6 +111,7 @@ class OpenAIProvider:
         status: Literal["success", "failed", "cancelled"] = "cancelled"
         failure: ProviderError | None = None
         partial: dict[int, _CallParts] = {}
+        calls: list[ToolCall] = []
         finish_reason = None
         final_usage = None
         try:
@@ -169,6 +170,10 @@ class OpenAIProvider:
                         if call is not None:
                             call.on_text()
                         yield StreamEvent(text=delta.content)
+            calls = [
+                ToolCall(parts.id, parts.name, "".join(parts.arguments) or "{}")
+                for _, parts in sorted(partial.items())
+            ]
         except asyncio.CancelledError:
             raise
         except APIStatusError as error:
@@ -186,7 +191,13 @@ class OpenAIProvider:
         finally:
             if call is not None:
                 call.record_tool_calls(
-                    parts.name for _, parts in sorted(partial.items())
+                    calls
+                    or (
+                        ToolCall(parts.id, parts.name, "")
+                        for _, parts in sorted(partial.items())
+                    ),
+                    complete=status == "success"
+                    and finish_reason in ("tool_calls", "stop"),
                 )
                 if failure is None:
                     call.finish(status)
@@ -196,10 +207,6 @@ class OpenAIProvider:
         if failure is None:
             if final_usage is not None:
                 yield StreamEvent(usage=final_usage)
-            calls = [
-                ToolCall(parts.id, parts.name, "".join(parts.arguments) or "{}")
-                for _, parts in sorted(partial.items())
-            ]
             yield StreamEvent(
                 done=True,
                 tool_calls=calls,

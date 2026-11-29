@@ -436,7 +436,7 @@ def test_tool_request_logs(tmp_path, monkeypatch):
         if field == "anthropic":
             replies = [
                 _anthropic_stream(
-                    tools=[("call", "read_file", ('{"path":"qinghe.txt"}',))],
+                    tools=[("call", "read_file", ('{"path":"', 'qinghe.txt"}'))],
                     reason="tool_use",
                 ),
                 _anthropic_stream("青禾"),
@@ -447,7 +447,10 @@ def test_tool_request_logs(tmp_path, monkeypatch):
         else:
             replies = [
                 _openai_stream(
-                    pieces=[(0, "call", "read_file", '{"path":"qinghe.txt"}')],
+                    pieces=[
+                        (0, "call", "read_file", '{"path":"'),
+                        (0, None, None, 'qinghe.txt"}'),
+                    ],
                     reason="tool_calls",
                 ),
                 _openai_stream(text="青禾"),
@@ -480,9 +483,47 @@ def test_tool_request_logs(tmp_path, monkeypatch):
                 bodies[1]["messages"], ensure_ascii=False, sort_keys=True
             ).encode()
         ).hexdigest()[:16]
-        assert first["tool_calls"] == ["read_file"] and second["tool_calls"] == []
+        assert first["tool_calls"] == [
+            {"name": "read_file", "arguments": {"path": "qinghe.txt"}}
+        ]
+        assert second["tool_calls"] == []
         assert first["messages_digest"] != second["messages_digest"] == expected
         assert second["n_messages"] == len(bodies[1]["messages"])
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+def test_incomplete_tool_batch_logs_name_without_arguments(
+    tmp_path, monkeypatch, protocol
+):
+    from zhisway.llm.call_log import ModelCallLog
+
+    args = '{"path":"observed.txt"}'
+    logger = ModelCallLog(tmp_path)
+    if protocol == "anthropic":
+        stream = _anthropic_stream(
+            tools=[("call", "read_file", (args,))], stopped=False
+        )
+        provider = _anthropic_provider(monkeypatch, [stream], [], call_log=logger)
+    else:
+        stream = _openai_stream(pieces=[(0, "call", "read_file", args)], reason=None)
+        provider = _openai_provider(monkeypatch, [stream], [], call_log=logger)
+
+    async def check():
+        try:
+            events = [
+                event
+                async for event in _sdk_stream(provider, [Message("user", _QUESTION)])
+            ]
+            assert events[-1].err.kind == "protocol"
+        finally:
+            await provider.aclose()
+
+    asyncio.run(check())
+    logger.close()
+    (path,) = (tmp_path / ".zhisway/logs").glob("*.jsonl")
+    row = json.loads(path.read_text(encoding="utf-8"))
+    assert row["status"] == "failed"
+    assert row["tool_calls"] == [{"name": "read_file", "arguments": None}]
 
 
 class _ScriptProvider:
@@ -1651,7 +1692,11 @@ def test_cancelled_openai_tail_usage_is_logged_before_statusbar_update(
 
         class PausedTail(httpx.AsyncByteStream):
             async def __aiter__(self):
-                yield _openai_stream(text="青禾").removesuffix(b"data: [DONE]\n\n")
+                yield _openai_stream(
+                    text="青禾",
+                    pieces=[(0, "call", "read_file", '{"path":"observed.txt"}')],
+                    reason="tool_calls",
+                ).removesuffix(b"data: [DONE]\n\n")
                 waiting_for_end.set()
                 await asyncio.Future()
 
@@ -1693,3 +1738,4 @@ def test_cancelled_openai_tail_usage_is_logged_before_statusbar_update(
     row = json.loads(line)
     assert row["status"] == "cancelled" and row["usage_complete"] is True
     assert row["tokens"] == {"prompt_tokens": 12, "completion_tokens": 5}
+    assert row["tool_calls"] == [{"name": "read_file", "arguments": None}]

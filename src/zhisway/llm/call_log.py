@@ -6,19 +6,92 @@ from contextlib import suppress
 from copy import deepcopy
 from datetime import datetime
 from hashlib import sha256
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from queue import Queue
 from threading import Lock, Thread
 from time import perf_counter
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
+
+if TYPE_CHECKING:
+    from . import ToolCall
+
+_REDACTED = "[redacted]"
+_TOOL_ARGUMENT_FIELDS = {
+    "read_file": ("path",),
+    "write_file": ("path", "content"),
+    "edit_file": ("path", "old_string", "new_string"),
+    "glob": ("path", "pattern"),
+    "grep": ("path", "glob", "pattern"),
+    "bash": ("command",),
+}
+_TEST_COMMANDS = frozenset(
+    {
+        "python -m unittest",
+        "python -m unittest -q",
+        "python -m pytest",
+        "python -m pytest -q",
+        "pytest",
+        "pytest -q",
+    }
+)
+_MAX_ARGUMENT_JSON_CHARS = 64 * 1024
+_MAX_LOG_TEXT_CHARS = 512
 
 
 def mask_credentials(text: str, secrets: tuple[str, ...]) -> str:
     for secret in sorted(secrets, key=len, reverse=True):
         if secret:
-            text = text.replace(secret, "[redacted]")
+            text = text.replace(secret, _REDACTED)
     return text
+
+
+def _log_text(value: str, secrets: tuple[str, ...]) -> str:
+    if len(value) > _MAX_LOG_TEXT_CHARS or (value and not value.isprintable()):
+        return _REDACTED
+    return mask_credentials(value, secrets)
+
+
+def _log_argument(
+    tool: str, field: str, value: object, secrets: tuple[str, ...]
+) -> str:
+    if not isinstance(value, str):
+        return _REDACTED
+    if field == "command":
+        return _log_text(value, secrets) if value in _TEST_COMMANDS else _REDACTED
+    if field in ("content", "old_string", "new_string") or (
+        tool == "grep" and field == "pattern"
+    ):
+        return _REDACTED
+    if len(value) > _MAX_LOG_TEXT_CHARS:
+        return _REDACTED
+    path = PureWindowsPath(value)
+    if path.anchor or ":" in value or ".." in path.parts:
+        return _REDACTED
+    return _log_text(value, secrets)
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError("Non-finite JSON number")
+
+
+def _log_tool_arguments(
+    call: ToolCall, secrets: tuple[str, ...]
+) -> dict[str, str] | None:
+    fields = _TOOL_ARGUMENT_FIELDS.get(call.name)
+    if fields is None or len(call.input) > _MAX_ARGUMENT_JSON_CHARS:
+        return None
+    try:
+        values = json.loads(call.input, parse_constant=_reject_json_constant)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(values, dict):
+        return None
+    return {
+        field: _log_argument(call.name, field, values[field], secrets)
+        for field in fields
+        if field in values
+    }
 
 
 class ModelCallLog:
@@ -107,7 +180,7 @@ class ModelCall:
         self._protocol = protocol
         self._model = model
         self._messages: list[dict[str, Any]] | None = None
-        self._tool_calls: list[str] = []
+        self._tool_calls: list[dict[str, str | dict[str, str] | None]] = []
         self._prepare_ms: int | None = None
         self._first_text_ms: int | None = None
         self._prompt_tokens: int | None = None
@@ -122,11 +195,18 @@ class ModelCall:
         self._prepare_ms = self._elapsed_ms()
         self._messages = deepcopy(messages)
 
-    def record_tool_calls(self, names: Iterable[str]) -> None:
+    def record_tool_calls(
+        self, calls: Iterable[ToolCall], *, complete: bool = True
+    ) -> None:
         self._tool_calls = [
-            mask_credentials(name, self._log._secrets)
-            for name in names
-            if isinstance(name, str) and name
+            {
+                "name": _log_text(call.name, self._log._secrets),
+                "arguments": _log_tool_arguments(call, self._log._secrets)
+                if complete
+                else None,
+            }
+            for call in calls
+            if isinstance(call.name, str) and call.name
         ]
 
     def on_text(self) -> None:

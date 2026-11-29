@@ -155,6 +155,7 @@ class AnthropicProvider:
         finish_reason = None
         headers: dict[int, ToolCall] = {}
         fragments: dict[int, list[str]] = {}
+        calls: list[ToolCall] = []
         try:
             request_messages = _request_messages(request)
             params = {
@@ -217,6 +218,14 @@ class AnthropicProvider:
                             for index, block in enumerate(final.content)
                             if block.type == "tool_use"
                         }
+            calls = [
+                ToolCall(
+                    header.id,
+                    header.name,
+                    "".join(fragments[index]) if index in fragments else header.input,
+                )
+                for index, header in sorted(headers.items())
+            ]
         except asyncio.CancelledError:
             raise
         except APIStatusError as error:
@@ -234,7 +243,8 @@ class AnthropicProvider:
         finally:
             if call is not None:
                 call.record_tool_calls(
-                    header.name for _, header in sorted(headers.items())
+                    calls or (header for _, header in sorted(headers.items())),
+                    complete=status == "success" and finish_reason == "tool_use",
                 )
                 if failure is None:
                     call.finish(status)
@@ -253,14 +263,6 @@ class AnthropicProvider:
                         input_includes_cache=True,
                     )
                 )
-            calls = [
-                ToolCall(
-                    header.id,
-                    header.name,
-                    "".join(fragments[index]) if index in fragments else header.input,
-                )
-                for index, header in sorted(headers.items())
-            ]
             yield StreamEvent(
                 done=True,
                 tool_calls=calls,

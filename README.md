@@ -252,7 +252,7 @@ Get-Content -LiteralPath $latestLog.FullName -Encoding utf8
 | 想知道什么 | 这行怎么读 |
 | --- | --- |
 | 何时用了哪个模型 | `time` 是带本机时区的请求开始时间。用 `provider`、`model` 和 `protocol` 区分配置项、模型和协议。 |
-| 传了几条消息，有没有调工具 | `n_messages=4` 表示 Chat Completions 示例传了系统提示、首问、首答和追问。Anthropic 的系统提示是独立字段，消息数组里是 3 条。`messages_digest` 是实际消息数组的摘要。`tool_calls=[]` 表示本次响应没有发出工具调用。若是 `["grep", "read_file"]`，表示模型请求了这两个工具。执行结果可在对话区查看。 |
+| 传了几条消息，有没有调工具 | `n_messages=4` 表示 Chat Completions 示例传了系统提示、首问、首答和追问。Anthropic 的系统提示是独立字段，消息数组里是 3 条。`messages_digest` 是实际消息数组的摘要。`tool_calls=[]` 表示本次响应没有发出工具调用。包含工具调用时，每项带工具名 `name` 和脱敏后的 `arguments`。 |
 | 等了多久，输出多快 | 准备请求用了 5 毫秒，从开始到首段正文用了 350 毫秒，整次模型请求耗时 2,000 毫秒。全程平均输出速度是 `67 ÷ 2 = 33.5 Token/s`，计算时包含首段等待。 |
 | 用了多少 Token | 输入 80 个、输出 67 个。`usage_complete=true` 表示收齐了最终计数，单项为 `null` 表示未取得该计数。用量完整性与请求状态分别记录。 |
 | 请求成功了吗 | `status=success` 表示模型请求正常结束。若是 `failed`，看 `error_type` 判断原因，再看 `error_stage` 定位阶段。主动取消记为 `cancelled`。 |
@@ -260,6 +260,22 @@ Get-Content -LiteralPath $latestLog.FullName -Encoding utf8
 例如 `status=failed`、`error_type=auth`、`error_stage=waiting` 表示请求已准备好，但在收到首段正文之前遇到了鉴权失败。其他阶段包括 `prepare`（准备请求时）和 `streaming`（已收到正文后）。[DeepSeek 实测读法](docs/superpowers/sprint-01-终端流式对话/验收记录.md#模型调用日志验收)
 
 底部状态栏的 `↑` 和 `↓` 分别累计界面已收到的输入、输出 Token。取消发生在状态栏收到用量事件之前时，JSONL 仍可能记录 SDK 已收到的计数。压缩界面中的前后 Token 数是历史大小估算。摘要调用的日志写着 `success` 时，模型流已经正常结束，程序还会检查摘要内容和窗口预算。[取消时的用量对照](docs/superpowers/sprint-03-Agent循环/验收记录.md#状态栏与-jsonl-复验)
+
+### 查看工具名和参数
+
+运行上面的命令找到 `$latestLog` 后，可以只筛出带工具调用的行。
+
+```powershell
+Get-Content -LiteralPath $latestLog.FullName -Encoding utf8 |
+    ForEach-Object { $_ | ConvertFrom-Json } |
+    Where-Object { $_.tool_calls.Count -gt 0 } |
+    Select-Object time, tool_calls |
+    ConvertTo-Json -Depth 6
+```
+
+新日志中的一项形如 `{"name":"read_file","arguments":{"path":"input.txt"}}`。程序只保留内置工具的指定字段，遮盖已配置的模型密钥、文件正文、编辑内容和 `grep` 正则。命令参数只保留固定的常用测试命令，例如 `python -m unittest -q`，其他命令记为 `[redacted]`。不完整或无效的请求、MCP 等扩展工具的参数为 `null`。旧文件仍保留生成时的名称数组。
+
+实测中，一次 DeepSeek 会话的第 1、3、5 行分别记录读取 `input.txt`、写入 `output.txt` 和运行 `python -m unittest -q`。这些行说明模型请求了什么。确认实际执行时，再核对工具回执、目标文件和命令退出码。[DeepSeek 三工具日志实测](docs/superpowers/sprint-02-工具系统/验收记录.md#deepseek-三工具日志实测)
 
 ### 系统提示词与缓存
 

@@ -128,12 +128,13 @@ def test_logs_are_one_file_per_run(tmp_path):
     assert models == {"first-run", "second-run"}
 
 
-def test_jsonl_records_tool_names_and_nested_digest(tmp_path):
+def test_jsonl_records_redacted_tool_arguments_and_nested_digest(tmp_path):
     from hashlib import sha256
 
+    from zhisway.llm import ToolCall
     from zhisway.llm.call_log import ModelCallLog
 
-    secret = "stage02-placeholder-key"
+    secret = "已配置的测试密钥"
     logger = ModelCallLog(tmp_path, secrets=(secret,))
     call = logger.begin(provider="mock", protocol="anthropic", model="mock")
     messages = [
@@ -143,7 +144,33 @@ def test_jsonl_records_tool_names_and_nested_digest(tmp_path):
         json.dumps(messages, ensure_ascii=False, sort_keys=True).encode()
     ).hexdigest()[:16]
     call.prepared(messages)
-    call.record_tool_calls(["read_file", secret, "read_file"])
+    call.record_tool_calls(
+        [
+            ToolCall("read", "read_file", json.dumps({"path": f"notes/{secret}.txt"})),
+            ToolCall(
+                "write", "write_file", '{"path":"summary.txt","content":"私有写入正文"}'
+            ),
+            ToolCall("test", "bash", '{"command":"python -m unittest -q"}'),
+            ToolCall("command", "bash", '{"command":"echo 未知凭据样本"}'),
+            ToolCall(
+                "search",
+                "grep",
+                '{"path":"notes","glob":"*.txt","pattern":"私有搜索值"}',
+            ),
+            ToolCall("external", "mcp__local__query", '{"token":"外部令牌样本"}'),
+            ToolCall("name", secret, "{}"),
+            ToolCall("malformed", "read_file", '{"path":"未闭合的原文'),
+            ToolCall("non_object", "read_file", '["不是对象的原文"]'),
+            ToolCall("number", "read_file", '{"path":"无效数字中的路径","extra":NaN}'),
+            ToolCall(
+                "oversized",
+                "write_file",
+                json.dumps({"path": "超长数据中的路径", "content": "x" * (65 * 1024)}),
+            ),
+            ToolCall("absolute", "read_file", '{"path":"C:/private/secret.txt"}'),
+            ToolCall("unicode", "read_file", r'{"path":"\ud800"}'),
+        ]
+    )
     messages[0]["content"][0]["content"] = "mutated"
     call.finish("success")
     logger.close()
@@ -151,5 +178,39 @@ def test_jsonl_records_tool_names_and_nested_digest(tmp_path):
     raw = path.read_text(encoding="utf-8")
     row = json.loads(raw)
     assert row["messages_digest"] == expected and row["n_messages"] == 1
-    assert row["tool_calls"][::2] == ["read_file", "read_file"]
-    assert secret not in raw and "青禾" not in raw and "mutated" not in raw
+    assert row["tool_calls"] == [
+        {"name": "read_file", "arguments": {"path": "notes/[redacted].txt"}},
+        {
+            "name": "write_file",
+            "arguments": {"path": "summary.txt", "content": "[redacted]"},
+        },
+        {"name": "bash", "arguments": {"command": "python -m unittest -q"}},
+        {"name": "bash", "arguments": {"command": "[redacted]"}},
+        {
+            "name": "grep",
+            "arguments": {"path": "notes", "glob": "*.txt", "pattern": "[redacted]"},
+        },
+        {"name": "mcp__local__query", "arguments": None},
+        {"name": "[redacted]", "arguments": None},
+        {"name": "read_file", "arguments": None},
+        {"name": "read_file", "arguments": None},
+        {"name": "read_file", "arguments": None},
+        {"name": "write_file", "arguments": None},
+        {"name": "read_file", "arguments": {"path": "[redacted]"}},
+        {"name": "read_file", "arguments": {"path": "[redacted]"}},
+    ]
+    for hidden in (
+        secret,
+        "青禾",
+        "mutated",
+        "私有写入正文",
+        "未知凭据样本",
+        "私有搜索值",
+        "外部令牌样本",
+        "未闭合的原文",
+        "不是对象的原文",
+        "无效数字中的路径",
+        "超长数据中的路径",
+        "C:/private/secret.txt",
+    ):
+        assert hidden not in raw
