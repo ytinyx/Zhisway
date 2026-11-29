@@ -1,0 +1,14 @@
+PLAN_MODE_REMINDER = (
+    "当前是计划模式。只用读取文件、路径查找和内容搜索调研。"
+    "给出清晰分步的计划，等待用户通过 /do 批准执行。"
+)
+_SHORT = "继续计划模式，仅用只读工具，列出步骤后等待批准。"
+EXECUTE_DIRECTIVE = "请按上面的计划开始执行。"
+
+
+def system_reminder(body: str) -> str:
+    return f"<system-reminder>\n{body}\n</system-reminder>"
+
+
+def plan_reminder(full: bool) -> str:
+    return system_reminder(PLAN_MODE_REMINDER if full else _SHORT)

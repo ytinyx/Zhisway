@@ -29,7 +29,10 @@ class BashTool:
         return "bash"
 
     def description(self) -> str:
-        return "运行 shell 命令，返回退出码、标准输出与错误输出。依平台使用 cmd.exe 或 /bin/sh。"
+        return (
+            "运行 shell 命令，返回退出码、标准输出与错误输出。依平台使用 cmd.exe 或 /bin/sh。"
+            "读取、查找及搜索优先使用 read_file、glob、grep。"
+        )
 
     def parameters(self) -> dict:
         return {

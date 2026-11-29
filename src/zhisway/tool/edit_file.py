@@ -19,7 +19,10 @@ class EditFileTool:
         return "edit_file"
 
     def description(self) -> str:
-        return "编辑 UTF-8 文件。旧文本必须恰好匹配一次，空新文本表示删除。"
+        return (
+            "编辑前先用 read_file 读取目标文件。编辑 UTF-8 文本时旧文本只能出现一次，"
+            "空新文本表示删除。"
+        )
 
     def parameters(self) -> dict:
         return {
