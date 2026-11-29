@@ -94,8 +94,9 @@ class Agent:
             pieces: list[str] = []
             calls: list[ToolCall] = []
             terminal: StreamEvent | None = None
-            usage = None
             try:
+                if cancel is not None and cancel.is_set():
+                    raise _TurnCancelled
                 messages = history + staged.messages()
                 if planning:
                     stream = self._provider.stream(
@@ -114,7 +115,7 @@ class Agent:
                             yield Event(text=event.text)
                         calls.extend(event.tool_calls)
                         if event.usage is not None:
-                            usage = event.usage
+                            yield Event(usage=event.usage)
                         if event.err is not None or event.done:
                             terminal = event
                             break
@@ -135,9 +136,6 @@ class Agent:
                     else ProviderError("request")
                 )
                 return
-            if usage is not None:
-                yield Event(usage=usage)
-
             text = "".join(pieces)
             if not calls:
                 if terminal.finish_reason in ("tool_calls", "tool_use"):
@@ -186,12 +184,16 @@ class Agent:
                     ]
                     for name, args in descriptions:
                         yield Event(tool=ToolEvent(Phase.START, name, args))
+                    if cancel is not None and cancel.is_set():
+                        break
                     tasks = [
                         asyncio.create_task(self._execute(calls[index], planning))
                         for index in batch
                     ]
                     try:
-                        await _interruptible(asyncio.gather(*tasks), cancel)
+                        await _interruptible(
+                            asyncio.gather(*tasks, return_exceptions=True), cancel
+                        )
                     except _TurnCancelled:
                         pass
                     for index, task, (name, args) in zip(
@@ -303,6 +305,8 @@ async def _interruptible[T](step: Awaitable[T], cancel: asyncio.Event | None) ->
     work = asyncio.ensure_future(step)
     wait = asyncio.create_task(cancel.wait())
     try:
+        if cancel.is_set():
+            raise _TurnCancelled
         await asyncio.wait((work, wait), return_when=asyncio.FIRST_COMPLETED)
         if cancel.is_set():
             raise _TurnCancelled

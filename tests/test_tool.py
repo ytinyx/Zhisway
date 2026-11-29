@@ -143,6 +143,47 @@ def test_replacing_file_copies_posix_permissions_before_replace(tmp_path, monkey
     assert stat.S_IMODE(target.stat().st_mode) == expected
 
 
+def test_registry_cancellation_keeps_committed_file_result(tmp_path, monkeypatch):
+    import json
+    from threading import Event
+
+    from zhisway.tool import write_file
+
+    gate = Event()
+    replace = write_file.os.replace
+
+    async def check():
+        replacing = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def gated_replace(source, target):
+            loop.call_soon_threadsafe(replacing.set)
+            assert gate.wait(2)
+            replace(source, target)
+
+        monkeypatch.setattr(write_file.os, "replace", gated_replace)
+        registry = Registry()
+        registry.register(write_file.WriteFileTool(tmp_path))
+        task = asyncio.create_task(
+            registry.execute(
+                "write_file", json.dumps({"path": "new.txt", "content": "青禾"})
+            )
+        )
+        try:
+            await asyncio.wait_for(replacing.wait(), 2)
+            task.cancel()
+            await asyncio.sleep(0)
+        finally:
+            gate.set()
+        result = await asyncio.wait_for(task, 2)
+        assert (
+            not result.is_error
+            and (tmp_path / "new.txt").read_text(encoding="utf-8") == "青禾"
+        )
+
+    asyncio.run(check())
+
+
 def test_default_registry_exposes_six_schemas(tmp_path):
     import json
 

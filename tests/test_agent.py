@@ -1336,6 +1336,127 @@ def test_loop_tui_plan_do_and_usage(tmp_path, monkeypatch):
             assert (tmp_path / "summary.txt").read_text(encoding="utf-8") == "青禾"
             assert app._usage == Usage(25, 7)
             assert app._iteration == 0 and not app._cur_tools
+
             await pilot.press("ctrl+c")
+
+    asyncio.run(check())
+
+
+def test_loop_cancel_joins_read_workers_before_reading_results(tmp_path):
+    from zhisway.agent import NOTICE_CANCELLED, Agent
+    from zhisway.conversation import Conversation
+    from zhisway.llm import StreamEvent
+    from zhisway.tool import Registry
+
+    async def check():
+        running = asyncio.Event()
+        cancel = asyncio.Event()
+        exited = set()
+
+        class Measure:
+            category = "read"
+            started = 0
+
+            def name(self):
+                return "measure"
+
+            def description(self):
+                return "test"
+
+            def parameters(self):
+                return {"type": "object"}
+
+            async def execute(self, args):
+                slow_cleanup = json.loads(args)["slow_cleanup"]
+                self.started += 1
+                if self.started == 2:
+                    running.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    if slow_cleanup:
+                        await asyncio.sleep(0.05)
+                    exited.add(slow_cleanup)
+
+        registry = Registry()
+        registry.register(Measure())
+        provider = _ScriptProvider(
+            [
+                StreamEvent(
+                    done=True,
+                    finish_reason="tool_calls",
+                    tool_calls=[
+                        ToolCall("a", "measure", '{"slow_cleanup":false}'),
+                        ToolCall("b", "measure", '{"slow_cleanup":true}'),
+                    ],
+                )
+            ]
+        )
+        agent, conv = Agent(provider, registry), Conversation()
+
+        async def consume():
+            return [event async for event in agent.run(conv, _QUESTION, cancel=cancel)]
+
+        turn = asyncio.create_task(consume())
+        await asyncio.wait_for(running.wait(), 2)
+        cancel.set()
+        events = await asyncio.wait_for(turn, 2)
+        assert events[-1].notice == NOTICE_CANCELLED
+        assert exited == {True, False}
+        assert [result.tool_call_id for result in conv.messages()[-2].tool_results] == [
+            "a",
+            "b",
+        ]
+
+    asyncio.run(check())
+
+
+def test_loop_cancel_prevents_dispatch_at_iteration_or_tool_start(tmp_path):
+    from zhisway.agent import NOTICE_CANCELLED, Agent, Phase
+    from zhisway.conversation import Conversation
+
+    async def check():
+        for before_tool in (False, True):
+            cancel = asyncio.Event()
+            registry = new_default_registry(tmp_path)
+            provider = _ScriptProvider(
+                [_calls("id", "write_file", {"path": "late.txt", "content": "青禾"})]
+            )
+            conversation = Conversation()
+            iterator = Agent(provider, registry).run(
+                conversation, _QUESTION, cancel=cancel
+            )
+            assert (await anext(iterator)).iter == 1
+            if before_tool:
+                assert (await anext(iterator)).tool.phase is Phase.START
+            cancel.set()
+            remaining = [event async for event in iterator]
+            assert remaining[-1].notice == NOTICE_CANCELLED
+            assert len(provider.requests) == int(before_tool)
+            assert not (tmp_path / "late.txt").exists()
+
+    asyncio.run(check())
+
+
+def test_loop_reports_confirmed_usage_before_cancellation(tmp_path):
+    from zhisway.agent import NOTICE_CANCELLED, Agent
+    from zhisway.conversation import Conversation
+    from zhisway.llm import StreamEvent, Usage
+
+    class Finishing:
+        name = model = "test"
+
+        async def stream(self, *_args):
+            yield StreamEvent(usage=Usage(10, 2))
+            await asyncio.Event().wait()
+
+    async def check():
+        cancel = asyncio.Event()
+        agent = Agent(Finishing(), new_default_registry(tmp_path))
+        events = agent.run(Conversation(), _QUESTION, cancel=cancel)
+        assert (await anext(events)).iter == 1
+        assert (await asyncio.wait_for(anext(events), 0.3)).usage == Usage(10, 2)
+        cancel.set()
+        assert [event async for event in events][-1].notice == NOTICE_CANCELLED
 
     asyncio.run(check())

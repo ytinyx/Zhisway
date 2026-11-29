@@ -121,6 +121,10 @@ async def _run_tool(tool: Tool, payload: str, timeout: float) -> Result:
             if owner is not None and owner.cancelling():
                 raise
             raise TimeoutError from None
+    except asyncio.CancelledError:
+        if not task.done() and not task.cancelling():
+            task.cancel()
+        return await task
     finally:
         if not task.done():
             if not task.cancelling():
