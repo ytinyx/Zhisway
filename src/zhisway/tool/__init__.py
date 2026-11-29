@@ -7,6 +7,9 @@ from typing import Any, Literal, Protocol
 from ..llm import ToolDefinition
 
 DEFAULT_TIMEOUT = 30.0
+SKIP_DIRS = frozenset(
+    {".git", ".venv", "node_modules", "__pycache__", ".tox", ".mypy_cache"}
+)
 
 
 @dataclass

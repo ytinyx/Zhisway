@@ -367,3 +367,50 @@ def test_bash_bounds_combined_output(tmp_path):
     assert result.exit_code == 0 and not result.is_error
     assert len(result.content) <= 30_000 and result.content.endswith("[truncated]")
     assert "aaaa" in result.content and "bbbb" in result.content
+
+
+def test_glob_lists_sorted_relative_files(tmp_path):
+    from zhisway.tool.glob_tool import GlobTool
+
+    for name in (
+        "sub/b.py",
+        "a.py",
+        "sub/c.log",
+        *(
+            f"{directory}/secret.py"
+            for directory in (
+                ".git",
+                ".venv",
+                "node_modules",
+                "__pycache__",
+                ".tox",
+                ".mypy_cache",
+            )
+        ),
+    ):
+        file = tmp_path / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.touch()
+    (tmp_path / "folder.py").mkdir()
+    tool = GlobTool(tmp_path)
+    assert _run_tool(tool, pattern="**/*.py").content.splitlines() == [
+        "a.py",
+        "sub/b.py",
+    ]
+    assert _run_tool(tool, pattern="*.py", path="sub").content == "b.py"
+    assert _run_tool(tool, pattern="*.py", path=str(tmp_path / "sub")).content == "b.py"
+
+
+def test_glob_reports_limits_and_errors(tmp_path):
+    from zhisway.tool.glob_tool import GlobTool
+
+    for index in reversed(range(101)):
+        (tmp_path / f"{index:03d}.py").touch()
+    tool = GlobTool(tmp_path)
+    result = _run_tool(tool, pattern="**/*.py")
+    assert result.content.splitlines() == [f"{i:03d}.py" for i in range(100)] + [
+        "[truncated]"
+    ]
+    assert _run_tool(tool, pattern="**/*.txt") == Result("无匹配")
+    assert _run_tool(tool, pattern="*.py", path="absent").is_error
+    assert _run_tool(tool, pattern=str(tmp_path / "*.py")).is_error
