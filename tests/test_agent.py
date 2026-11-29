@@ -462,3 +462,191 @@ def test_tool_request_logs(tmp_path, monkeypatch):
         assert first["tool_calls"] == ["read_file"] and second["tool_calls"] == []
         assert first["messages_digest"] != second["messages_digest"] == expected
         assert second["n_messages"] == len(bodies[1]["messages"])
+
+
+class _ScriptProvider:
+    name = "stub"
+    model = "stub"
+
+    def __init__(self, *scripts):
+        self.scripts = scripts
+        self.requests = []
+
+    async def stream(self, messages, tools=None):
+        self.requests.append((messages, tools))
+        for event in self.scripts[len(self.requests) - 1]:
+            if isinstance(event, Exception):
+                raise event
+            yield event
+
+    async def aclose(self):
+        pass
+
+
+async def _run_agent(agent, conv, question=_QUESTION):
+    return [event async for event in agent.run(conv, question)]
+
+
+def test_agent_runs_one_batch_and_continues_once(tmp_path):
+    from zhisway.agent import Agent, Phase
+    from zhisway.conversation import Conversation
+    from zhisway.llm import StreamEvent
+
+    first = StreamEvent(
+        done=True,
+        finish_reason="tool_calls",
+        tool_calls=[
+            ToolCall(
+                "write", "write_file", '{"path":"qinghe.txt","content":"代号=青禾"}'
+            ),
+            ToolCall("read", "read_file", '{"path":"qinghe.txt"}'),
+        ],
+    )
+    ignored = StreamEvent(
+        done=True, finish_reason="tool_calls", tool_calls=[ToolCall("", "bash", "{")]
+    )
+    provider = _ScriptProvider(
+        [StreamEvent(text=_PREFACE), first],
+        [StreamEvent(text="**青禾**"), ignored],
+    )
+    conv = Conversation()
+    events = asyncio.run(
+        _run_agent(Agent(provider, new_default_registry(tmp_path)), conv)
+    )
+    tool_steps = [event.tool for event in events if event.tool is not None]
+    assert [event.phase for event in tool_steps] == [
+        Phase.START,
+        Phase.END,
+        Phase.START,
+        Phase.END,
+    ]
+    assert [event.name for event in tool_steps[::2]] == ["write_file", "read_file"]
+    assert len(provider.requests) == 2 and events[-1].done
+    records = provider.requests[1][0][-1].tool_results
+    assert [item.tool_call_id for item in records] == ["write", "read"]
+    assert records[1].content.endswith("代号=青禾")
+    assert (tmp_path / "qinghe.txt").read_text(encoding="utf-8") == "代号=青禾"
+    assert conv.messages()[-1] == Message("assistant", "**青禾**")
+
+
+def test_agent_rejects_incomplete_batch(tmp_path):
+    from zhisway.agent import Agent
+    from zhisway.conversation import Conversation
+    from zhisway.llm import StreamEvent
+
+    write = ToolCall(
+        "write", "write_file", '{"path":"should-not-exist.txt","content":"青禾"}'
+    )
+    for calls, reason in [
+        ([write, ToolCall("", "read_file", "{}")], "tool_calls"),
+        ([write, ToolCall("write", "read_file", "{}")], "tool_use"),
+        ([write, ToolCall("read", "", "{}")], "stop"),
+        ([write], "length"),
+        ([write], None),
+    ]:
+        provider = _ScriptProvider(
+            [StreamEvent(done=True, tool_calls=calls, finish_reason=reason)]
+        )
+        conv = Conversation()
+        conv.add_user("历史")
+        conv.add_assistant("保留")
+        previous = conv.messages()
+        events = asyncio.run(
+            _run_agent(Agent(provider, new_default_registry(tmp_path)), conv)
+        )
+        assert events[-1].err.kind == "protocol"
+        assert not any(event.tool for event in events)
+        assert len(provider.requests) == 1 and conv.messages() == previous
+    assert not (tmp_path / "should-not-exist.txt").exists()
+
+
+def test_agent_reports_parameter_errors_by_id(tmp_path):
+    from zhisway.agent import Agent
+    from zhisway.conversation import Conversation
+    from zhisway.llm import StreamEvent
+
+    provider = _ScriptProvider(
+        [
+            StreamEvent(
+                done=True,
+                tool_calls=[ToolCall("bad", "read_file", "{")],
+                finish_reason="stop",
+            )
+        ],
+        [StreamEvent(done=True)],
+    )
+    conv = Conversation()
+    events = asyncio.run(
+        _run_agent(Agent(provider, new_default_registry(tmp_path)), conv)
+    )
+    history = provider.requests[1][0]
+    assert history[-2].tool_calls == [ToolCall("bad", "read_file", "{}")]
+    assert history[-1].tool_results[0].is_error
+    assert history[-1].tool_results[0].tool_call_id == "bad"
+    assert (
+        events[-1].done
+        and conv.messages()[-1].content == "本轮工具已执行，可以继续提问"
+    )
+
+
+def test_agent_text_stream_and_rollback(tmp_path):
+    from zhisway.agent import Agent
+    from zhisway.conversation import Conversation
+    from zhisway.llm import ProviderError, StreamEvent
+
+    text_only = [
+        StreamEvent(text="**青禾**"),
+        StreamEvent(done=True, finish_reason="length"),
+    ]
+    write = ToolCall("write", "write_file", '{"path":"kept.txt","content":"青禾"}')
+    provider = _ScriptProvider(
+        text_only,
+        [StreamEvent(done=True)],
+        [StreamEvent(done=True, tool_calls=[write], finish_reason="tool_calls")],
+        [StreamEvent(text="未完成"), OSError("stage02-placeholder-key")],
+        [StreamEvent(text="不完整")],
+        text_only,
+    )
+    conv = Conversation()
+    agent = Agent(provider, new_default_registry(tmp_path))
+    assert asyncio.run(_run_agent(agent, conv))[-1].done and len(provider.requests) == 1
+    previous = conv.messages()
+    empty = asyncio.run(_run_agent(agent, conv))
+    assert "模型未返回正文" in "".join(event.text for event in empty)
+    assert conv.messages() == previous
+    failure = asyncio.run(_run_agent(agent, conv))
+    assert isinstance(failure[-1].err, ProviderError)
+    assert "stage02-placeholder-key" not in str(failure[-1].err)
+    assert conv.messages() == previous and (tmp_path / "kept.txt").exists()
+    assert asyncio.run(_run_agent(agent, conv))[-1].err is not None
+    assert conv.messages() == previous
+    assert asyncio.run(_run_agent(agent, conv))[-1].done and len(conv.messages()) == 4
+
+
+def test_agent_masks_config_secrets(tmp_path):
+    from zhisway.agent import Agent
+    from zhisway.conversation import Conversation
+    from zhisway.llm import StreamEvent
+
+    secret = "stage02-placeholder-key"
+    (tmp_path / "qinghe.txt").write_text(secret, encoding="utf-8")
+    call = StreamEvent(
+        done=True,
+        finish_reason="tool_calls",
+        tool_calls=[
+            ToolCall("read", "read_file", '{"path":"qinghe.txt"}'),
+            ToolCall("shell", "bash", json.dumps({"command": f"echo {secret}"})),
+        ],
+    )
+    provider = _ScriptProvider([call], [StreamEvent(done=True)])
+    conv = Conversation()
+    events = asyncio.run(
+        _run_agent(
+            Agent(provider, new_default_registry(tmp_path), secrets=(secret,)), conv
+        )
+    )
+    assert events[-1].done
+    assert secret not in repr(events) + repr(provider.requests[1]) + repr(
+        conv.messages()
+    )
+    assert "[redacted]" in repr(provider.requests[1])
