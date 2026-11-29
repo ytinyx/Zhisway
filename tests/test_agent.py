@@ -1031,3 +1031,38 @@ def test_tui_richlog_limits_physical_tool_rows(tmp_path, monkeypatch):
             assert 1 <= end - tool <= 8
 
     asyncio.run(check())
+
+
+def test_provider_reports_usage_and_system_suffix(tmp_path, monkeypatch):
+    from zhisway.llm import Usage
+
+    definitions = new_default_registry(tmp_path).definitions()
+    for factory, stream in [
+        (_anthropic_provider, _anthropic_stream("回答")),
+        (_openai_provider, _openai_stream(text="回答")),
+    ]:
+        requests = []
+        provider = factory(monkeypatch, [stream], requests)
+
+        async def receive(active):
+            try:
+                return [
+                    event
+                    async for event in active.stream(
+                        [Message("user", _QUESTION)], definitions, "限定为只读模式"
+                    )
+                ]
+            finally:
+                await active.aclose()
+
+        events = asyncio.run(receive(provider))
+        assert [event.usage for event in events if event.usage is not None] == [
+            Usage(12, 5)
+        ]
+        assert events[-1].done
+        body = requests[0]
+        if factory is _anthropic_provider:
+            assert body["system"].endswith("\n\n限定为只读模式")
+        else:
+            assert body["messages"][0]["content"].endswith("\n\n限定为只读模式")
+            assert body["stream_options"] == {"include_usage": True}

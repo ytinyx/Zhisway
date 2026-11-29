@@ -6,7 +6,7 @@ from typing import Any, Literal
 from anthropic import APIConnectionError, APIStatusError, AsyncAnthropic
 
 from ..config import ProviderConfig
-from ..prompt import SYSTEM_PROMPT
+from ..prompt import effective_system
 from . import (
     ROLE_TOOL,
     Message,
@@ -14,6 +14,7 @@ from . import (
     StreamEvent,
     ToolCall,
     ToolDefinition,
+    Usage,
     make_provider_error,
 )
 from .call_log import ModelCall, ModelCallLog
@@ -63,7 +64,9 @@ def _to_anthropic_messages(messages: list[Message]) -> list[dict[str, Any]]:
     return result
 
 
-def _capture_usage(call: ModelCall, counts: dict[str, int], usage: object) -> bool:
+def _capture_usage(
+    call: ModelCall | None, counts: dict[str, int], usage: object
+) -> bool:
     received_output = False
     for field in (
         "input_tokens",
@@ -77,12 +80,17 @@ def _capture_usage(call: ModelCall, counts: dict[str, int], usage: object) -> bo
             if field == "output_tokens":
                 received_output = True
 
+    if call is not None:
+        call.add_usage(_input_total(counts), counts.get("output_tokens"))
+    return received_output
+
+
+def _input_total(counts: dict[str, int]) -> int | None:
     prompt = counts.get("input_tokens")
     if prompt is not None:
         prompt += counts.get("cache_creation_input_tokens", 0)
         prompt += counts.get("cache_read_input_tokens", 0)
-    call.add_usage(prompt, counts.get("output_tokens"))
-    return received_output
+    return prompt
 
 
 class AnthropicProvider:
@@ -100,7 +108,10 @@ class AnthropicProvider:
         )
 
     async def stream(
-        self, messages: list[Message], tools: list[ToolDefinition] | None = None
+        self,
+        messages: list[Message],
+        tools: list[ToolDefinition] | None = None,
+        system_suffix: str = "",
     ) -> AsyncGenerator[StreamEvent, None]:
         call = (
             self._call_log.begin(
@@ -122,7 +133,7 @@ class AnthropicProvider:
             params = {
                 "model": self.model,
                 "max_tokens": 4096,
-                "system": SYSTEM_PROMPT,
+                "system": effective_system(system_suffix),
                 "messages": request_messages,
             }
             if tools:
@@ -151,15 +162,14 @@ class AnthropicProvider:
                         fragments.setdefault(event.index, []).append(
                             event.delta.partial_json
                         )
-                    if call is not None:
-                        if event.type == "message_start":
-                            _capture_usage(call, usage_counts, event.message.usage)
-                        elif event.type == "message_delta":
-                            final_output_received = _capture_usage(
-                                call, usage_counts, event.usage
-                            )
-                        elif event.type == "message_stop":
-                            call.add_usage(None, None, complete=final_output_received)
+                    if event.type == "message_start":
+                        _capture_usage(call, usage_counts, event.message.usage)
+                    elif event.type == "message_delta":
+                        final_output_received = _capture_usage(
+                            call, usage_counts, event.usage
+                        )
+                    elif event.type == "message_stop" and call is not None:
+                        call.add_usage(None, None, complete=final_output_received)
                     if (
                         event.type == "content_block_delta"
                         and event.delta.type == "text_delta"
@@ -204,6 +214,11 @@ class AnthropicProvider:
                     call.finish("failed", error_type=failure.kind)
 
         if failure is None:
+            input_total = _input_total(usage_counts)
+            if input_total is not None and final_output_received:
+                yield StreamEvent(
+                    usage=Usage(input_total, usage_counts["output_tokens"])
+                )
             calls = [
                 ToolCall(
                     header.id,

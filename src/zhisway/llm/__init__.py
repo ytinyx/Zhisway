@@ -38,6 +38,12 @@ class Message:
     tool_results: list[ToolResult] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class Usage:
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+
 @dataclass
 class StreamEvent:
     text: str = ""
@@ -46,6 +52,7 @@ class StreamEvent:
     tool_calls: list[ToolCall] = field(default_factory=list)
     finish_reason: str | None = None
     tool_batch_complete: bool | None = None
+    usage: Usage | None = None
 
 
 class Provider(Protocol):
@@ -56,7 +63,10 @@ class Provider(Protocol):
     def model(self) -> str: ...
 
     def stream(
-        self, messages: list[Message], tools: list[ToolDefinition] | None = None
+        self,
+        messages: list[Message],
+        tools: list[ToolDefinition] | None = None,
+        system_suffix: str = "",
     ) -> AsyncGenerator[StreamEvent, None]: ...
 
     async def aclose(self) -> None: ...

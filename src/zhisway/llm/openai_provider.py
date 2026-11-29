@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 from openai import APIConnectionError, APIStatusError, AsyncOpenAI
 
 from ..config import ProviderConfig
-from ..prompt import SYSTEM_PROMPT
+from ..prompt import effective_system
 from . import (
     ROLE_TOOL,
     Message,
@@ -15,6 +15,7 @@ from . import (
     StreamEvent,
     ToolCall,
     ToolDefinition,
+    Usage,
     make_provider_error,
 )
 from .call_log import ModelCallLog
@@ -34,8 +35,12 @@ def _to_openai_tools(tools: list[ToolDefinition]) -> list[dict[str, Any]]:
     ]
 
 
-def _to_openai_messages(messages: list[Message]) -> list[dict[str, Any]]:
-    result: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+def _to_openai_messages(
+    messages: list[Message], system_suffix: str = ""
+) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = [
+        {"role": "system", "content": effective_system(system_suffix)}
+    ]
     for message in messages:
         if message.role == ROLE_TOOL:
             result.extend(
@@ -92,7 +97,10 @@ class OpenAIProvider:
         )
 
     async def stream(
-        self, messages: list[Message], tools: list[ToolDefinition] | None = None
+        self,
+        messages: list[Message],
+        tools: list[ToolDefinition] | None = None,
+        system_suffix: str = "",
     ) -> AsyncGenerator[StreamEvent, None]:
         call = (
             self._call_log.begin(
@@ -105,14 +113,16 @@ class OpenAIProvider:
         failure: ProviderError | None = None
         partial: dict[int, _CallParts] = {}
         finish_reason = None
+        final_usage = None
         try:
-            request_messages = _to_openai_messages(messages)
+            request_messages = _to_openai_messages(messages, system_suffix)
             if call is not None:
                 call.prepared(request_messages)
             params: dict[str, Any] = {
                 "model": self.model,
                 "messages": request_messages,
                 "stream": True,
+                "stream_options": {"include_usage": True},
             }
             if tools:
                 params["tools"] = _to_openai_tools(tools)
@@ -122,19 +132,17 @@ class OpenAIProvider:
             async with response as chunks:
                 async for chunk in chunks:
                     choices = chunk.choices
-                    if (
-                        call is not None
-                        and (usage := getattr(chunk, "usage", None)) is not None
-                    ):
+                    if (usage := getattr(chunk, "usage", None)) is not None:
+                        prompt = getattr(usage, "prompt_tokens", None)
                         completion = getattr(usage, "completion_tokens", None)
                         terminal = not choices or choices[0].finish_reason is not None
-                        call.add_usage(
-                            getattr(usage, "prompt_tokens", None),
-                            completion,
-                            complete=terminal
-                            and type(completion) is int
-                            and completion >= 0,
+                        complete = (
+                            terminal and type(completion) is int and completion >= 0
                         )
+                        if call is not None:
+                            call.add_usage(prompt, completion, complete=complete)
+                        if complete and type(prompt) is int and prompt >= 0:
+                            final_usage = Usage(prompt, completion)
                     if not choices:
                         continue
                     choice = choices[0]
@@ -178,6 +186,8 @@ class OpenAIProvider:
                     call.finish("failed", error_type=failure.kind)
 
         if failure is None:
+            if final_usage is not None:
+                yield StreamEvent(usage=final_usage)
             calls = [
                 ToolCall(parts.id, parts.name, "".join(parts.arguments) or "{}")
                 for _, parts in sorted(partial.items())
