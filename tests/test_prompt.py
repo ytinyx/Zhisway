@@ -1,3 +1,7 @@
+import subprocess
+
+import pytest
+
 from zhisway.prompt import assemble_system, build_system_prompt
 from zhisway.prompt.environment import gather_environment
 from zhisway.prompt.modules import Module, fixed_modules, optional_modules
@@ -26,6 +30,21 @@ def test_stable_prompt_order_and_empty_slots(tmp_path):
     assert "优先" in tools.get("bash").description()
 
 
+def test_stable_prompt_accepts_an_additional_ordered_module():
+    sections = build_system_prompt().split("\n\n")
+    modules = [
+        Module("工作约定", 45, "结束前核对变更。"),
+        Module("待填约定", 46, ""),
+        *reversed(fixed_modules()),
+        *optional_modules(),
+    ]
+    assert assemble_system(modules).split("\n\n") == [
+        *sections[:4],
+        "结束前核对变更。",
+        *sections[4:],
+    ]
+
+
 def test_environment_degrades_without_git(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
@@ -35,6 +54,23 @@ def test_environment_degrades_without_git(tmp_path, monkeypatch):
     rendered = env.render()
     assert "0.1.0" in rendered and "stub" in rendered and env.date in rendered
     assert "Git" not in rendered and "stub" not in build_system_prompt()
+
+
+@pytest.mark.parametrize(
+    "error", [FileNotFoundError("git"), subprocess.TimeoutExpired("git", 2)]
+)
+def test_environment_omits_unavailable_git(tmp_path, monkeypatch, error):
+    def unavailable_git(command, *, timeout, **_kwargs):
+        assert command[0] == "git" and timeout == 2
+        raise error
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(subprocess, "run", unavailable_git)
+    env = gather_environment("0.1.0", "stub")
+    rendered = env.render()
+    assert env.git_status == "" and "Git" not in rendered
+    assert str(tmp_path) in rendered and env.platform in rendered
+    assert env.date in rendered and "0.1.0" in rendered and "stub" in rendered
 
 
 def test_plan_reminder_wraps_full_and_short_variants():

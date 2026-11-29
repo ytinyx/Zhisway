@@ -1,5 +1,7 @@
 import asyncio
+import json
 
+import pytest
 from test_agent import (
     _anthropic_provider,
     _anthropic_stream,
@@ -19,6 +21,7 @@ from zhisway.llm import (
     ToolResult,
     Usage,
 )
+from zhisway.prompt.environment import Environment
 from zhisway.prompt.reminder import plan_reminder, system_reminder
 from zhisway.tool import new_default_registry
 
@@ -82,6 +85,70 @@ def test_system_and_reminder_follow_both_wire_formats(tmp_path, monkeypatch):
             assert body["messages"][-2]["tool_call_id"] == "read"
             assert body["messages"][-1] == {"role": "user", "content": reminder}
     assert reminder not in repr(messages)
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+def test_changed_environment_preserves_the_stable_wire_prefix(
+    tmp_path, monkeypatch, protocol
+):
+    bodies = []
+    if protocol == "anthropic":
+        reply = _anthropic_stream("收到")
+        provider = _anthropic_provider(monkeypatch, [reply, reply], bodies)
+    else:
+        reply = _openai_stream(text="收到")
+        provider = _openai_provider(monkeypatch, [reply, reply], bodies)
+
+    snapshots = iter((("before", "0 个改动"), ("after", "1 个改动")))
+
+    def changing_environment(version, model):
+        directory, git_status = next(snapshots)
+        return Environment(
+            str(tmp_path / directory), "win32", "2026-11-29", git_status, version, model
+        )
+
+    monkeypatch.setattr("zhisway.agent.agent.gather_environment", changing_environment)
+    conv = Conversation()
+
+    async def run():
+        agent = Agent(provider, new_default_registry(tmp_path))
+        try:
+            for question in ("先规划", "接着规划"):
+                events = [event async for event in agent.run(conv, question, Mode.PLAN)]
+                assert events[-1].done
+        finally:
+            await provider.aclose()
+
+    asyncio.run(run())
+    first, second = bodies
+    assert len(first["tools"]) == 3
+    assert json.dumps(first["tools"]) == json.dumps(second["tools"])
+    if protocol == "anthropic":
+        fixed_before, env_before = first["system"]
+        fixed_after, env_after = second["system"]
+        assert json.dumps(fixed_before) == json.dumps(fixed_after)
+        assert fixed_before["cache_control"] == {"type": "ephemeral"}
+        assert "cache_control" not in env_before and "cache_control" not in env_after
+        before, after = env_before["text"], env_after["text"]
+        assert second["messages"][-1]["role"] == "user"
+        reminder = second["messages"][-1]["content"][-1]["text"]
+    else:
+        for body in bodies:
+            assert [msg["role"] for msg in body["messages"]].count("system") == 1
+        fixed_before, sep_before, before = first["messages"][0]["content"].partition(
+            "\n\n环境信息\n"
+        )
+        fixed_after, sep_after, after = second["messages"][0]["content"].partition(
+            "\n\n环境信息\n"
+        )
+        assert sep_before and sep_after
+        assert fixed_before.encode() == fixed_after.encode()
+        assert second["messages"][-1]["role"] == "user"
+        reminder = second["messages"][-1]["content"]
+    assert str(tmp_path / "before") in before and "0 个改动" in before
+    assert str(tmp_path / "after") in after and "1 个改动" in after
+    assert reminder.startswith("<system-reminder>\n") and "/do" in reminder
+    assert "<system-reminder>" not in repr(conv.messages())
 
 
 def test_plan_reminder_interval_and_history_isolation(tmp_path, monkeypatch):
