@@ -1,13 +1,79 @@
 import asyncio
 from collections.abc import AsyncGenerator
-from typing import Literal
+from dataclasses import dataclass, field
+from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from openai import APIConnectionError, APIStatusError, AsyncOpenAI
 
 from ..config import ProviderConfig
 from ..prompt import SYSTEM_PROMPT
-from . import Message, ProviderError, StreamEvent, make_provider_error
+from . import (
+    ROLE_TOOL,
+    Message,
+    ProviderError,
+    StreamEvent,
+    ToolCall,
+    ToolDefinition,
+    make_provider_error,
+)
 from .call_log import ModelCallLog
+
+
+def _to_openai_tools(tools: list[ToolDefinition]) -> list[dict[str, Any]]:
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": tool.input_schema,
+            },
+        }
+        for tool in tools
+    ]
+
+
+def _to_openai_messages(messages: list[Message]) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+    for message in messages:
+        if message.role == ROLE_TOOL:
+            result.extend(
+                {
+                    "role": "tool",
+                    "tool_call_id": item.tool_call_id,
+                    "content": item.content,
+                }
+                for item in message.tool_results
+            )
+        elif message.tool_calls:
+            result.append(
+                {
+                    "role": "assistant",
+                    "content": message.content or None,
+                    "tool_calls": [
+                        {
+                            "id": call.id,
+                            "type": "function",
+                            "function": {
+                                "name": call.name,
+                                "arguments": call.input or "{}",
+                            },
+                        }
+                        for call in message.tool_calls
+                    ],
+                }
+            )
+        else:
+            result.append({"role": message.role, "content": message.content})
+    return result
+
+
+@dataclass
+class _CallParts:
+    id: str = ""
+    name: str = ""
+    arguments: list[str] = field(default_factory=list)
 
 
 class OpenAIProvider:
@@ -17,14 +83,16 @@ class OpenAIProvider:
         self.name = cfg.name
         self.model = cfg.model
         self._call_log = call_log
+        endpoint = cfg.base_url or "https://api.openai.com/v1"
+        self._is_deepseek = urlsplit(endpoint).hostname == "api.deepseek.com"
         self._client = AsyncOpenAI(
             api_key=cfg.api_key,
-            base_url=cfg.base_url or "https://api.openai.com/v1",
+            base_url=endpoint,
             max_retries=0,
         )
 
     async def stream(
-        self, messages: list[Message]
+        self, messages: list[Message], tools: list[ToolDefinition] | None = None
     ) -> AsyncGenerator[StreamEvent, None]:
         call = (
             self._call_log.begin(
@@ -35,19 +103,22 @@ class OpenAIProvider:
         )
         status: Literal["success", "failed", "cancelled"] = "cancelled"
         failure: ProviderError | None = None
+        partial: dict[int, _CallParts] = {}
+        finish_reason = None
         try:
-            request_messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-            request_messages.extend(
-                {"role": message.role, "content": message.content}
-                for message in messages
-            )
+            request_messages = _to_openai_messages(messages)
             if call is not None:
                 call.prepared(request_messages)
-            response = await self._client.chat.completions.create(
-                model=self.model,
-                messages=request_messages,
-                stream=True,
-            )
+            params: dict[str, Any] = {
+                "model": self.model,
+                "messages": request_messages,
+                "stream": True,
+            }
+            if tools:
+                params["tools"] = _to_openai_tools(tools)
+                if self._is_deepseek:
+                    params["extra_body"] = {"thinking": {"type": "disabled"}}
+            response = await self._client.chat.completions.create(**params)
             async with response as chunks:
                 async for chunk in chunks:
                     choices = chunk.choices
@@ -66,7 +137,18 @@ class OpenAIProvider:
                         )
                     if not choices:
                         continue
-                    delta = choices[0].delta
+                    choice = choices[0]
+                    finish_reason = choice.finish_reason or finish_reason
+                    delta = choice.delta
+                    if delta is not None:
+                        for fragment in delta.tool_calls or ():
+                            parts = partial.setdefault(fragment.index, _CallParts())
+                            parts.id = parts.id or fragment.id or ""
+                            function = fragment.function
+                            if function is not None:
+                                parts.name = parts.name or function.name or ""
+                                if function.arguments:
+                                    parts.arguments.append(function.arguments)
                     if delta is not None and delta.content:
                         if call is not None:
                             call.on_text()
@@ -90,7 +172,11 @@ class OpenAIProvider:
                     call.finish("failed", error_type=failure.kind)
 
         if failure is None:
-            yield StreamEvent(done=True)
+            calls = [
+                ToolCall(parts.id, parts.name, "".join(parts.arguments) or "{}")
+                for _, parts in sorted(partial.items())
+            ]
+            yield StreamEvent(done=True, tool_calls=calls, finish_reason=finish_reason)
         else:
             yield StreamEvent(err=failure)
 

@@ -212,7 +212,193 @@ def test_anthropic_raw_arguments_and_failed_stream(tmp_path, monkeypatch):
             assert events[1][-1].finish_reason is None or events[1][-1].err is not None
             assert events[2][-1].err is not None
             assert "stage02-placeholder-key" not in str(events[2][-1].err)
+
         finally:
             await provider.aclose()
 
     asyncio.run(check())
+
+
+def _openai_stream(*, text="", pieces=(), reason="stop"):
+    chunks = [
+        {
+            "choices": [
+                {"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}
+            ]
+        }
+    ]
+    if text:
+        chunks.append(
+            {
+                "choices": [
+                    {"index": 0, "delta": {"content": text}, "finish_reason": None}
+                ]
+            }
+        )
+    for index, call_id, name, fragment in pieces:
+        function = {"arguments": fragment}
+        if name is not None:
+            function["name"] = name
+        entry = {"index": index, "function": function}
+        if call_id is not None:
+            entry.update({"id": call_id, "type": "function"})
+        chunks.append(
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"tool_calls": [entry]},
+                        "finish_reason": None,
+                    }
+                ]
+            }
+        )
+    if reason is not None:
+        chunks.append({"choices": [{"index": 0, "delta": {}, "finish_reason": reason}]})
+    chunks.append(
+        {
+            "choices": [],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 5, "total_tokens": 17},
+        }
+    )
+    prefix = {
+        "id": "stub",
+        "model": "stub",
+        "object": "chat.completion.chunk",
+        "created": 1,
+    }
+    return (
+        "".join(
+            f"data: {json.dumps(prefix | item, ensure_ascii=False)}\n\n"
+            for item in chunks
+        )
+        + "data: [DONE]\n\n"
+    ).encode()
+
+
+def _openai_provider(
+    monkeypatch, replies, bodies, *, url="https://api.deepseek.com", call_log=None
+):
+    from openai import AsyncOpenAI
+
+    from zhisway.llm import openai_provider
+
+    client = _http_replies(replies, bodies)
+    monkeypatch.setattr(
+        openai_provider,
+        "AsyncOpenAI",
+        lambda **kw: AsyncOpenAI(http_client=client, **kw),
+    )
+    return openai_provider.OpenAIProvider(
+        ProviderConfig("Chat", "openai", "stage02-placeholder-key", "stub", url),
+        call_log=call_log,
+    )
+
+
+def test_openai_tool_stream_and_replay(tmp_path, monkeypatch):
+    bodies = []
+    provider = _openai_provider(
+        monkeypatch,
+        [
+            _openai_stream(
+                text=_PREFACE,
+                pieces=[
+                    (1, "call_missing", "read_file", '{"path":"missing'),
+                    (0, "call_read", "read_file", '{"path":"notes/'),
+                    (1, None, None, '.txt"}'),
+                    (0, None, None, 'qinghe.txt"}'),
+                ],
+                reason="tool_calls",
+            ),
+            _openai_stream(text="**青禾**"),
+            _openai_stream(text="普通回答"),
+        ],
+        bodies,
+    )
+    definitions = new_default_registry(tmp_path).definitions()
+
+    async def check():
+        try:
+            user = Message("user", _QUESTION)
+            events = [event async for event in provider.stream([user], definitions)]
+            assert "".join(event.text for event in events) == _PREFACE
+            terminal = events[-1]
+            assert terminal.done and terminal.finish_reason == "tool_calls"
+            assert [call.id for call in terminal.tool_calls] == [
+                "call_read",
+                "call_missing",
+            ]
+            assert json.loads(terminal.tool_calls[0].input) == {
+                "path": "notes/qinghe.txt"
+            }
+            history = [
+                user,
+                Message("assistant", _PREFACE, tool_calls=terminal.tool_calls),
+                Message(
+                    "tool",
+                    tool_results=[
+                        ToolResult("call_read", "1\t代号=青禾"),
+                        ToolResult("call_missing", "未找到", True),
+                    ],
+                ),
+            ]
+            replay = [event async for event in provider.stream(history, definitions)]
+            assert "".join(event.text for event in replay) == "**青禾**"
+            assert [event async for event in provider.stream([user])][-1].done
+        finally:
+            await provider.aclose()
+
+    asyncio.run(check())
+    first, second, plain = bodies
+    assert [
+        (item["type"], item["function"]["name"], item["function"]["parameters"])
+        for item in first["tools"]
+    ] == [
+        ("function", definition.name, definition.input_schema)
+        for definition in definitions
+    ]
+    assert first["tools"] == second["tools"]
+    assert first["thinking"] == second["thinking"] == {"type": "disabled"}
+    assert "tools" not in plain and "thinking" not in plain
+    assistant, good, bad = second["messages"][-3:]
+    assert (
+        assistant["content"] == _PREFACE
+        and assistant["tool_calls"][0]["id"] == "call_read"
+    )
+    assert [(item["role"], item["tool_call_id"]) for item in (good, bad)] == [
+        ("tool", "call_read"),
+        ("tool", "call_missing"),
+    ]
+    assert bad["content"] == "未找到"
+
+
+def test_openai_finish_reasons_and_thinking(tmp_path, monkeypatch):
+    bodies = []
+    reasons = ["stop", "length", None]
+    responses = [
+        _openai_stream(pieces=[(0, "call", "read_file", "")], reason=reason)
+        for reason in reasons
+    ]
+    provider = _openai_provider(
+        monkeypatch, responses, bodies, url="https://other.invalid/v1"
+    )
+    definitions = new_default_registry(tmp_path).definitions()
+
+    async def check():
+        try:
+            results = [
+                [
+                    event
+                    async for event in provider.stream(
+                        [Message("user", _QUESTION)], definitions
+                    )
+                ]
+                for _ in reasons
+            ]
+        finally:
+            await provider.aclose()
+        assert [events[-1].finish_reason for events in results] == reasons
+        assert all(events[-1].tool_calls[0].input == "{}" for events in results)
+
+    asyncio.run(check())
+    assert all("thinking" not in body for body in bodies)
