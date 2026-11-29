@@ -30,5 +30,5 @@ def build_summary_prompt(messages: list[Message]) -> list[Message]:
 
 
 def extract_summary(reply: str) -> str:
-    match = _SUMMARY_TAG.search(reply)
-    return match[1].strip() if match is not None else ""
+    summaries = _SUMMARY_TAG.findall(reply)
+    return summaries[-1].strip() if summaries else ""
