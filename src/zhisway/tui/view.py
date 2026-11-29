@@ -1,12 +1,15 @@
 import os
 import sys
+from itertools import islice
 
-from rich.console import Group
+from rich.console import Console, Group
 from rich.markdown import Markdown
+from rich.padding import Padding
 from rich.table import Table
 from rich.text import Text
 
 from ..llm import ProviderError
+from ..tool import Result
 
 if sys.platform == "win32":
     from textual.drivers.windows_driver import WindowsDriver as TerminalDriver
@@ -48,10 +51,36 @@ def user_block(text: str) -> Text:
     return Text(f"● {text}", style="bold")
 
 
-def render_markdown(reply: str, elapsed_s: float) -> Group:
-    return Group(
-        Text("●"), Markdown(reply), Text(f"用时 {elapsed_s:.1f}s", style="dim")
+def render_markdown(reply: str, elapsed_s: float | None) -> Group:
+    blocks = [Text("●"), Markdown(reply)]
+    if elapsed_s is not None:
+        blocks.append(Text(f"用时 {elapsed_s:.1f}s", style="dim"))
+    return Group(*blocks)
+
+
+def tool_line(name: str, args_preview: str) -> Text:
+    return Text.assemble(("● ", "bold cyan"), (f"{name}({args_preview})", "bold"))
+
+
+def tool_result_summary(result: Result, width: int) -> Padding:
+    status = ""
+    if result.is_error:
+        status = "执行失败\n"
+    elif result.exit_code:
+        status = f"退出码 {result.exit_code}\n"
+    style = "red" if result.is_error or result.exit_code else "dim"
+    console = Console(width=max(1, width - 2))
+    lines = (
+        segment
+        for line in ("⎿ " + status + result.content).splitlines()
+        for segment in Text(line, style=style).wrap(
+            console, console.width, overflow="fold"
+        )
     )
+    shown = list(islice(lines, 9))
+    if len(shown) > 8:
+        shown[7:] = [Text("[truncated]", style=style)]
+    return Padding(Group(*shown), (0, 0, 0, 2))
 
 
 def error_block(error: Exception) -> Text:
@@ -69,8 +98,14 @@ def statusbar(name: str, model: str) -> Table:
     return table
 
 
-def streaming_block(reply: str, frame: str, elapsed_s: int) -> Group:
+def streaming_block(
+    reply: str, frame: str, elapsed_s: int, tool: tuple[str, str] | None = None
+) -> Group:
     timer = Text(f"{frame} Imagining… ({elapsed_s}s)", style="dim")
+    if tool is not None:
+        return Group(
+            tool_line(*tool), Text(f"{frame} 执行中 ({elapsed_s}s)", style="dim")
+        )
     if reply:
         return Group(Text(f"● {reply}"), timer)
     return Group(timer)

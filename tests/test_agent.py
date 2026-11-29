@@ -650,3 +650,222 @@ def test_agent_masks_config_secrets(tmp_path):
         conv.messages()
     )
     assert "[redacted]" in repr(provider.requests[1])
+
+
+def _render(block, width=44):
+    from rich.console import Console
+
+    console = Console(width=width, color_system=None)
+    with console.capture() as capture:
+        console.print(block)
+    return capture.get()
+
+
+def test_tui_tool_summary_and_error_status():
+    from zhisway.tool import Result
+    from zhisway.tui.view import tool_result_summary
+
+    for content in ["青禾 " * 100, "\n".join("内容" for _ in range(10))]:
+        lines = _render(tool_result_summary(Result(content), 40)).splitlines()
+        assert len(lines) == 8 and lines[-1].rstrip().endswith("[truncated]")
+    assert "退出码 7" in _render(
+        tool_result_summary(Result("详细输出", exit_code=7), 40)
+    )
+    assert "执行失败" in _render(
+        tool_result_summary(Result("读取失败", is_error=True), 40)
+    )
+
+
+def test_tui_tool_blocks_show_in_order(tmp_path, monkeypatch):
+    from zhisway.llm import StreamEvent
+    from zhisway.tui import select
+    from zhisway.tui.app import ZhiswayApp
+
+    (tmp_path / "qinghe.txt").write_text("青禾", encoding="utf-8")
+    provider = _ScriptProvider(
+        [
+            StreamEvent(text=_PREFACE),
+            StreamEvent(
+                done=True,
+                finish_reason="tool_calls",
+                tool_calls=[ToolCall("read", "read_file", '{"path":"qinghe.txt"}')],
+            ),
+        ],
+        [StreamEvent(text="**完成**"), StreamEvent(done=True)],
+    )
+    monkeypatch.setattr(select, "new_provider", lambda _config: provider)
+    monkeypatch.chdir(tmp_path)
+    config = ProviderConfig("Chat", "openai", "stage02-placeholder-key", "stub")
+    app = ZhiswayApp([config], new_default_registry(tmp_path))
+    blocks = []
+    append = app._append_log
+
+    def capture(block):
+        blocks.append(_render(block))
+        append(block)
+
+    monkeypatch.setattr(app, "_append_log", capture)
+
+    async def check():
+        async with app.run_test(size=(44, 24)) as pilot:
+            await pilot.press("q", "enter")
+            if app._stream_task is not None:
+                await asyncio.wait_for(app._stream_task, 3)
+            await pilot.pause()
+            assert app.query_one("#input").visible
+
+    asyncio.run(check())
+    assert len(blocks) == 5
+    assert all(
+        text in block
+        for text, block in zip(
+            ("q", _PREFACE, "read_file(qinghe.txt)", "青禾", "完成"),
+            blocks,
+            strict=True,
+        )
+    )
+    assert provider.requests[1][0][-1].tool_results[0].content.endswith("青禾")
+
+
+def test_tui_ctrl_c_cleans_pending_tool(tmp_path, monkeypatch):
+    from zhisway.llm import StreamEvent
+    from zhisway.tool import Registry, Result
+    from zhisway.tui import select
+    from zhisway.tui.app import ZhiswayApp
+
+    entered = asyncio.Event()
+    cleaned = asyncio.Event()
+    closed = asyncio.Event()
+
+    class SlowTool:
+        category = "read"
+
+        def name(self):
+            return "slow"
+
+        def description(self):
+            return "测试慢工具"
+
+        def parameters(self):
+            return {"type": "object"}
+
+        async def execute(self, _args):
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaned.set()
+            return Result("unused")
+
+    class ClosableProvider(_ScriptProvider):
+        async def aclose(self):
+            closed.set()
+
+    provider = ClosableProvider(
+        [
+            StreamEvent(
+                done=True,
+                finish_reason="tool_calls",
+                tool_calls=[ToolCall("slow", "slow", "{}")],
+            )
+        ]
+    )
+    registry = Registry()
+    registry.register(SlowTool())
+    monkeypatch.setattr(select, "new_provider", lambda _config: provider)
+    app = ZhiswayApp(
+        [ProviderConfig("Chat", "openai", "placeholder", "stub")], registry
+    )
+
+    async def check():
+        async with app.run_test(size=(44, 24)) as pilot:
+            await app.submit("慢动作")
+            await asyncio.wait_for(entered.wait(), 2)
+            assert app._cur_tool is not None
+            task = app._stream_task
+            await pilot.press("ctrl+c")
+            assert task.done() and cleaned.is_set() and closed.is_set()
+            assert app._timer is None and app._cur_tool is None
+            assert not app.query_one("#streaming-area").display
+
+    asyncio.run(check())
+
+
+def test_cli_injects_default_tools(tmp_path, monkeypatch):
+    from zhisway import cli
+    from zhisway.config import Config
+
+    config = ProviderConfig("Chat", "openai", "stage02-placeholder-key", "stub")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "load", lambda path: Config([config]))
+
+    class AppStub:
+        def __init__(self, providers, registry, **kwargs):
+            assert providers == [config]
+            assert [item.name for item in registry.definitions()] == [
+                "read_file",
+                "write_file",
+                "edit_file",
+                "bash",
+                "glob",
+                "grep",
+            ]
+
+        def run(self):
+            pass
+
+    monkeypatch.setattr(cli, "ZhiswayApp", AppStub)
+    cli.main()
+
+
+def test_tui_tool_flow_with_sdk(tmp_path, monkeypatch):
+    from zhisway.tui import select
+    from zhisway.tui.app import ZhiswayApp
+
+    (tmp_path / "qinghe.txt").write_text("代号=青禾", encoding="utf-8")
+    for protocol in ("anthropic", "openai"):
+        bodies = []
+
+        def explain(body, dialect=protocol):
+            result = body["messages"][-1]
+            if dialect == "anthropic":
+                assert result["role"] == "user"
+                assert result["content"][0]["tool_use_id"] == "read"
+                assert "代号=青禾" in result["content"][0]["content"]
+                return _anthropic_stream("**青禾**")
+            assert result["role"] == "tool" and result["tool_call_id"] == "read"
+            assert "代号=青禾" in result["content"]
+            return _openai_stream(text="**青禾**")
+
+        if protocol == "anthropic":
+            first = _anthropic_stream(
+                _PREFACE,
+                [("read", "read_file", ('{"path":"qinghe.txt"}',))],
+                reason="tool_use",
+            )
+            provider = _anthropic_provider(monkeypatch, [first, explain], bodies)
+        else:
+            first = _openai_stream(
+                text=_PREFACE,
+                pieces=[(0, "read", "read_file", '{"path":"qinghe.txt"}')],
+                reason="tool_calls",
+            )
+            provider = _openai_provider(monkeypatch, [first, explain], bodies)
+
+        monkeypatch.setattr(
+            select, "new_provider", lambda _config, provider=provider: provider
+        )
+        app = ZhiswayApp(
+            [ProviderConfig("stub", protocol, "placeholder", "stub")],
+            new_default_registry(tmp_path),
+        )
+
+        async def check(app):
+            async with app.run_test(size=(44, 24)) as pilot:
+                await app.submit(_QUESTION)
+                await asyncio.wait_for(app._stream_task, 4)
+                assert app.conv.messages()[-1] == Message("assistant", "**青禾**")
+                await pilot.press("ctrl+c")
+
+        asyncio.run(check(app))
+        assert len(bodies) == 2

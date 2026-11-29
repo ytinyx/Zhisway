@@ -3,6 +3,7 @@ from pathlib import Path
 
 from .config import ConfigError, load
 from .llm.call_log import ModelCallLog
+from .tool import new_default_registry
 from .tui.app import ZhiswayApp
 from .tui.view import NoAltScreenDriver
 
@@ -15,10 +16,14 @@ def main() -> None:
         print(error, file=sys.stderr)
         raise SystemExit(1) from None
 
-    call_log = ModelCallLog(work_dir)
+    secrets = tuple(provider.api_key for provider in config.providers)
+    call_log = ModelCallLog(work_dir, secrets=secrets)
     try:
         ZhiswayApp(
-            config.providers, driver_class=NoAltScreenDriver, call_log=call_log
+            config.providers,
+            new_default_registry(work_dir),
+            driver_class=NoAltScreenDriver,
+            call_log=call_log,
         ).run()
     except KeyboardInterrupt:
         return

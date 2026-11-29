@@ -21,8 +21,9 @@ from ..conversation import Conversation
 from ..llm import Provider
 from ..llm.call_log import ModelCallLog
 from ..prompt import render_banner
+from ..tool import Registry
 from .select import provider_at, provider_options
-from .stream import _consume_stream, _refresh_streaming, _tick
+from .stream import _consume_agent_events, _refresh_streaming, _tick
 from .view import NoAltScreenDriver, statusbar, user_block
 
 
@@ -110,18 +111,22 @@ class ZhiswayApp(App[None]):
     def __init__(
         self,
         providers: list[ProviderConfig],
+        registry: Registry | None = None,
         *,
         driver_class: type[Driver] | None = None,
         call_log: ModelCallLog | None = None,
     ) -> None:
         super().__init__(driver_class=driver_class)
         self.providers = providers
+        self._tools = registry if registry is not None else Registry()
+        self._secrets = tuple(provider.api_key for provider in providers)
         self._call_log = call_log
         self.state = SessionState.SELECTING if len(providers) > 1 else SessionState.IDLE
         self.provider: Provider | None = None
         self.conv = Conversation()
         self.turn_start = 0.0
         self.cur_reply = ""
+        self._cur_tool: tuple[str, str] | None = None
         self._spinner_index = 0
         self._stream_task: asyncio.Task[None] | None = None
         self._timer: Timer | None = None
@@ -183,7 +188,7 @@ class ZhiswayApp(App[None]):
         self.query_one("#streaming-area").display = True
         _refresh_streaming(self)
         self._timer = self.set_interval(0.1, lambda: _tick(self))
-        self._stream_task = asyncio.create_task(_consume_stream(self, text))
+        self._stream_task = asyncio.create_task(_consume_agent_events(self, text))
 
     def _append_log(self, block: RenderableType) -> None:
         log = self.query_one("#log", RichLog)
@@ -198,6 +203,7 @@ class ZhiswayApp(App[None]):
         self._stop_timer()
         self._stream_task = None
         self.cur_reply = ""
+        self._cur_tool = None
         self.query_one("#streaming", Static).update("")
         self.query_one("#streaming-area").display = False
         self.state = SessionState.IDLE
