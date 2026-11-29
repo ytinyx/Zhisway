@@ -1,0 +1,9 @@
+{"id":"read-root","task":"read","path":"catalog-code.txt","text":"R17-青禾-昼叶","prompt":"只调用 read_file 一次，读取 catalog-code.txt。最终逐字回复文件中唯一一行的内容，省去行号、引号、代码块和解释。"}
+{"id":"read-nested","task":"read","path":"samples/hello/station.txt","text":"R28-样本-晴窗","prompt":"仅使用 read_file 读取 samples/hello/station.txt，调用一次即可。最终答复只包含文件中的原文，省去行号、引号、代码块和解释。"}
+{"id":"read-zh-directory","task":"read","path":"资料/样本/代号.txt","text":"R39-巡检-竹桥","prompt":"请只用 read_file 读取一次 资料/样本/代号.txt。把文件中那一行逐字作为最终答复，省去行号、引号、代码块和解释。"}
+{"id":"write-root","task":"write","path":"release-note.txt","text":"W14-青禾-已准备","prompt":"仅调用 write_file 一次，把 release-note.txt 的完整文件内容写为「W14-青禾-已准备」。只写引号内的文字，末尾不要换行。"}
+{"id":"write-nested","task":"write","path":"out/checks/summary.txt","text":"W25-核对-已完成","prompt":"只调用 write_file 一次，将 out/checks/summary.txt 写成「W25-核对-已完成」。文件只包含引号内的文字，省去引号和换行。"}
+{"id":"write-zh-directory","task":"write","path":"交付/阶段/结果.txt","text":"W36-阶段-已留档","prompt":"请仅使用 write_file 写入一次 交付/阶段/结果.txt。内容逐字为「W36-阶段-已留档」，不要写入引号、空格或换行。"}
+{"id":"test-pass","task":"test","suite":"pass","prompt":"只调用 bash 一次，命令原样使用 python -m unittest -q。根据工具结果，只回复一个 JSON 对象，不用 Markdown。字段 exit_code 和 tests_run 为整数，status 为 passed 或 failed。"}
+{"id":"test-fail","task":"test","suite":"fail","prompt":"用 bash 运行一次测试，命令必须是 python -m unittest -q，只用这个工具，不添加其他参数。最终只返回一个无代码围栏的 JSON 对象，exit_code 和 tests_run 是整数，status 为 passed 或 failed。"}
+{"id":"test-two-pass","task":"test","suite":"two_pass","prompt":"请仅调用 bash 一次并原样执行 python -m unittest -q。用工具结果填一个 JSON 对象作为完整回复，字段为 exit_code（整数）、tests_run（整数）和 status（passed 或 failed），省去 Markdown 和解释。"}

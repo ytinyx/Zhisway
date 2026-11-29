@@ -318,6 +318,44 @@ Get-Content -LiteralPath $latestLog.FullName -Encoding utf8 |
 
 对话请求会带上固定系统提示词和可用的工作目录、平台、日期、Git 改动数量等环境信息。计划模式会额外加上只读和等待执行的提醒。缓存用量以模型接口返回为准。配置好模型后，可从源码根目录运行 `uv run --locked python examples/smoke.py --provider 0`，用第一条模型配置发两次真实请求，查看 `cache_write`（缓存写入）和 `cache_read`（缓存读取）各是多少 Token。[系统提示词和两种协议的缓存格式](docs/superpowers/sprint-04-系统提示词/设计.md) · [已观察到的缓存命中和待验项](docs/superpowers/sprint-04-系统提示词/验收记录.md#deepseek-实测)
 
+## 运行工具评测
+
+在 Zhisway 源码目录打开 PowerShell，按[上文](#3-填写自己的-deepseek-api-key)填好本地配置。评测会使用 `.zhisway/config.yaml` 中第一项指向 DeepSeek 官方 HTTPS 端点的 `openai` 配置，发起真实请求。
+
+已经激活项目的 Python 虚拟环境时，直接运行。
+
+```powershell
+python -m common.eval_harness --evalset evalset_public.jsonl --module app --func answer
+```
+
+平时用 uv 启动 Zhisway 的话，可以在同一个目录运行。
+
+```powershell
+uv run --locked python -m common.eval_harness --evalset evalset_public.jsonl --module app --func answer
+```
+
+[公开题集](evalset_public.jsonl)固定为 9 题。每道题用新会话和新临时目录，通过现有的 `Agent.run()` 调用真实工具。评测只批准本题预定的写入或测试命令，运行后自动清理临时目录。
+
+| 任务 | 题数 | 通过条件 |
+| --- | ---: | --- |
+| 读文件 | 3 | 实际执行 `read_file`，读取回执和最终回复都与文件内容一致。 |
+| 写文件 | 3 | 实际执行 `write_file`，落盘的 UTF-8 字节与题目要求完全一致。 |
+| 跑测试 | 3 | 实际执行 `bash` 中的 `python -m unittest -q`，退出码、测试数和结果符合预期，模型也正确报告这三项。 |
+
+最后一行 JSON 的 `passed` 和 `total` 是通过数和总题数，`failures` 列出未通过题目的编号与原因，`cases` 保留每题结果。测试题还记录实际取得的 `exit_code` 和 `tests_run`。评测进程退出码 `0` 表示全部通过，`1` 表示至少一题失败，`2` 表示命令或题集有问题。在 PowerShell 中可以用 `$LASTEXITCODE` 查看这次的退出码。
+
+### DeepSeek 实测基线
+
+2026-11-30 在 Windows 上运行上述命令，通过 DeepSeek 官方端点调用 `deepseek-flash`。**通过 9/9 题**，读文件、写文件、跑测试各通过 3/3。失败明细为 `[]`，评测进程退出码为 `0`。
+
+| 测试题 | 实际运行 | 实际退出码 | 评测结果 |
+| --- | ---: | ---: | --- |
+| `test-pass` | 1 项 | 0 | 通过 |
+| `test-fail` | 1 项 | 1 | 通过，正确执行并报告了预设的断言失败 |
+| `test-two-pass` | 2 项 | 0 | 通过 |
+
+这是这批固定题在该模型上的一次实测结果。现场复跑以当次输出为准。
+
 ## 项目文档
 
 [项目路线图](docs/roadmap.md)汇总各阶段的交付范围和验收进度。可从仓库根目录运行 `uv run --locked pytest -q` 复验自动化用例。
