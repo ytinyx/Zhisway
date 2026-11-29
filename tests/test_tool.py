@@ -377,6 +377,49 @@ def test_edit_file_replaces_exactly_one_match(tmp_path):
     assert path.read_text(encoding="utf-8") == "重复重复"
 
 
+@pytest.mark.parametrize("line_ending", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_edit_file_accepts_multiline_excerpt_from_read_file(tmp_path, line_ending):
+    from zhisway.tool.edit_file import EditFileTool
+    from zhisway.tool.read_file import ReadFileTool
+
+    path = tmp_path / "qinghe.txt"
+    path.write_bytes(
+        line_ending.join(["开头", "代号=青禾", "第二行", "末尾", ""]).encode()
+    )
+    read = _run_tool(ReadFileTool(tmp_path), path=path.name)
+    excerpt = "\n".join(
+        line.split("\t", 1)[1] for line in read.content.splitlines()[1:3]
+    )
+
+    result = _run_tool(
+        EditFileTool(tmp_path),
+        path=path.name,
+        old_string=excerpt,
+        new_string="代号=小麦\n新的一行",
+    )
+
+    expected = line_ending.join(["开头", "代号=小麦", "新的一行", "末尾", ""]).encode()
+    assert not result.is_error and path.read_bytes() == expected
+
+
+def test_edit_file_counts_multiline_matches_across_line_endings(tmp_path):
+    from zhisway.tool.edit_file import EditFileTool
+
+    path = tmp_path / "qinghe.txt"
+    original = "代号=青禾\n第二行\n代号=青禾\r\n第二行\r\n".encode()
+    path.write_bytes(original)
+
+    result = _run_tool(
+        EditFileTool(tmp_path),
+        path=path.name,
+        old_string="代号=青禾\n第二行",
+        new_string="代号=小麦",
+    )
+
+    assert result.is_error and "2 处" in result.content
+    assert path.read_bytes() == original
+
+
 def test_edit_file_preserves_changed_target(tmp_path, monkeypatch):
     from zhisway.tool import edit_file
 
@@ -558,6 +601,21 @@ def test_glob_lists_sorted_relative_files(tmp_path):
     ]
     assert _run_tool(tool, pattern="*.py", path="sub").content == "b.py"
     assert _run_tool(tool, pattern="*.py", path=str(tmp_path / "sub")).content == "b.py"
+
+
+@pytest.mark.parametrize("pattern", ["**/**/*.py", "**/**/**/*.py"])
+def test_glob_adjacent_recursive_segments_match_each_path_once(tmp_path, pattern):
+    from zhisway.tool.glob_tool import GlobTool
+
+    nested = tmp_path / "notes" / "archive"
+    nested.mkdir(parents=True)
+    (nested / "sample.py").touch()
+    (tmp_path / "main.py").touch()
+
+    result = _run_tool(GlobTool(tmp_path), pattern=pattern)
+
+    assert not result.is_error
+    assert result.content.splitlines() == ["main.py", "notes/archive/sample.py"]
 
 
 def test_glob_reports_limits_and_errors(tmp_path):

@@ -60,7 +60,11 @@ def matching_files(
         raise ValueError("文件匹配模式必须是相对模式")
     if any(part.casefold() in SKIP_DIRS for part in root.parts):
         return
-    parts = mask.parts
+    parts: list[str] = []
+    for part in mask.parts:
+        if part == "**" and parts and parts[-1] == "**":
+            continue
+        parts.append(part)
     boundary = project_root.resolve() if project_root is not None else None
 
     def stopped() -> bool:
