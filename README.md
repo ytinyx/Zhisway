@@ -20,18 +20,27 @@ winget install --id=astral-sh.uv -e
 
 ### 2. 复制配置模板
 
-把下面的路径换成实际的源码目录。进入包含 `pyproject.toml` 和 `uv.lock` 的那一层，再创建本机配置。
+在资源管理器里打开你刚克隆或解压的 **Zhisway 文件夹**。确认这一层能同时看到 `README.md`、`pyproject.toml` 和 `uv.lock`。按 `Alt+D` 选中地址栏，再按 `Ctrl+C` 复制文件夹的完整路径。
+
+把下面的命令复制到 PowerShell 运行。看到路径提示时，粘贴刚复制的地址并按回车。
 
 ```powershell
-Set-Location -LiteralPath 'C:\Projects\Zhisway'
+$zhiswaySource = Read-Host '粘贴 Zhisway 源码文件夹的完整路径'
+Set-Location -LiteralPath $zhiswaySource -ErrorAction Stop
+if (-not (Test-Path -LiteralPath '.zhisway/config.yaml.example' -PathType Leaf)) {
+    throw '找不到 Zhisway 的配置模板，请检查粘贴的是源码文件夹的路径。'
+}
+
 if (-not (Test-Path -LiteralPath '.zhisway/config.yaml')) {
-    Copy-Item -LiteralPath '.zhisway/config.yaml.example' -Destination '.zhisway/config.yaml'
+    Copy-Item -LiteralPath '.zhisway/config.yaml.example' -Destination '.zhisway/config.yaml' -ErrorAction Stop
 }
 ```
 
+PowerShell 会停在 Zhisway 源码目录。已有的 `.zhisway/config.yaml` 会保留，继续在同一个窗口完成下一步。
+
 ### 3. 填写自己的 DeepSeek API Key
 
-打开刚复制的配置文件。
+在同一个 PowerShell 窗口打开本机模型配置。
 
 ```powershell
 notepad '.zhisway/config.yaml'
