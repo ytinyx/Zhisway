@@ -1,0 +1,65 @@
+from collections.abc import AsyncGenerator
+from dataclasses import dataclass
+from typing import Literal, Protocol
+
+from ..config import ProviderConfig
+
+
+@dataclass
+class Message:
+    role: Literal["user", "assistant"]
+    content: str
+
+
+@dataclass
+class StreamEvent:
+    text: str = ""
+    done: bool = False
+    err: Exception | None = None
+
+
+class Provider(Protocol):
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def model(self) -> str: ...
+
+    def stream(self, messages: list[Message]) -> AsyncGenerator[StreamEvent, None]: ...
+
+    async def aclose(self) -> None: ...
+
+
+_ERROR_MESSAGES = {
+    "auth": "模型鉴权失败，请检查所选配置的密钥。",
+    "rate_limit": "模型请求受到限流，请稍后再试。",
+    "model_or_endpoint": "模型或端点不可用，请检查模型名与请求地址。",
+    "network": "模型连接中断或超时，请检查网络后再试。",
+    "request": "模型请求失败，请检查配置或稍后再试。",
+}
+_STATUS_KINDS = {401: "auth", 403: "auth", 404: "model_or_endpoint", 429: "rate_limit"}
+
+
+class ProviderError(Exception):
+    def __init__(self, kind: str) -> None:
+        self.kind = kind
+        super().__init__(_ERROR_MESSAGES.get(kind, _ERROR_MESSAGES["request"]))
+
+
+def make_provider_error(
+    status_code: int | None, *, network: bool = False
+) -> ProviderError:
+    kind = "network" if network else _STATUS_KINDS.get(status_code, "request")
+    return ProviderError(kind)
+
+
+def new_provider(cfg: ProviderConfig) -> Provider:
+    if cfg.protocol == "anthropic":
+        from .anthropic_provider import AnthropicProvider
+
+        return AnthropicProvider(cfg)
+    if cfg.protocol == "openai":
+        from .openai_provider import OpenAIProvider
+
+        return OpenAIProvider(cfg)
+    raise ValueError("未知的模型协议")
