@@ -60,6 +60,39 @@ def test_approval_is_bound_to_the_verified_file(tmp_path, monkeypatch):
     assert not (tmp_path / ".zhisway/settings.local.yaml").exists()
 
 
+@pytest.mark.parametrize(
+    ("name", "path", "options", "expected"),
+    [
+        ("read_file", "notes/sample.txt", {"offset": 1, "limit": 1}, "青禾"),
+        ("glob", "notes", {"pattern": "*.txt"}, "sample.txt"),
+        ("grep", "notes", {"pattern": "青禾", "glob": "*.txt"}, "sample.txt:2:青禾"),
+    ],
+)
+def test_read_only_approval_shows_canonical_target(
+    tmp_path, name, path, options, expected
+):
+    notes = tmp_path / "notes"
+    notes.mkdir()
+    (notes / "sample.txt").write_text("开头\n青禾", encoding="utf-8")
+    settings = tmp_path / ".zhisway/settings.yaml"
+    settings.parent.mkdir()
+    settings.write_text(
+        "permissions:\n  ask: ['Read(notes/sample.txt)', 'Glob(notes)', 'Grep(notes)']\n",
+        encoding="utf-8",
+    )
+    call = ToolCall("id", name, json.dumps({"path": str(tmp_path / path), **options}))
+    approved = []
+
+    def approve(request):
+        approved.append(json.loads(request.details))
+        return Outcome.ALLOW_ONCE
+
+    result = scenario(tmp_path, call, approve)
+
+    assert approved == [{"path": path, **options}]
+    assert not result.is_error and expected in result.content
+
+
 def test_approval_contains_complete_masked_arguments(tmp_path):
     value = "x" * 300 + "结尾青禾-test-fixture-key"
     call = ToolCall(

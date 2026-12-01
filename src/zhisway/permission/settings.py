@@ -17,7 +17,7 @@ _NAMES = {
     "bash": "Bash",
     "tool_search": "ToolSearch",
 }
-_FILES = {"read_file", "write_file", "edit_file", "glob", "grep"}
+FILE_TOOLS = frozenset({"read_file", "write_file", "edit_file", "glob", "grep"})
 
 
 class SettingsError(ValueError):
@@ -71,7 +71,7 @@ def categorize(internal: str, read_only: bool) -> Category:
 def extract_target(
     call: ToolCall, *, mcp_server: str | None = None
 ) -> tuple[str, bool, bool]:
-    is_file = call.name in _FILES
+    is_file = call.name in FILE_TOOLS
     try:
         values = parse_arguments(call.input)
     except (TypeError, ValueError):

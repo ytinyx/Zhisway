@@ -246,7 +246,7 @@ class Agent:
                             mode, bound or call, published=published
                         )
                         if bound is None:
-                            reason = reason or "无法验证文件写入路径"
+                            reason = reason or "无法验证文件路径"
                             decision = Decision.DENY
                         if decision is Decision.DENY:
                             refused[index] = Result(
@@ -460,7 +460,7 @@ class Agent:
     def _bind_call(self, call: ToolCall) -> ToolCall | None:
         if self._permission_engine is None:
             return call
-        return self._permission_engine.bind_file_write(call)
+        return self._permission_engine.bind_file_call(call)
 
     def _approval_details(self, call: ToolCall) -> str:
         values = _mask_arguments(parse_arguments(call.input), self._secrets)

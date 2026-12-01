@@ -15,6 +15,7 @@ from .sandbox import (
     search_pattern_is_relative,
 )
 from .settings import (
+    FILE_TOOLS,
     SettingsError,
     categorize,
     extract_target,
@@ -88,12 +89,13 @@ class Engine:
             else "",
         )
 
-    def bind_file_write(self, call: ToolCall) -> ToolCall | None:
-        if call.name not in ("write_file", "edit_file"):
+    def bind_file_call(self, call: ToolCall) -> ToolCall | None:
+        if call.name not in FILE_TOOLS:
             return call
         target, _, valid = extract_target(call)
         resolved = project_target(self.root, target) if valid else None
-        if resolved is None or is_protected_setting(self.root, resolved):
+        is_write = categorize(call.name, read_only=False) is Category.WRITE
+        if resolved is None or (is_write and is_protected_setting(self.root, resolved)):
             return None
         values = parse_arguments(call.input)
         values["path"] = resolved
