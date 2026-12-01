@@ -112,26 +112,31 @@ class Registry:
         tool = self.get(name)
         if tool is None:
             return Result("未知工具", is_error=True)
+        return await execute_tool(tool, args, timeout)
 
-        try:
-            values = parse_arguments(args)
-        except (TypeError, ValueError):
-            return Result("工具参数必须是有效的 JSON 对象", is_error=True)
 
-        if invalid := _argument_error(tool, values):
-            return invalid
+async def execute_tool(
+    tool: Tool, args: str, timeout: float = DEFAULT_TIMEOUT
+) -> Result:
+    try:
+        values = parse_arguments(args)
+    except (TypeError, ValueError):
+        return Result("工具参数必须是有效的 JSON 对象", is_error=True)
 
-        try:
-            payload = json.dumps(values, ensure_ascii=False)
-            return await _run_tool(tool, payload, timeout)
-        except TimeoutError:
-            return Result(f"工具执行超时（{timeout:g} 秒）", is_error=True)
-        except PermissionError:
-            return Result("工具没有访问权限", is_error=True)
-        except OSError:
-            return Result("工具的系统操作失败", is_error=True)
-        except ValueError:
-            return Result("工具的参数不能用于当前操作", is_error=True)
+    if invalid := _argument_error(tool, values):
+        return invalid
+
+    try:
+        payload = json.dumps(values, ensure_ascii=False)
+        return await _run_tool(tool, payload, timeout)
+    except TimeoutError:
+        return Result(f"工具执行超时（{timeout:g} 秒）", is_error=True)
+    except PermissionError:
+        return Result("工具没有访问权限", is_error=True)
+    except OSError:
+        return Result("工具的系统操作失败", is_error=True)
+    except ValueError:
+        return Result("工具的参数不能用于当前操作", is_error=True)
 
 
 def _definition(tool: Tool) -> ToolDefinition:

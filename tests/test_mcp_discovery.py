@@ -238,6 +238,50 @@ def test_unannotated_mcp_tool_replays_approval_outcome(
     assert policy.local_path.exists() is persisted
 
 
+def test_plan_search_loads_only_read_only_tools(tmp_path, monkeypatch):
+    _install_discovery_transport(
+        monkeypatch,
+        {
+            ("/tools", None): {
+                "tools": [
+                    _tool("read_report", annotations={"readOnlyHint": True}),
+                    _tool("write_report"),
+                ]
+            }
+        },
+    )
+    config = Config({"local": ServerConfig("http", url="http://fixture.test/tools")})
+    query = _calls("keyword", "tool_search", {"query": "report"})
+    query.tool_calls.extend(
+        _calls(
+            "exact", "tool_search", {"query": "select:mcp__local__write_report"}
+        ).tool_calls
+    )
+    provider = _ScriptProvider([query], [StreamEvent(text="计划完成", done=True)])
+    history = Conversation()
+    policy = new_engine(tmp_path, user_home=tmp_path / "home")
+
+    async def check():
+        async with lifecycle.Manager(config, tmp_path) as manager:
+            registry = Registry()
+            for tool in manager.tools():
+                registry.register(tool, deferred=True)
+            registry.register(ToolSearch(registry))
+            agent = Agent(provider, registry, permission_engine=policy)
+            events = [event async for event in agent.run(history, "计划", Mode.PLAN)]
+            assert events[-1].done
+            assert registry.pending_names() == ["mcp__local__write_report"]
+
+    asyncio.run(check())
+    names = [item.name for item in provider.requests[-1][1]]
+    assert names == ["mcp__local__read_report", "tool_search"]
+    matched, blocked = provider.requests[-1][0][-1].tool_results
+    assert [item["name"] for item in json.loads(matched.content)] == [
+        "mcp__local__read_report"
+    ]
+    assert "mcp__local__write_report" not in blocked.content
+
+
 def test_discovery_isolates_cross_service_conflicts_and_keeps_last_local_entry(
     tmp_path, monkeypatch, capsys
 ):

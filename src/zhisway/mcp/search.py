@@ -7,8 +7,9 @@ from ..tool import Registry, Result, parse_arguments
 class ToolSearch:
     category = "read"
 
-    def __init__(self, registry: Registry) -> None:
+    def __init__(self, registry: Registry, *, read_only: bool = False) -> None:
         self._registry = registry
+        self._read_only = read_only
 
     def name(self) -> str:
         return "tool_search"
@@ -38,7 +39,12 @@ class ToolSearch:
 
         if query.startswith("select:"):
             requested = dict.fromkeys(name.strip() for name in query[7:].split(","))
-            names = [name for name in requested if self._registry.is_deferred(name)]
+            names = [
+                name
+                for name in requested
+                if self._registry.is_deferred(name)
+                and (not self._read_only or self._registry.is_read_only(name))
+            ]
         else:
             names = self._ranked_names(query.casefold())
         selected = self._registry.activate(names[:limit])
@@ -51,7 +57,7 @@ class ToolSearch:
     def _ranked_names(self, query: str) -> list[str]:
         words = query.split()
         matches = []
-        for name in self._registry.pending_names():
+        for name in self._registry.pending_names(read_only=self._read_only):
             tool = self._registry.get(name)
             assert tool is not None
             title = name.casefold()

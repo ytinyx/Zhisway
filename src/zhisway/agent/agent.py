@@ -23,6 +23,7 @@ from ..llm import (
     Usage,
     mask_credentials,
 )
+from ..mcp.search import ToolSearch
 from ..mcp.tool import registered_server
 from ..permission import Decision, Mode, Outcome
 from ..permission.engine import Engine
@@ -30,6 +31,7 @@ from ..prompt import build_system_prompt
 from ..prompt.environment import gather_environment
 from ..prompt.reminder import deferred_tool_reminder, plan_reminder
 from ..tool import Registry, Result, parse_arguments
+from ..tool.registry import execute_tool
 from .event import ApprovalRequest, Event, Phase, ToolEvent
 from .runtime import SessionRuntime
 
@@ -282,7 +284,10 @@ class Agent:
                         tasks = [
                             asyncio.create_task(
                                 self._execute(
-                                    calls[index], executable[index], refused.get(index)
+                                    calls[index],
+                                    executable[index],
+                                    refused.get(index),
+                                    mode,
                                 )
                             )
                             for index in batch
@@ -467,7 +472,7 @@ class Agent:
         return True
 
     async def _execute(
-        self, call: ToolCall, bound: ToolCall | None, refused: Result | None
+        self, call: ToolCall, bound: ToolCall | None, refused: Result | None, mode: Mode
     ) -> Result:
         if refused is not None:
             return refused
@@ -478,7 +483,14 @@ class Agent:
         ):
             return Result("已确认的文件路径发生变化", is_error=True)
         try:
-            result = await self._registry.execute(bound.name, bound.input)
+            if mode is Mode.PLAN and isinstance(
+                self._registry.get(bound.name), ToolSearch
+            ):
+                result = await execute_tool(
+                    ToolSearch(self._registry, read_only=True), bound.input
+                )
+            else:
+                result = await self._registry.execute(bound.name, bound.input)
         except Exception:  # noqa: BLE001
             return Result("工具执行失败", is_error=True)
         return Result(
