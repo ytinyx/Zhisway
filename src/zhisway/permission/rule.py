@@ -86,12 +86,17 @@ def exact_pattern(value: str) -> str:
 class RuleSet:
     allow: list[Rule] = field(default_factory=list)
     deny: list[Rule] = field(default_factory=list)
+    ask: list[Rule] = field(default_factory=list)
 
     def match(
         self, friendly: str, target: str, *, mcp_server: str | None = None
     ) -> Decision | None:
         command = friendly == "Bash"
-        groups = ((self.deny, Decision.DENY), (self.allow, Decision.ALLOW))
+        groups = (
+            (self.deny, Decision.DENY),
+            (self.ask, Decision.ASK),
+            (self.allow, Decision.ALLOW),
+        )
         for rules, decision in groups:
             for rule in rules:
                 if friendly.startswith("mcp__"):

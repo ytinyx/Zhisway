@@ -74,8 +74,12 @@ class Engine:
         friendly = friendly_name(call.name)
         for scope in (self.local, self.project, self.user):
             decision = scope.match(friendly, target, mcp_server=mcp_server)
-            if decision is not None:
-                return decision, "匹配权限拒绝规则" if decision is Decision.DENY else ""
+            if decision is Decision.DENY:
+                return decision, "匹配权限拒绝规则"
+            if decision is Decision.ASK:
+                return decision, "权限规则要求确认"
+            if decision is Decision.ALLOW:
+                return decision, ""
         decision = mode_fallback(mode, category)
         return (
             decision,
@@ -109,12 +113,23 @@ class Engine:
             raise SettingsError("危险命令不能写入永久规则")
         if project_target(self.root, str(self.local_path)) is None:
             raise SettingsError("本地权限文件不在项目内")
+        friendly = friendly_name(call.name)
         rule = (
             mcp_exact_rule(call.name, mcp_server)
             if mcp_server is not None and call.name.startswith("mcp__")
-            else f"{friendly_name(call.name)}({exact_pattern(target)})"
+            else f"{friendly}({exact_pattern(target)})"
         )
-        self.local = to_rule_set(store_allow(self.local_path, rule))
+
+        def check_local_settings(settings: dict) -> None:
+            current = to_rule_set(settings).match(
+                friendly, target, mcp_server=mcp_server
+            )
+            if current in (Decision.DENY, Decision.ASK):
+                raise SettingsError("本机规则优先拒绝或要求确认")
+
+        self.local = to_rule_set(
+            store_allow(self.local_path, rule, check_local_settings)
+        )
 
 
 def new_engine(root: Path, *, user_home: Path | None = None) -> Engine:

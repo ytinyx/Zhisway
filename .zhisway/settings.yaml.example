@@ -4,6 +4,8 @@ default_mode: default
 permissions:
   allow:
     - Bash(git status)
+  # ask:
+  #   - Read(notes/review/**)
   deny:
     - Read(.env)
     - Write(.env)

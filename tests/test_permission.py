@@ -5,6 +5,7 @@ import pytest
 from zhisway.llm import ToolCall
 from zhisway.permission import Decision, Mode, parse_mode
 from zhisway.permission.engine import new_engine
+from zhisway.permission.settings import SettingsError
 
 
 def call(tool, **arguments):
@@ -18,6 +19,38 @@ def checked(engine, mode, tool, **arguments):
 def put(path, source):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(source, encoding="utf-8")
+
+
+def test_ask_rule_requires_confirmation_before_mode_fallback(tmp_path):
+    put(
+        tmp_path / ".zhisway/settings.yaml",
+        "permissions:\n"
+        "  allow: ['Read(notes/**)']\n"
+        "  ask: ['Read(notes/review/**)']\n"
+        "  deny: ['Read(notes/review/private.txt)']\n",
+    )
+    engine = new_engine(tmp_path, user_home=tmp_path / "user")
+    assert (
+        checked(engine, Mode.BYPASS, "read_file", path="notes/review/report.txt")
+        is Decision.ASK
+    )
+    assert (
+        checked(engine, Mode.BYPASS, "read_file", path="notes/review/private.txt")
+        is Decision.DENY
+    )
+    assert (
+        checked(engine, Mode.BYPASS, "read_file", path="notes/public.txt")
+        is Decision.ALLOW
+    )
+
+
+def test_permanent_allow_keeps_explicit_local_ask_rule(tmp_path):
+    engine = new_engine(tmp_path, user_home=tmp_path / "user")
+    source = "permissions:\n  ask: ['Read(notes.txt)']\n"
+    put(engine.local_path, source)
+    with pytest.raises(SettingsError, match="本机规则"):
+        engine.persist_local_allow(call("read_file", path="notes.txt"))
+    assert engine.local_path.read_text(encoding="utf-8") == source
 
 
 def test_modes_hard_blocks_and_safe_defaults(tmp_path):

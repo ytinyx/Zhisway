@@ -216,7 +216,7 @@ Zhisway 默认注册以下六个工具。你可以直接用自然语言提出任
 
 表中是无匹配权限规则时的行为。四档都执行危险命令黑名单、文件工具的项目目录边界和配置文件写保护。`plan` 的只读限制也先于允许规则生效。`bash` 从项目目录启动命令，命令进程的文件访问权限由操作系统决定。
 
-规则按本机项目规则 `.zhisway/settings.local.yaml`、共享项目规则 `.zhisway/settings.yaml`、用户规则 `~/.zhisway/settings.yaml` 的顺序匹配。第一层命中就采用该层的决定，同层先检查拒绝规则。可在配置中用 `default_mode` 设置启动模式。[权限判定与规则加载](docs/superpowers/sprint-05-权限系统/设计.md) · [权限模板](.zhisway/settings.yaml.example)
+规则按本机项目规则 `.zhisway/settings.local.yaml`、共享项目规则 `.zhisway/settings.yaml`、用户规则 `~/.zhisway/settings.yaml` 的顺序匹配。第一层命中就采用该层的决定，同层依次检查 `deny`、`ask`、`allow`。例如 `ask` 中的 `Read(notes/review/**)` 会让该目录的读取等待确认。可在配置中用 `default_mode` 设置启动模式。[权限判定与规则加载](docs/superpowers/sprint-05-权限系统/设计.md) · [权限模板](.zhisway/settings.yaml.example)
 
 出现审批菜单时，用方向键和回车选择，或按 `1` 允许本次、`2` 永久允许、`3` 拒绝本次。永久允许会尝试把匹配这次调用的精确规则保存到 `.zhisway/settings.local.yaml`。例如默认模式下，让助手修改一个项目文件再跑测试，未命中已有规则时，编辑和测试命令会各自等待批准。[单文件修改和测试验收](docs/superpowers/sprint-05-权限系统/验收记录.md)
 

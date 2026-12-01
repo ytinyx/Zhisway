@@ -40,7 +40,11 @@ def load_settings(path: Path) -> dict[str, Any]:
 
 def to_rule_set(settings: dict[str, Any]) -> RuleSet:
     rules = RuleSet()
-    for key, destination in (("allow", rules.allow), ("deny", rules.deny)):
+    for key, destination in (
+        ("allow", rules.allow),
+        ("deny", rules.deny),
+        ("ask", rules.ask),
+    ):
         names = settings.get("permissions", {}).get(key, [])
         if isinstance(names, list):
             destination.extend(
