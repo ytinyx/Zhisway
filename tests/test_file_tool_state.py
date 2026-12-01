@@ -120,6 +120,21 @@ def test_failed_read_does_not_grant_an_overwrite(tmp_path):
     asyncio.run(replace())
 
 
+def test_empty_page_does_not_grant_an_overwrite(tmp_path):
+    target = tmp_path / "existing.txt"
+    target.write_bytes(b"original\n")
+    registry = new_default_registry(tmp_path)
+
+    async def replace():
+        empty = await registry.execute("read_file", _arguments(target, offset=1))
+        assert not empty.is_error and not empty.content
+        result = await registry.execute("write_file", _arguments(target, content="new"))
+        assert result.is_error and "read_file" in result.content
+
+    asyncio.run(replace())
+    assert target.read_bytes() == b"original\n"
+
+
 def test_cancelled_read_does_not_grant_an_overwrite(tmp_path, monkeypatch):
     target = tmp_path / "cancelled.txt"
     target.write_text("original", encoding="utf-8")

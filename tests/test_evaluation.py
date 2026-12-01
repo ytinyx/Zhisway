@@ -45,6 +45,21 @@ def test_read_requires_the_actual_fixture_and_exact_answer(tmp_path):
     assert "最终回复" in result["reason"]
 
 
+@pytest.mark.parametrize(
+    ("offset", "limit", "passed"),
+    [(0, 2000, True), (False, 2000, False), (0, 1, False)],
+)
+def test_evaluation_accepts_only_equivalent_default_read_ranges(
+    tmp_path, offset, limit, passed
+):
+    case = {"task": "read", "prompt": "读取", "path": "sample.txt", "text": "青禾"}
+    arguments = {"path": "sample.txt", "offset": offset, "limit": limit}
+    result = asyncio.run(
+        evaluate_case(case, ScriptedProvider("read_file", arguments, "青禾"), tmp_path)
+    )
+    assert result["passed"] is passed
+
+
 def test_write_checks_exact_bytes_and_rejects_unexpected_commands(tmp_path):
     case = {
         "task": "write",

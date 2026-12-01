@@ -90,7 +90,11 @@ def _read_path(
             FileVersion.from_stat(os.fstat(source.fileno())) if track_version else None
         )
         result = _read_numbered(source, cancelled, offset, limit)
-        if result.is_error or version is None:
+        if (
+            result.is_error
+            or version is None
+            or (offset > 0 and not result.file_content)
+        ):
             return result, None
         if FileVersion.from_stat(os.fstat(source.fileno())) != version:
             return Result("读取期间文件发生变化，请重新读取", is_error=True), None

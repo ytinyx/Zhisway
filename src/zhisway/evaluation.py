@@ -17,7 +17,7 @@ from .permission.engine import new_engine
 from .permission.sandbox import project_target
 from .tool import DEFAULT_TIMEOUT, Registry, Result, Tool, parse_arguments
 from .tool.bash import BashTool
-from .tool.read_file import ReadFileTool
+from .tool.read_file import MAX_LINES, ReadFileTool
 from .tool.write_file import WriteFileTool
 
 _TEST_COMMAND = "python -m unittest -q"
@@ -54,13 +54,18 @@ class _EvaluationRegistry(Registry):
         self.rejected = False
 
     def matches(self, name: str, raw_arguments: str) -> bool:
+        if name != self.task.tool.name():
+            return False
         try:
-            return (
-                name == self.task.tool.name()
-                and parse_arguments(raw_arguments) == self.task.arguments
-            )
+            arguments = parse_arguments(raw_arguments)
         except (TypeError, ValueError):
             return False
+        if self.task.kind == "read":
+            for key, default in (("offset", 0), ("limit", MAX_LINES)):
+                value = arguments.get(key)
+                if type(value) is int and value == default:
+                    del arguments[key]
+        return arguments == self.task.arguments
 
     async def execute(
         self, name: str, args: str, timeout: float = DEFAULT_TIMEOUT
