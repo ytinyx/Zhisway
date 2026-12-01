@@ -47,21 +47,47 @@ def parse_arguments(args: str) -> dict[str, Any]:
 class Registry:
     def __init__(self) -> None:
         self._tools: dict[str, Tool] = {}
+        self._deferred: set[str] = set()
+        self._active: set[str] = set()
 
-    def register(self, tool: Tool) -> None:
+    def register(self, tool: Tool, *, deferred: bool = False) -> None:
         name = tool.name()
         if name in self._tools:
             raise ValueError(f"工具名称重复：{name}")
         self._tools[name] = tool
+        if deferred:
+            self._deferred.add(name)
 
     def get(self, name: str) -> Tool | None:
         return self._tools.get(name)
 
     def definitions(self) -> list[ToolDefinition]:
         return [
-            ToolDefinition(tool.name(), tool.description(), tool.parameters())
-            for tool in self._tools.values()
+            _definition(tool)
+            for name, tool in self._tools.items()
+            if name not in self._deferred or name in self._active
         ]
+
+    def is_deferred(self, name: str) -> bool:
+        return name in self._deferred
+
+    def pending_names(self, *, read_only: bool = False) -> list[str]:
+        return [
+            name
+            for name, tool in self._tools.items()
+            if name in self._deferred
+            and name not in self._active
+            and (not read_only or tool.category == "read")
+        ]
+
+    def activate(self, names: list[str]) -> list[ToolDefinition]:
+        found = [
+            _definition(self._tools[name])
+            for name in dict.fromkeys(names)
+            if name in self._deferred
+        ]
+        self._active.update(item.name for item in found)
+        return found
 
     def is_read_only(self, name: str) -> bool:
         tool = self.get(name)
@@ -106,6 +132,10 @@ class Registry:
             return Result("工具的系统操作失败", is_error=True)
         except ValueError:
             return Result("工具的参数不能用于当前操作", is_error=True)
+
+
+def _definition(tool: Tool) -> ToolDefinition:
+    return ToolDefinition(tool.name(), tool.description(), tool.parameters())
 
 
 def _argument_error(tool: Tool, values: dict[str, Any]) -> Result | None:

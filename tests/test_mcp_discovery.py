@@ -13,6 +13,7 @@ from zhisway.conversation import Conversation
 from zhisway.llm import StreamEvent, ToolCall
 from zhisway.mcp import Config, ServerConfig
 from zhisway.mcp import manager as lifecycle
+from zhisway.mcp.search import ToolSearch
 from zhisway.permission import Decision, Mode, Outcome
 from zhisway.permission.engine import new_engine
 from zhisway.tool import Registry
@@ -191,8 +192,13 @@ def test_unannotated_mcp_tool_replays_approval_outcome(
     config = Config({"local": ServerConfig("http", url="http://fixture.test/tools")})
     policy = new_engine(tmp_path, user_home=tmp_path / "home")
     model_call = _calls("request-1", "mcp__local__query")
+    premature_call = ToolCall("too-early", model_call.tool_calls[0].name, "{}")
+    search = _calls("search-1", "tool_search", {"query": "query"})
+    search.tool_calls.append(premature_call)
     provider = _ScriptProvider(
-        [model_call], [StreamEvent(text="已处理工具回执"), StreamEvent(done=True)]
+        [search],
+        [model_call],
+        [StreamEvent(text="已处理工具回执"), StreamEvent(done=True)],
     )
     history = Conversation()
 
@@ -200,7 +206,8 @@ def test_unannotated_mcp_tool_replays_approval_outcome(
         async with lifecycle.Manager(config, tmp_path) as manager:
             registry = Registry()
             for tool in manager.tools():
-                registry.register(tool)
+                registry.register(tool, deferred=True)
+            registry.register(ToolSearch(registry))
             agent = Agent(provider, registry, permission_engine=policy)
             approvals = []
             async for event in agent.run(history, "获取代号"):
@@ -211,7 +218,10 @@ def test_unannotated_mcp_tool_replays_approval_outcome(
 
             assert approvals == ["mcp__local__query"]
             assert called == ["query"] * called_count
-            (receipt,) = provider.requests[1][0][-1].tool_results
+            loaded, rejected = provider.requests[1][0][-1].tool_results
+            assert not loaded.is_error and "mcp__local__query" in loaded.content
+            assert rejected.tool_call_id == "too-early" and rejected.is_error
+            (receipt,) = provider.requests[2][0][-1].tool_results
             assert receipt.tool_call_id == "request-1"
             assert receipt.is_error is (not called_count)
             if called_count:

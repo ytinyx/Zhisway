@@ -231,9 +231,10 @@ if (-not (Test-Path -LiteralPath '.zhisway.yaml')) {
 uv run --locked zhisway
 ```
 
-启动时留意连接和发现工具的提示。输入「调用 qinghe-local 服务获取代号」，在对话区看到 `mcp__qinghe-local__qinghe` 的工具回执及 `代号=青禾`，即完成一次调用验证。该示例声明为只读，默认模式下无匹配规则时直接执行。其他未声明只读的 MCP 工具在默认模式下要先询问。
+启动时留意连接和发现工具的提示。输入「调用 qinghe-local 服务获取代号」，模型先用 `tool_search` 加载该工具的定义，再调用 `mcp__qinghe-local__qinghe`。在对话区看到该工具的回执及 `代号=青禾`，即完成一次调用验证。该示例声明为只读，默认模式下无匹配规则时直接执行。其他未声明只读的 MCP 工具在默认模式下要先询问。
 
 - 项目服务写在根目录 `.zhisway.yaml`，共用服务写在 `~/.zhisway/config.yaml` 的 `mcp_servers` 中。项目同名项整项覆盖用户项。
+- MCP 工具的完整定义按需发送。模型可以用关键词搜索，或用 `select:mcp__服务名__工具名` 精确加载。选中的工具从下一次模型请求起可用，并在本次运行中保持已加载。实际调用继续按工具权限审批。
 - 本机进程用 `type: stdio`、`command` 和 `args`。远程服务用 `type: http` 和 Streamable HTTP 地址。`env` 与 `headers` 的值支持 `${VAR}`，缺失变量时启动会告警并填空。
 - 服务连接失败或单个工具定义无效时，程序会提示并跳过相应项。已注册的工具调用失败时，错误会作为工具结果显示。改配置或想重新发现工具时，重启程序。
 

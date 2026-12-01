@@ -28,7 +28,7 @@ from ..permission import Decision, Mode, Outcome
 from ..permission.engine import Engine
 from ..prompt import build_system_prompt
 from ..prompt.environment import gather_environment
-from ..prompt.reminder import plan_reminder
+from ..prompt.reminder import deferred_tool_reminder, plan_reminder
 from ..tool import Registry, Result, parse_arguments
 from .event import ApprovalRequest, Event, Phase, ToolEvent
 from .runtime import SessionRuntime
@@ -107,6 +107,16 @@ class Agent:
         for iteration in range(1, MAX_ITERATIONS + 1):
             yield Event(iter=iteration)
             definitions = self._definitions(mode)
+            published = {definition.name for definition in definitions}
+            reminders = (
+                plan_reminder((iteration - 1) % PLAN_REMINDER_INTERVAL == 0)
+                if planning
+                else "",
+                deferred_tool_reminder(
+                    self._registry.pending_names(read_only=planning)
+                ),
+            )
+            reminder = "\n\n".join(filter(None, reminders))
             try:
                 async with aclosing(
                     self._manage(staged, definitions, TriggerKind.AUTO, cancel)
@@ -116,11 +126,6 @@ class Agent:
                 for attempt in range(2):
                     if cancel is not None and cancel.is_set():
                         raise _TurnCancelled
-                    reminder = (
-                        plan_reminder((iteration - 1) % PLAN_REMINDER_INTERVAL == 0)
-                        if planning
-                        else ""
-                    )
                     request = Request(staged.messages(), definitions, system, reminder)
                     pieces: list[str] = []
                     calls: list[ToolCall] = []
@@ -231,7 +236,9 @@ class Agent:
                         call = calls[index]
                         bound = self._bind_call(call)
                         executable[index] = bound
-                        decision, reason = self._check_permission(mode, bound or call)
+                        decision, reason = self._check_permission(
+                            mode, bound or call, published=published
+                        )
                         if bound is None:
                             reason = reason or "无法验证文件写入路径"
                             decision = Decision.DENY
@@ -413,10 +420,18 @@ class Agent:
                         yield change.event
                     return
 
-    def _check_permission(self, mode: Mode, call: ToolCall) -> tuple[Decision, str]:
+    def _check_permission(
+        self, mode: Mode, call: ToolCall, *, published: set[str] | None = None
+    ) -> tuple[Decision, str]:
         read_only = self._registry.is_read_only(call.name)
         if mode is Mode.PLAN and not read_only:
             return Decision.DENY, "计划模式仅能使用只读工具"
+        if (
+            published is not None
+            and self._registry.is_deferred(call.name)
+            and call.name not in published
+        ):
+            return Decision.DENY, "MCP 工具尚未加载，请先调用 tool_search"
         if self._permission_engine is None:
             return Decision.ALLOW, ""
         if invalid := self._registry.argument_error(call.name, call.input):

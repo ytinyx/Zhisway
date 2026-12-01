@@ -15,6 +15,7 @@ _NAMES = {
     "glob": "Glob",
     "grep": "Grep",
     "bash": "Bash",
+    "tool_search": "ToolSearch",
 }
 _FILES = {"read_file", "write_file", "edit_file", "glob", "grep"}
 
@@ -79,6 +80,10 @@ def extract_target(
         value = values.get("command")
         if isinstance(value, str) and value.strip():
             return value, False, True
+    elif call.name == "tool_search":
+        value = values.get("query")
+        if isinstance(value, str) and value.strip():
+            return "", False, True
     elif mcp_server is not None and call.name.startswith(f"mcp__{mcp_server}__"):
         return "", False, True
     return "", is_file, False

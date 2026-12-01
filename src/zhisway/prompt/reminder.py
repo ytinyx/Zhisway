@@ -12,3 +12,12 @@ def system_reminder(body: str) -> str:
 
 def plan_reminder(full: bool) -> str:
     return system_reminder(PLAN_MODE_REMINDER if full else _SHORT)
+
+
+def deferred_tool_reminder(names: list[str]) -> str:
+    if not names:
+        return ""
+    return system_reminder(
+        "以下 MCP 工具可按需加载。需要调用时先用 tool_search 查找关键词或用 "
+        "select:工具名 加载完整定义。定义从下一次请求开始可用。\n" + "\n".join(names)
+    )

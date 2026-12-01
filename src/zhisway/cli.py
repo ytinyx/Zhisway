@@ -10,6 +10,7 @@ from .mcp.config import Config as McpConfig
 from .mcp.config import load_config as load_mcp_config
 from .mcp.config import warn
 from .mcp.manager import Manager
+from .mcp.search import ToolSearch
 from .permission.engine import new_engine
 from .tool import Registry, new_default_registry
 from .tui.app import ZhiswayApp
@@ -73,7 +74,9 @@ async def _run_with_mcp(
     async with Manager(config, work_dir) as manager:
         for tool in manager.tools():
             try:
-                registry.register(tool)
+                registry.register(tool, deferred=True)
             except ValueError:
                 warn("跳过与已注册工具同名的 MCP 工具")
+        if registry.pending_names():
+            registry.register(ToolSearch(registry))
         await _app(providers, work_dir, call_log, registry).run_async()

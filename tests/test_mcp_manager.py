@@ -20,7 +20,6 @@ from zhisway.agent import Agent
 from zhisway.conversation import Conversation
 from zhisway.mcp import Config, ServerConfig
 from zhisway.mcp.manager import Manager
-from zhisway.tool import new_default_registry
 
 _EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "mcp_qinghe.py"
 _NAME = "mcp__local__qinghe"
@@ -128,11 +127,18 @@ def test_real_http_preserves_header_result_and_closes_session(tmp_path, session_
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 def test_real_stdio_result_replays_through_sdk(tmp_path, monkeypatch, protocol, capsys):
+    from zhisway import cli
+    from zhisway.llm.call_log import ModelCallLog
+
     bodies = []
+    search = json.dumps({"query": f"select:{_NAME}"})
     if protocol == "anthropic":
         provider = _anthropic_provider(
             monkeypatch,
             [
+                _anthropic_stream(
+                    tools=[("find_q", "tool_search", (search,))], reason="tool_use"
+                ),
                 _anthropic_stream(
                     tools=[("call_q", _NAME, ("{}",))], reason="tool_use"
                 ),
@@ -145,12 +151,28 @@ def test_real_stdio_result_replays_through_sdk(tmp_path, monkeypatch, protocol, 
             monkeypatch,
             [
                 _openai_stream(
+                    pieces=[(0, "find_q", "tool_search", search)], reason="tool_calls"
+                ),
+                _openai_stream(
                     pieces=[(0, "call_q", _NAME, "{}")], reason="tool_calls"
                 ),
                 _openai_stream(text="拿到青禾"),
             ],
             bodies,
         )
+
+    class App:
+        def __init__(self, registry):
+            self.registry = registry
+
+        async def run_async(self):
+            assert self.registry.is_read_only(_NAME)
+            convo = Conversation()
+            events = await _run_agent(Agent(provider, self.registry), convo, "取代号")
+            assert events[-1].done
+            assert "拿到青禾" in convo.messages()[-1].content
+
+    monkeypatch.setattr(cli, "_app", lambda providers, root, log, reg: App(reg))
 
     async def check():
         config = Config(
@@ -160,27 +182,31 @@ def test_real_stdio_result_replays_through_sdk(tmp_path, monkeypatch, protocol, 
             }
         )
         try:
-            async with Manager(config, tmp_path) as manager:
-                registry = new_default_registry(tmp_path)
-                for tool in manager.tools():
-                    registry.register(tool)
-                assert registry.is_read_only(_NAME)
-                convo = Conversation()
-                events = await _run_agent(Agent(provider, registry), convo, "取代号")
-                assert events[-1].done
-                assert "拿到青禾" in convo.messages()[-1].content
-            assert not manager.tools()
+            await cli._run_with_mcp([], tmp_path, ModelCallLog(tmp_path), config)
         finally:
             await provider.aclose()
 
     asyncio.run(check())
     assert "broken" in capsys.readouterr().err
+    assert len(bodies) == 3
     if protocol == "anthropic":
+        first_names = {tool["name"] for tool in bodies[0]["tools"]}
+        second_names = {tool["name"] for tool in bodies[1]["tools"]}
+        found = bodies[1]["messages"][-1]["content"][0]
+        assert found["tool_use_id"] == "find_q" and not found["is_error"]
         result = bodies[-1]["messages"][-1]["content"][0]
         assert (result["tool_use_id"], result["content"]) == ("call_q", "代号=青禾")
     else:
+        first_names = {tool["function"]["name"] for tool in bodies[0]["tools"]}
+        second_names = {tool["function"]["name"] for tool in bodies[1]["tools"]}
+        found = bodies[1]["messages"][-1]
+        assert found["tool_call_id"] == "find_q"
         result = bodies[-1]["messages"][-1]
         assert (result["tool_call_id"], result["content"]) == ("call_q", "代号=青禾")
+    assert "tool_search" in first_names and _NAME not in first_names
+    assert _NAME in second_names
+    assert _NAME in str(bodies[0]["messages"][-1]["content"])
+    assert _NAME in found["content"]
 
 
 def test_connection_timeout_cancels_owner_and_finishes(tmp_path, monkeypatch, capsys):
