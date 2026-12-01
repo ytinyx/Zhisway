@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sys
 
 import httpx2 as httpx
 import pytest
@@ -665,6 +666,114 @@ def test_agent_reports_parameter_errors_by_id(tmp_path):
         events[-1].done
         and conv.messages()[-1].content == "本轮工具已执行，可以继续提问"
     )
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+def test_agent_replays_overflow_arguments_as_tool_error(
+    tmp_path, monkeypatch, protocol
+):
+    from zhisway.agent import Agent
+    from zhisway.conversation import Conversation
+
+    (tmp_path / "fixture.txt").write_text("fixture", encoding="utf-8")
+    arguments = '{"path":"fixture.txt","value":1e309}'
+    call_id = "call_overflow"
+    bodies = []
+    if protocol == "anthropic":
+        replies = [
+            _anthropic_stream(
+                tools=[(call_id, "read_file", (arguments,))], reason="tool_use"
+            ),
+            _anthropic_stream("已收到参数错误"),
+        ]
+        provider = _anthropic_provider(monkeypatch, replies, bodies)
+    else:
+        replies = [
+            _openai_stream(
+                pieces=[(0, call_id, "read_file", arguments)], reason="tool_calls"
+            ),
+            _openai_stream(text="已收到参数错误"),
+        ]
+        provider = _openai_provider(monkeypatch, replies, bodies)
+
+    conv = Conversation()
+
+    async def check():
+        try:
+            return await _run_agent(
+                Agent(provider, new_default_registry(tmp_path)), conv
+            )
+        finally:
+            await provider.aclose()
+
+    assert asyncio.run(check())[-1].done
+    result = conv.messages()[-2].tool_results[0]
+    assert result.tool_call_id == call_id and result.is_error
+    assert "JSON" in result.content
+    assistant, tool = bodies[1]["messages"][-2:]
+    if protocol == "anthropic":
+        assert assistant["content"][0]["input"] == {}
+        assert tool["content"][0]["tool_use_id"] == call_id
+    else:
+        assert assistant["tool_calls"][0]["function"]["arguments"] == "{}"
+        assert tool["tool_call_id"] == call_id
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+@pytest.mark.parametrize("shape", ["deeply-nested", "unpaired-surrogate"])
+def test_agent_keeps_unrepresentable_arguments_at_the_tool_boundary(
+    tmp_path, protocol, shape
+):
+    from zhisway.agent import Agent
+    from zhisway.conversation import Conversation
+    from zhisway.llm import Request, StreamEvent
+    from zhisway.llm.anthropic_provider import _request_messages
+    from zhisway.llm.openai_provider import _to_openai_messages
+
+    if shape == "deeply-nested":
+        depth = sys.getrecursionlimit() + 10
+        extra = "[" * depth + "0" + "]" * depth
+    else:
+        extra = r'"\ud800"'
+    (tmp_path / "fixture.txt").write_text("fixture", encoding="utf-8")
+    target = tmp_path / "must-not-be-written.txt"
+    bad_call = ToolCall(
+        "bad-call",
+        "write_file",
+        '{"path":"must-not-be-written.txt","content":"unused","extra":' + extra + "}",
+    )
+    valid_call = ToolCall("valid-call", "read_file", '{"path":"fixture.txt"}')
+    provider = _ScriptProvider(
+        [
+            StreamEvent(
+                done=True,
+                tool_calls=[bad_call, valid_call],
+                finish_reason="tool_use" if protocol == "anthropic" else "tool_calls",
+            )
+        ],
+        [StreamEvent(text="已收到两项结果", done=True)],
+    )
+    conv = Conversation()
+    events = asyncio.run(
+        _run_agent(Agent(provider, new_default_registry(tmp_path)), conv)
+    )
+    assert events[-1].done and not target.exists()
+    history = provider.requests[1][0]
+    assert history[-2].tool_calls[0].input == "{}"
+    assert [item.tool_call_id for item in history[-1].tool_results] == [
+        "bad-call",
+        "valid-call",
+    ]
+    assert history[-1].tool_results[0].is_error
+    assert not history[-1].tool_results[1].is_error
+    wire = (
+        _request_messages(Request(history))
+        if protocol == "anthropic"
+        else _to_openai_messages(Request(history))
+    )
+    assert httpx.Request(
+        "POST", "https://fixture.test", json={"messages": wire}
+    ).content
 
 
 def test_agent_text_stream_and_rollback(tmp_path):

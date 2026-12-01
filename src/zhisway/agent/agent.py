@@ -234,6 +234,10 @@ class Agent:
                     executable: dict[int, ToolCall | None] = {}
                     for index, (name, args) in zip(batch, descriptions, strict=True):
                         if cancel is not None and cancel.is_set():
+                        if parameter_error := prepared[index][2]:
+                            refused[index] = parameter_error
+                            executable[index] = None
+                            continue
                             break
                         call = calls[index]
                         bound = self._bind_call(call)
@@ -507,32 +511,38 @@ class Agent:
             else None,
         )
 
-    def _prepare_call(self, call: ToolCall) -> tuple[str, ToolCall]:
+    def _prepare_call(self, call: ToolCall) -> tuple[str, ToolCall, Result | None]:
         try:
             values = parse_arguments(call.input)
         except (TypeError, ValueError):
             values = {}
-        safe_values = _mask_arguments(values, self._secrets)
-        preview_parts = [
-            str(safe_values[key])
-            for key in ("path", "command", "pattern", "glob")
-            if key in safe_values
-        ]
-        if call.name == "read_file":
-            preview_parts.extend(
-                f"{key}={safe_values[key]}"
-                for key in ("offset", "limit")
-                if type(safe_values.get(key)) is int
-            )
-        preview = " · ".join(preview_parts)
+        parameter_error = None
+        try:
+            safe_values = _mask_arguments(values, self._secrets)
+            arguments = json.dumps(safe_values, ensure_ascii=False)
+            arguments.encode("utf-8")
+            preview_parts = [
+                str(safe_values[key])
+                for key in ("path", "command", "pattern", "glob")
+                if key in safe_values
+            ]
+            if call.name == "read_file":
+                preview_parts.extend(
+                    f"{key}={safe_values[key]}"
+                    for key in ("offset", "limit")
+                    if type(safe_values.get(key)) is int
+                )
+            preview = " · ".join(preview_parts)
+        except (RecursionError, UnicodeError):
+            arguments = "{}"
+            preview = ""
+            parameter_error = Result("工具参数必须是有效的 JSON 对象", is_error=True)
         if len(preview) > 80:
             preview = preview[:79] + "…"
         name = mask_credentials(call.name, self._secrets)
         if name != call.name:
             name = "redacted_tool"
-        return preview, ToolCall(
-            call.id, name, json.dumps(safe_values, ensure_ascii=False)
-        )
+        return preview, ToolCall(call.id, name, arguments), parameter_error
 
 
 def _mask_arguments(value: Any, secrets: tuple[str, ...]) -> Any:

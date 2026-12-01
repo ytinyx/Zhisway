@@ -2,6 +2,7 @@ import asyncio
 import json
 from contextlib import suppress
 from dataclasses import dataclass, field
+from math import isfinite
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
@@ -37,8 +38,20 @@ def _reject_constant(value: str) -> None:
     raise ValueError("不支持非有限 JSON 数值")
 
 
+def _parse_float(value: str) -> float:
+    number = float(value)
+    if not isfinite(number):
+        _reject_constant(value)
+    return number
+
+
 def parse_arguments(args: str) -> dict[str, Any]:
-    value = json.loads(args or "{}", parse_constant=_reject_constant)
+    try:
+        value = json.loads(
+            args or "{}", parse_constant=_reject_constant, parse_float=_parse_float
+        )
+    except RecursionError:
+        raise ValueError("工具参数嵌套过深") from None
     if not isinstance(value, dict):
         raise TypeError("工具参数必须是 JSON 对象")
     return value
