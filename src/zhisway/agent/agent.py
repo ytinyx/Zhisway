@@ -8,6 +8,7 @@ from typing import Any
 from .. import __version__
 from ..compact.compact import CompactEvent, ManageInput, TriggerKind, manage_context
 from ..compact.const import MANUAL_SAFETY_MARGIN
+from ..compact.token import request_overhead_bytes
 from ..conversation import Conversation
 from ..llm import (
     ROLE_TOOL,
@@ -90,38 +91,30 @@ class Agent:
         staged.replace_messages(conv.messages())
         staged.add_user(question)
         runtime = self._runtime
-        initial_anchor = (runtime.anchor, runtime.anchor_len) if runtime else (0, 0)
-        planning = mode is Mode.PLAN
+        initial_anchor = (
+            (runtime.anchor, runtime.anchor_len, runtime.anchor_overhead_bytes)
+            if runtime
+            else (0, 0, None)
+        )
         try:
-            environment = await _interruptible(
-                asyncio.to_thread(
-                    gather_environment, self._version, self._provider.model
-                ),
-                cancel,
-            )
+            system = await self._request_system(cancel)
         except _TurnCancelled:
             _finish_turn(conv, staged, NOTICE_CANCELLED)
             yield Event(notice=NOTICE_CANCELLED, done=True)
             return
-        system = System(build_system_prompt(), environment.render())
         unknown_run = 0
 
         for iteration in range(1, MAX_ITERATIONS + 1):
             yield Event(iter=iteration)
             definitions = self._definitions(mode)
             published = {definition.name for definition in definitions}
-            reminders = (
-                plan_reminder((iteration - 1) % PLAN_REMINDER_INTERVAL == 0)
-                if planning
-                else "",
-                deferred_tool_reminder(
-                    self._registry.pending_names(read_only=planning)
-                ),
-            )
-            reminder = "\n\n".join(filter(None, reminders))
+            reminder = self._request_reminder(mode, iteration)
             try:
+                overhead = request_overhead_bytes(system, definitions, reminder)
                 async with aclosing(
-                    self._manage(staged, definitions, TriggerKind.AUTO, cancel)
+                    self._manage(
+                        staged, definitions, TriggerKind.AUTO, cancel, overhead=overhead
+                    )
                 ) as updates:
                     async for update in updates:
                         yield Event(compact=update)
@@ -154,7 +147,13 @@ class Agent:
                         break
                     new_estimate = None
                     async with aclosing(
-                        self._manage(staged, definitions, TriggerKind.EMERGENCY, cancel)
+                        self._manage(
+                            staged,
+                            definitions,
+                            TriggerKind.EMERGENCY,
+                            cancel,
+                            overhead=overhead,
+                        )
                     ) as updates:
                         async for update in updates:
                             new_estimate = update.after_tokens
@@ -194,7 +193,7 @@ class Agent:
                     )
                     yield Event(text=text)
                 _finish_turn(conv, staged, text)
-                self._observe_usage(usage, conv)
+                self._observe_usage(usage, conv, overhead)
                 yield Event(done=True)
                 return
 
@@ -209,7 +208,7 @@ class Agent:
 
             prepared = [self._prepare_call(call) for call in calls]
             staged.add_assistant_with_tool_calls(text, [item[1] for item in prepared])
-            self._observe_usage(usage, staged)
+            self._observe_usage(usage, staged, overhead)
             positions = list(range(len(calls)))
             results: list[ToolResult] = []
             for read_only, indices in groupby(
@@ -234,11 +233,11 @@ class Agent:
                     executable: dict[int, ToolCall | None] = {}
                     for index, (name, args) in zip(batch, descriptions, strict=True):
                         if cancel is not None and cancel.is_set():
+                            break
                         if parameter_error := prepared[index][2]:
                             refused[index] = parameter_error
                             executable[index] = None
                             continue
-                            break
                         call = calls[index]
                         bound = self._bind_call(call)
                         executable[index] = bound
@@ -311,17 +310,19 @@ class Agent:
                     for index, result, (name, args) in zip(
                         batch, batch_results, descriptions, strict=True
                     ):
+                        bound = executable.get(index)
                         if (
                             self._runtime is not None
                             and result.file_content is not None
+                            and bound is not None
+                            and bound.name == "read_file"
                         ):
-                            call = calls[index]
-                            values = parse_arguments(call.input)
+                            values = parse_arguments(bound.input)
                             path = values.get("path")
-                            if call.name == "read_file" and isinstance(path, str):
+                            if isinstance(path, str):
                                 offset = values.get("offset", 0)
                                 self._runtime.record_read(
-                                    call.id,
+                                    calls[index].id,
                                     path,
                                     result.file_content,
                                     start_line=offset + 1 if type(offset) is int else 1,
@@ -360,6 +361,23 @@ class Agent:
             return self._registry.read_only_definitions()
         return self._registry.definitions()
 
+    async def _request_system(self, cancel: asyncio.Event | None) -> System:
+        environment = await _interruptible(
+            asyncio.to_thread(gather_environment, self._version, self._provider.model),
+            cancel,
+        )
+        return System(build_system_prompt(), environment.render())
+
+    def _request_reminder(self, mode: Mode, iteration: int) -> str:
+        planning = mode is Mode.PLAN
+        reminders = (
+            plan_reminder((iteration - 1) % PLAN_REMINDER_INTERVAL == 0)
+            if planning
+            else "",
+            deferred_tool_reminder(self._registry.pending_names(read_only=planning)),
+        )
+        return "\n\n".join(filter(None, reminders))
+
     async def _stream_once(
         self, request: Request, cancel: asyncio.Event | None
     ) -> AsyncGenerator[StreamEvent, None]:
@@ -369,17 +387,26 @@ class Agent:
             ) is not None:
                 yield event
 
-    def _observe_usage(self, usage: Usage | None, convo: Conversation) -> None:
+    def _observe_usage(
+        self, usage: Usage | None, convo: Conversation, overhead: int
+    ) -> None:
         if self._runtime is not None and usage is not None:
-            self._runtime.observe_usage(usage, convo.length())
+            self._runtime.observe_usage(usage, convo.length(), overhead_bytes=overhead)
 
     def _settle_failed_turn(
-        self, conv: Conversation, staged: Conversation, initial_anchor: tuple[int, int]
+        self,
+        conv: Conversation,
+        staged: Conversation,
+        initial_anchor: tuple[int, int, int | None],
     ) -> None:
         if staged.last_role() == ROLE_TOOL:
             _finish_turn(conv, staged, NOTICE_STREAM_ERR)
         elif self._runtime is not None:
-            self._runtime.anchor, self._runtime.anchor_len = initial_anchor
+            (
+                self._runtime.anchor,
+                self._runtime.anchor_len,
+                self._runtime.anchor_overhead_bytes,
+            ) = initial_anchor
 
     async def run_force_compact(
         self, conv: Conversation, mode: Mode, cancel: asyncio.Event | None = None
@@ -388,9 +415,13 @@ class Agent:
             return
         async with self._runtime.lock:
             try:
+                definitions = self._definitions(mode)
+                system = await self._request_system(cancel)
+                reminder = self._request_reminder(mode, 1)
+                overhead = request_overhead_bytes(system, definitions, reminder)
                 async with aclosing(
                     self._manage(
-                        conv, self._definitions(mode), TriggerKind.MANUAL, cancel
+                        conv, definitions, TriggerKind.MANUAL, cancel, overhead=overhead
                     )
                 ) as updates:
                     async for update in updates:
@@ -404,6 +435,8 @@ class Agent:
         definitions: list[ToolDefinition],
         trigger: TriggerKind,
         cancel: asyncio.Event | None,
+        *,
+        overhead: int,
     ) -> AsyncGenerator[CompactEvent, None]:
         runtime = self._runtime
         if runtime is None:
@@ -419,6 +452,8 @@ class Agent:
             runtime.context_window,
             runtime.anchor,
             runtime.anchor_len,
+            request_overhead_bytes=overhead,
+            anchor_overhead_bytes=runtime.anchor_overhead_bytes,
         )
         async with aclosing(manage_context(inputs, trigger)) as updates:
             while (

@@ -112,6 +112,7 @@ async def run_summary(
     recovery: RecoveryState,
     *,
     result_limit: int,
+    request_overhead_bytes: int = 0,
 ) -> list[Message]:
     files = recovery.snapshot()
     prior = (
@@ -148,9 +149,8 @@ async def run_summary(
     if has_bridge:
         recovered.append(Message("assistant", "已加载上下文摘要与恢复信息。"))
     recovered.extend(recent)
-    attachment = build_recovery_attachment(
-        files, tools, remaining_message_bytes(recovered, result_limit) - 2
-    )
+    budget = remaining_message_bytes(recovered, result_limit) - request_overhead_bytes
+    attachment = build_recovery_attachment(files, tools, budget - 2)
     if attachment:
         summary_message.content += f"\n\n{attachment}"
     return recovered

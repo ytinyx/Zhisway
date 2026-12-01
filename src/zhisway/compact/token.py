@@ -1,7 +1,8 @@
 from math import ceil
 
-from ..llm import Message, Usage
+from ..llm import Message, System, ToolDefinition, Usage
 from .const import ESTIMATE_CHARS_PER_TOKEN
+from .recovery import render_tools_block
 
 
 def usage_anchor(usage: Usage) -> int:
@@ -18,9 +19,21 @@ def message_chars(messages: list[Message]) -> int:
     )
 
 
-def estimate_tokens(anchor: int, messages: list[Message], anchor_msg_len: int) -> int:
+def request_overhead_bytes(
+    system: System, tools: list[ToolDefinition], reminder: str
+) -> int:
+    surrounding = system.stable + system.environment + reminder
+    if tools:
+        surrounding += render_tools_block(tools)
+    return len(surrounding.encode("utf-8"))
+
+
+def estimate_tokens(
+    anchor: int, messages: list[Message], anchor_msg_len: int, *, extra_bytes: int = 0
+) -> int:
     recent = messages[max(0, anchor_msg_len) :]
-    return anchor + ceil(message_chars(recent) / ESTIMATE_CHARS_PER_TOKEN)
+    additional = message_chars(recent) + extra_bytes
+    return max(0, anchor + ceil(additional / ESTIMATE_CHARS_PER_TOKEN))
 
 
 def remaining_message_bytes(messages: list[Message], token_limit: int) -> int:

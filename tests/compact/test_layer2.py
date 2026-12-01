@@ -361,6 +361,30 @@ def test_auto_threshold_trip_and_manual_bypass(tmp_path):
     assert data.tracking.tripped()
 
 
+def test_anchored_threshold_adds_only_the_change_in_request_overhead(tmp_path):
+    messages = [Message("user", "青禾"), Message("assistant", "你好")]
+    provider = FakeProvider(_SUMMARY)
+    data = inputs(
+        provider,
+        tmp_path,
+        messages,
+        context_window=100_000,
+        anchor=66_000,
+        anchor_len=len(messages),
+        request_overhead_bytes=17_500,
+        anchor_overhead_bytes=15_050,
+    )
+
+    skipped = run(data, TriggerKind.AUTO)[-1]
+    assert skipped.before_tokens == 66_700
+    assert not provider.requests
+
+    data.request_overhead_bytes = 18_550
+    started, output = run(data, TriggerKind.AUTO)
+    assert started.before_tokens == 67_000
+    assert output.compacted and len(provider.requests) == 1
+
+
 @pytest.mark.parametrize(
     "kind", [TriggerKind.AUTO, TriggerKind.EMERGENCY, TriggerKind.MANUAL]
 )

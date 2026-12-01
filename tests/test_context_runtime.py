@@ -1,5 +1,7 @@
 import asyncio
 import json
+from dataclasses import asdict
+from math import ceil
 
 import httpx2 as httpx
 import pytest
@@ -9,7 +11,7 @@ from zhisway.agent import Agent
 from zhisway.agent.runtime import SessionRuntime
 from zhisway.compact.compact import TriggerKind
 from zhisway.compact.state import SessionContext
-from zhisway.compact.token import estimate_tokens
+from zhisway.compact.token import message_chars
 from zhisway.config import ProviderConfig
 from zhisway.conversation import Conversation
 from zhisway.llm import (
@@ -108,8 +110,13 @@ def test_agent_spill_can_be_read_back_with_full_text(tmp_path):
     assert runtime.anchor == 3009 and runtime.anchor_len == len(convo.messages())
 
 
-@pytest.mark.parametrize("tool_name", ["read_sample", "read_file"])
-def test_agent_keeps_running_with_twelve_medium_tool_results(tmp_path, tool_name):
+@pytest.mark.parametrize(
+    ("tool_name", "large_definition"),
+    [("read_sample", False), ("read_file", False), ("read_file", True)],
+)
+def test_agent_keeps_running_with_twelve_medium_tool_results(
+    tmp_path, tool_name, large_definition
+):
     context_window = 50_000
 
     class MediumOutputTool:
@@ -126,6 +133,13 @@ def test_agent_keeps_running_with_twelve_medium_tool_results(tmp_path, tool_name
 
         async def execute(self, args):
             return Result("a" * 30_000)
+
+    class LargeDefinitionTool(MediumOutputTool):
+        def name(self):
+            return "extended_lookup"
+
+        def description(self):
+            return "query guidelines " * 1_200
 
     class Provider:
         name = model = "fixture"
@@ -145,7 +159,19 @@ def test_agent_keeps_running_with_twelve_medium_tool_results(tmp_path, tool_name
                     assert [result.tool_call_id for result in message.tool_results] == [
                         call.id for call in request.messages[index - 1].tool_calls
                     ]
-            tokens = estimate_tokens(0, request.messages, 0)
+            tools = json.dumps(
+                [asdict(tool) for tool in request.tools], ensure_ascii=False
+            )
+            surrounding = (
+                request.system.stable
+                + request.system.environment
+                + request.reminder
+                + tools
+            )
+            tokens = ceil(
+                (message_chars(request.messages) + len(surrounding.encode("utf-8")))
+                / 3.5
+            )
             if tokens >= context_window:
                 yield StreamEvent(err=PromptTooLongError())
                 return
@@ -170,6 +196,8 @@ def test_agent_keeps_running_with_twelve_medium_tool_results(tmp_path, tool_name
         registry.register(ReadFileTool(tmp_path))
     else:
         registry.register(MediumOutputTool())
+    if large_definition:
+        registry.register(LargeDefinitionTool())
     runtime = SessionRuntime(SessionContext.create(tmp_path), context_window)
     conv = Conversation()
     events = asyncio.run(
@@ -193,12 +221,26 @@ def test_agent_keeps_running_with_twelve_medium_tool_results(tmp_path, tool_name
         assert all("## 最近读取的文件" not in text for text in provider.summary_inputs)
 
 
-def test_compaction_recovers_the_last_meaningful_page_for_each_file(tmp_path):
+def test_compaction_recovers_the_last_meaningful_page_for_each_file(
+    tmp_path, monkeypatch
+):
     from zhisway.permission import Mode
 
     (tmp_path / "notes.txt").write_bytes("前言\r\n青禾\r\n结尾\r\n".encode())
     (tmp_path / "empty.txt").touch()
-    pages = [("notes.txt", 0), ("notes.txt", 1), ("empty.txt", 0), ("notes.txt", 9)]
+    pages = [("notes.txt", 0), ("alias.txt", 1), ("empty.txt", 0), ("notes.txt", 9)]
+    original_bind = Agent._bind_call
+
+    def bind(agent, call):
+        bound = original_bind(agent, call)
+        if bound is not None and bound.name == "read_file":
+            args = json.loads(bound.input)
+            if args["path"] == "alias.txt":
+                args["path"] = "notes.txt"
+                bound = ToolCall(bound.id, bound.name, json.dumps(args))
+        return bound
+
+    monkeypatch.setattr(Agent, "_bind_call", bind)
 
     class Provider:
         name = model = "fixture"
@@ -248,6 +290,7 @@ def test_compaction_recovers_the_last_meaningful_page_for_each_file(tmp_path):
     )
     assert "青禾\r\n" in file_block
     assert "前言" not in file_block and "结尾" not in file_block
+    assert "alias.txt" not in file_block
 
 
 @pytest.mark.parametrize("protocol", ["openai", "anthropic"])

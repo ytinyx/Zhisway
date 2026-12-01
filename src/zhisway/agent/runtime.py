@@ -24,15 +24,20 @@ class SessionRuntime:
     anchor: int = 0
     anchor_len: int = 0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+    anchor_overhead_bytes: int | None = field(default=None, init=False)
     _tool_ids: set[str] = field(default_factory=set, init=False, repr=False)
 
-    def observe_usage(self, usage: Usage, message_count: int) -> None:
+    def observe_usage(
+        self, usage: Usage, message_count: int, *, overhead_bytes: int | None = None
+    ) -> None:
         self.anchor = usage_anchor(usage)
         self.anchor_len = message_count
+        self.anchor_overhead_bytes = overhead_bytes
 
     def reset_anchor(self) -> None:
         self.anchor = 0
         self.anchor_len = 0
+        self.anchor_overhead_bytes = None
 
     def reserve_tool_ids(self, calls: list[ToolCall]) -> bool:
         ids = {call.id for call in calls}

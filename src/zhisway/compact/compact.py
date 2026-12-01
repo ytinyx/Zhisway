@@ -34,6 +34,8 @@ class ManageInput:
     context_window: int = 200_000
     anchor: int = 0
     anchor_len: int = 0
+    request_overhead_bytes: int = 0
+    anchor_overhead_bytes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -78,7 +80,11 @@ async def manage_context(
     anchor, anchor_len = (
         (0, 0) if anchor_invalidated else (inputs.anchor, inputs.anchor_len)
     )
-    before = estimate_tokens(anchor, messages, anchor_len)
+    extra_bytes = inputs.request_overhead_bytes
+    if anchor or anchor_len:
+        observed = inputs.anchor_overhead_bytes
+        extra_bytes = extra_bytes - observed if observed is not None else 0
+    before = estimate_tokens(anchor, messages, anchor_len, extra_bytes=extra_bytes)
     replaced_count = len(changed_at)
     automatic = trigger is TriggerKind.AUTO
     threshold = automatic_threshold(inputs.context_window)
@@ -102,8 +108,11 @@ async def manage_context(
             inputs.tool_defs,
             inputs.recovery,
             result_limit=limit,
+            request_overhead_bytes=inputs.request_overhead_bytes,
         )
-        after = estimate_tokens(0, compacted, 0)
+        after = estimate_tokens(
+            0, compacted, 0, extra_bytes=inputs.request_overhead_bytes
+        )
         if after >= limit:
             raise CompactError("摘要后的历史仍超出可用上下文窗口")
     except Exception as error:  # noqa: BLE001
