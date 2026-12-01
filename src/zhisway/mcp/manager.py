@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any, Self, cast
 
@@ -16,11 +17,23 @@ from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.message import MessageMetadata
 from mcp.shared.session import ProgressFnT
-from pydantic import BaseModel, SkipValidation, field_validator
+from pydantic import (
+    BaseModel,
+    SkipValidation,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from .. import __version__
 from .config import Config, ServerConfig, warn
-from .tool import Caller, InvalidToolSchema, McpTool
+from .tool import (
+    Caller,
+    InvalidToolSchema,
+    McpTool,
+    SensitiveToolDefinition,
+    validate_tool_definition,
+)
 
 CONNECT_TIMEOUT = 30.0
 CLOSE_TIMEOUT = 5.0
@@ -41,9 +54,31 @@ class _DiscoveredTool(types.Tool):
 
 class _DiscoveryResult(types.ListToolsResult):
     tools: list[_DiscoveredTool]
+    skipped_tools: int = 0
+
+    @model_validator(mode="before")
+    @classmethod
+    def _validate_tool_metadata(cls, result: object) -> object:
+        if not isinstance(result, dict) or not isinstance(
+            tools := result.get("tools"), list
+        ):
+            return result
+        valid = []
+        for item in tools:
+            try:
+                valid.append(_DiscoveredTool.model_validate(item))
+            except ValidationError:
+                continue
+        return {**result, "tools": valid, "skipped_tools": len(tools) - len(valid)}
 
 
 class _DiscoverySession(ClientSession):
+    def __init__(
+        self, *args: Any, accept_tool: Callable[[types.Tool], bool], **kwargs: Any
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._accept_tool = accept_tool
+
     async def send_request[ResultType: BaseModel](
         self,
         request: types.ClientRequest,
@@ -56,13 +91,30 @@ class _DiscoverySession(ClientSession):
             # Keep the SDK's pagination and output-schema cache; validate the raw hint
             # before the SDK's normal models can coerce it to a boolean.
             result_type = cast(type[ResultType], _DiscoveryResult)
-        return await super().send_request(
+        result = await super().send_request(
             request,
             result_type,
             request_read_timeout_seconds,
             metadata,
             progress_callback,
         )
+        if isinstance(result, _DiscoveryResult):
+            result.tools = [tool for tool in result.tools if self._accept_tool(tool)]
+        return result
+
+
+def _accept_tool(server: str, secrets: tuple[str, ...], definition: types.Tool) -> bool:
+    try:
+        validate_tool_definition(server, definition, secrets)
+    except SensitiveToolDefinition:
+        warn(f"跳过 {server} 的含凭据工具定义")
+    except InvalidToolSchema:
+        warn(f"跳过 {server} 的无效工具参数 Schema")
+    except ValueError:
+        warn(f"跳过 {server} 的无效工具名称")
+    else:
+        return True
+    return False
 
 
 @asynccontextmanager
@@ -291,10 +343,26 @@ class Manager:
     ) -> None:
         failure = "无法建立传输"
         try:
+            secrets = tuple(
+                sorted(
+                    {
+                        value
+                        for value in (
+                            *config.secrets,
+                            *config.env.values(),
+                            *config.headers.values(),
+                        )
+                        if value
+                    },
+                    key=len,
+                    reverse=True,
+                )
+            )
             async with (
                 _transport(config, self._work_dir) as streams,
                 _DiscoverySession(
                     *streams[:2],
+                    accept_tool=partial(_accept_tool, name, secrets),
                     client_info=types.Implementation(
                         name="zhisway", version=__version__
                     ),
@@ -303,21 +371,6 @@ class Manager:
                 failure = "无法初始化会话"
                 handshake = await session.initialize()
                 failure = "无法发现工具"
-                secrets = tuple(
-                    sorted(
-                        {
-                            value
-                            for value in (
-                                *config.secrets,
-                                *config.env.values(),
-                                *config.headers.values(),
-                            )
-                            if value
-                        },
-                        key=len,
-                        reverse=True,
-                    )
-                )
                 caller = _ManagedCaller(self, name)
                 tools: dict[str, McpTool] = {}
                 fingerprints: dict[str, str] = {}
@@ -325,15 +378,10 @@ class Manager:
                 cursor = None
                 while True:
                     page = await session.list_tools(cursor=cursor)
+                    if isinstance(page, _DiscoveryResult) and page.skipped_tools:
+                        warn(f"跳过 {name} 的 {page.skipped_tools} 项格式无效工具")
                     for definition in page.tools:
-                        try:
-                            tool = McpTool(name, definition, caller, secrets)
-                        except InvalidToolSchema:
-                            warn(f"跳过 {name} 的无效工具参数 Schema")
-                            continue
-                        except ValueError:
-                            warn(f"跳过 {name} 的无效工具名称")
-                            continue
+                        tool = McpTool(name, definition, caller, secrets)
                         if tool.name() in tools:
                             warn(f"{name} 的同名工具保留最后一项")
                         tools[tool.name()] = tool

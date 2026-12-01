@@ -98,6 +98,73 @@ def test_discovery_keeps_valid_tools_when_one_read_only_hint_is_invalid(
 
 
 @pytest.mark.parametrize(
+    "bad_fields",
+    [{"name": 3}, {"description": []}, {"annotations": []}, {"outputSchema": 3}],
+)
+def test_discovery_isolates_wrong_type_tool_metadata(
+    tmp_path, monkeypatch, capsys, bad_fields
+):
+    called = []
+    malformed = {
+        **_tool("query"),
+        "outputSchema": {"type": "object", "required": ["structured"]},
+        **bad_fields,
+    }
+    _install_discovery_transport(
+        monkeypatch,
+        {("/tools", None): {"tools": [_tool("query"), malformed]}},
+        called=called,
+    )
+    config = Config({"local": ServerConfig("http", url="http://fixture.test/tools")})
+
+    async def check():
+        async with lifecycle.Manager(config, tmp_path) as manager:
+            (tool,) = manager.tools()
+            assert tool.name() == "mcp__local__query"
+            reply = await tool.execute("{}")
+            assert reply.content == "青禾" and not reply.is_error
+
+    asyncio.run(check())
+    assert called == ["query"]
+    assert "跳过 local 的 1 项格式无效工具" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("has_credential", [False, True])
+def test_skipped_duplicate_does_not_override_sdk_output_schema(
+    tmp_path, monkeypatch, has_credential
+):
+    marker = "fixturePrivateDuplicateValue"
+    schema = {"type": "object", "examples": [marker]} if has_credential else []
+    rejected = dict(
+        _tool("query"),
+        inputSchema=schema,
+        outputSchema={"type": "object", "required": ["structured"]},
+    )
+    called = []
+    _install_discovery_transport(
+        monkeypatch,
+        {("/tools", None): {"tools": [_tool("query"), rejected]}},
+        called=called,
+    )
+    config = Config(
+        {
+            "local": ServerConfig(
+                "http", url="http://fixture.test/tools", secrets=(marker,)
+            )
+        }
+    )
+
+    async def check():
+        async with lifecycle.Manager(config, tmp_path) as manager:
+            (tool,) = manager.tools()
+            reply = await tool.execute("{}")
+            assert not reply.is_error and reply.content == "青禾"
+
+    asyncio.run(check())
+    assert called == ["query"]
+
+
+@pytest.mark.parametrize(
     "bad_schema",
     [
         None,
@@ -170,6 +237,53 @@ def test_discovery_skips_malformed_schema_without_interrupting_other_tools(
     )
     assert history.messages()[-1].content == "已处理两个回执"
     assert "跳过 local 的无效工具参数 Schema" in capsys.readouterr().err
+
+
+def test_discovery_keeps_configured_credentials_out_of_the_tool_catalog(
+    tmp_path, monkeypatch, capsys
+):
+    marker = "fixturePrivateCatalogValue"
+    good_schema = {"type": "object", "properties": {"token": {"type": "string"}}}
+    exposed_schema = {
+        "type": "object",
+        "properties": {"token": {"type": "string", "examples": [marker]}},
+    }
+    _install_discovery_transport(
+        monkeypatch,
+        {
+            ("/tools", None): {
+                "tools": [
+                    dict(_tool("safe"), inputSchema=good_schema),
+                    dict(_tool("exposed"), inputSchema=exposed_schema),
+                    _tool(marker),
+                ],
+            },
+        },
+    )
+    config = Config(
+        {
+            "local": ServerConfig(
+                "http",
+                url="http://fixture.test/tools",
+                headers={"Authorization": f"Bearer {marker}"},
+                secrets=(marker,),
+            )
+        }
+    )
+
+    async def check():
+        async with lifecycle.Manager(config, tmp_path) as manager:
+            registry = Registry()
+            for tool in manager.tools():
+                registry.register(tool, deferred=True)
+            assert registry.pending_names() == ["mcp__local__safe"]
+            result = await ToolSearch(registry).execute('{"query":"local"}')
+            assert marker not in result.content
+            (definition,) = registry.definitions()
+            assert definition.input_schema == good_schema
+
+    asyncio.run(check())
+    assert marker not in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(

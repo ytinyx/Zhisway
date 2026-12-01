@@ -23,6 +23,23 @@ class InvalidToolSchema(ValueError):
     """A remote input schema is unsuitable for local parameter checks."""
 
 
+class SensitiveToolDefinition(ValueError):
+    """A remote tool name or parameter schema contains configured credentials."""
+
+
+def _has_credentials(value: object, secrets: tuple[str, ...]) -> bool:
+    if isinstance(value, str):
+        return any(secret and secret in value for secret in secrets)
+    if isinstance(value, dict):
+        return any(
+            _has_credentials(key, secrets) or _has_credentials(item, secrets)
+            for key, item in value.items()
+        )
+    if isinstance(value, list):
+        return any(_has_credentials(item, secrets) for item in value)
+    return False
+
+
 def _input_schema(schema: object) -> dict[str, Any]:
     if not isinstance(schema, dict):
         raise InvalidToolSchema("inputSchema 必须为对象")
@@ -53,6 +70,20 @@ def _input_schema(schema: object) -> dict[str, Any]:
     return schema or {"type": "object"}
 
 
+def validate_tool_definition(
+    server: str, definition: types.Tool, secrets: tuple[str, ...]
+) -> tuple[str, dict[str, Any]]:
+    name = f"mcp__{server}__{definition.name}"
+    if not _API_NAME.fullmatch(name) or not definition.name:
+        raise ValueError("MCP 工具名称超出模型协议的限制")
+    schema = _input_schema(definition.inputSchema)
+    if secrets and (
+        _has_credentials(definition.name, secrets) or _has_credentials(schema, secrets)
+    ):
+        raise SensitiveToolDefinition("MCP 工具定义含有已配置的凭据")
+    return name, schema
+
+
 class McpTool:
     def __init__(
         self,
@@ -61,16 +92,13 @@ class McpTool:
         session: Caller,
         secrets: tuple[str, ...] = (),
     ) -> None:
-        self._name = f"mcp__{server}__{definition.name}"
-        if not _API_NAME.fullmatch(self._name) or not definition.name:
-            raise ValueError("MCP 工具名称超出模型协议的限制")
+        self._name, self._schema = validate_tool_definition(server, definition, secrets)
         self._remote = definition.name
         self._server = server
         self._description = mask_credentials(
             definition.description or f"{server} 服务提供的 {definition.name} 工具",
             secrets,
         )
-        self._schema = _input_schema(definition.inputSchema)
         self._session = session
         self._secrets = secrets
         self._warned_non_text = False
