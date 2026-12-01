@@ -59,6 +59,7 @@ class FileReadRecord:
     path: str
     content: str
     timestamp: str
+    start_line: int = 1
 
 
 class RecoveryState:
@@ -66,7 +67,7 @@ class RecoveryState:
         self._lock = RLock()
         self._records: dict[str, FileReadRecord] = {}
 
-    def record_file(self, path: str, content: str) -> None:
+    def record_file(self, path: str, content: str, *, start_line: int = 1) -> None:
         encoded = content.encode("utf-8")
         if len(encoded) > MAX_FILE_BYTES:
             limit = MAX_FILE_BYTES - len(FILE_TRUNCATION)
@@ -77,7 +78,10 @@ class RecoveryState:
             elif len(self._records) >= MAX_RECOVERY_FILES:
                 self._records.pop(next(iter(self._records)))
             self._records[path] = FileReadRecord(
-                path, content, datetime.now().astimezone().isoformat(timespec="seconds")
+                path,
+                content,
+                datetime.now().astimezone().isoformat(timespec="seconds"),
+                start_line=start_line,
             )
 
     def snapshot(self) -> list[FileReadRecord]:

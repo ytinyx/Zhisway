@@ -42,7 +42,11 @@ class SessionRuntime:
             self._tool_ids.update(ids)
             return True
 
-    def record_read(self, tool_id: str, path: str, content: str) -> None:
+    def record_read(
+        self, tool_id: str, path: str, content: str, *, start_line: int = 1
+    ) -> None:
+        if start_line > 1 and not content:
+            return
         resolved = project_target(self.session.work_dir, path)
         if resolved is None:
             return
@@ -52,4 +56,4 @@ class SessionRuntime:
                 if target.name in self.replacement.replacements:
                     self.replacement.seen_ids.add(tool_id)
             return
-        self.recovery.record_file(resolved, content)
+        self.recovery.record_file(resolved, content, start_line=start_line)

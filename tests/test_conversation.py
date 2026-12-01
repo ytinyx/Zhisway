@@ -25,6 +25,20 @@ def test_messages_returns_new_list_and_new_session_is_empty() -> None:
     assert Conversation().messages() == []
 
 
+def test_replacing_history_with_none_clears_it():
+    from zhisway.conversation import Conversation
+
+    conversation = Conversation()
+    conversation.add_user("青禾")
+
+    conversation.replace_messages(None)
+
+    assert conversation.messages() == []
+    assert conversation.length() == 0
+    conversation.add_user("新的问题")
+    assert conversation.messages()[0].content == "新的问题"
+
+
 def test_tool_history_commits_and_copies_nested_messages():
     from zhisway.conversation import Conversation
     from zhisway.llm import ToolCall, ToolResult

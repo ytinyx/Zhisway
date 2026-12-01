@@ -1,8 +1,18 @@
 from zhisway.compact.summary_prompt import (
     _SECTION_HEADINGS,
+    build_summary_prompt,
     extract_summary,
     restore_user_section,
 )
+from zhisway.llm import Message
+
+
+def test_summary_request_tells_model_to_return_text_without_tools():
+    (message,) = build_summary_prompt([Message("user", "记住青禾")])
+
+    assert "不要调用任何工具" in message.content
+    assert "纯文本" in message.content
+    assert "记住青禾" in message.content
 
 
 def test_extracts_last_complete_summary():

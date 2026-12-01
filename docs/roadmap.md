@@ -14,7 +14,7 @@ Zhisway 当前聚焦终端编程助手，后续将扩展为桌面通用助手。
 | 04 系统提示词 | 固定行为指令、架构与命令环境、计划提醒和两协议缓存用量。 | [设计](superpowers/sprint-04-系统提示词/设计.md) · [实施计划](superpowers/sprint-04-系统提示词/实施计划.md) | 固定指令、Shell 采集和两协议前缀已通过离线测试。环境变化后的实际缓存命中待验 · [验收记录](superpowers/sprint-04-系统提示词/验收记录.md) |
 | 05 权限系统 | 五层工具判定、允许与拒绝及询问规则、四档模式和终端审批。 | [设计](superpowers/sprint-05-权限系统/设计.md) · [实施计划](superpowers/sprint-05-权限系统/实施计划.md) | 已验收审批、显式询问、本地授权持久化和实际测试命令 · [验收记录](superpowers/sprint-05-权限系统/验收记录.md) |
 | 06 MCP | 接入 stdio 与 Streamable HTTP，按需加载工具定义，并提供会话断开恢复、权限裁决和结果回灌。 | [设计](superpowers/sprint-06-MCP/设计.md) · [实施计划](superpowers/sprint-06-MCP/实施计划.md) | 两协议的工具检索、定义加载和本机回灌已通过模拟模型验收。会话断开恢复通过 SDK 离线测试，真实 Token 与第三方服务待验 · [验收记录](superpowers/sprint-06-MCP/验收记录.md) |
-| 07 上下文管理 | 大工具结果落盘，支持自动摘要、`/compact` 和超限后一次重试。 | [设计](superpowers/sprint-07-上下文管理/设计.md) · [实施计划](superpowers/sprint-07-上下文管理/实施计划.md) | 两套 DeepSeek 均实测两次压缩后保留早期原话。摘要标签边界通过离线回归。真实超限与原生终端闭环待验 · [验收记录](superpowers/sprint-07-上下文管理/验收记录.md) |
+| 07 上下文管理 | 大工具结果落盘，支持自动摘要、`/compact`、按窗口预算恢复文件片段和超限后一次重试。 | [设计](superpowers/sprint-07-上下文管理/设计.md) · [实施计划](superpowers/sprint-07-上下文管理/实施计划.md) | 两套 DeepSeek 均实测两次压缩后保留早期原话。离线验收在 50,000 Token 窗口连续读取 12 份文件并完成会话。真实超限与原生终端闭环待验 · [验收记录](superpowers/sprint-07-上下文管理/验收记录.md) |
 | 08 记忆系统 | 加入跨会话记忆。 | — | 待设计 |
 | 09 内置命令 | 建立 Slash Command 注册、解析与执行流程。 | — | 待设计 |
 | 10 技能系统 | 发现、加载并使用技能包。 | — | 待设计 |

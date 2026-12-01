@@ -23,7 +23,7 @@ def test_session_directories_and_recovery_order(tmp_path):
     state = RecoveryState()
     for index in range(7):
         state.record_file(f"{index}.txt", "\n" + "青禾" * 9000)
-    state.record_file("2.txt", "新版")
+    state.record_file("2.txt", "新版", start_line=17)
     latest = state.snapshot()
     assert [item.path for item in latest] == [
         "2.txt",
@@ -33,6 +33,7 @@ def test_session_directories_and_recovery_order(tmp_path):
         "3.txt",
     ]
     assert latest[0].content == "新版"
+    assert [item.start_line for item in latest] == [17, 1, 1, 1, 1]
     assert latest[1].content.startswith("\n青禾")
     assert latest[1].content.endswith("\n(content truncated)")
     assert estimate_tokens(0, [Message("user", latest[1].content)], 0) <= 5_000

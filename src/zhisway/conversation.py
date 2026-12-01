@@ -31,9 +31,9 @@ class Conversation:
         with self._lock:
             self._messages.extend(deepcopy(messages))
 
-    def replace_messages(self, messages: list[Message]) -> None:
+    def replace_messages(self, messages: list[Message] | None) -> None:
         with self._lock:
-            self._messages = deepcopy(messages)
+            self._messages = [] if messages is None else deepcopy(messages)
 
     def messages(self) -> list[Message]:
         with self._lock:

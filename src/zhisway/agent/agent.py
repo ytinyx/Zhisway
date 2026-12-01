@@ -312,10 +312,15 @@ class Agent:
                             and result.file_content is not None
                         ):
                             call = calls[index]
-                            path = parse_arguments(call.input).get("path")
+                            values = parse_arguments(call.input)
+                            path = values.get("path")
                             if call.name == "read_file" and isinstance(path, str):
+                                offset = values.get("offset", 0)
                                 self._runtime.record_read(
-                                    call.id, path, result.file_content
+                                    call.id,
+                                    path,
+                                    result.file_content,
+                                    start_line=offset + 1 if type(offset) is int else 1,
                                 )
                         results.append(
                             ToolResult(calls[index].id, result.content, result.is_error)

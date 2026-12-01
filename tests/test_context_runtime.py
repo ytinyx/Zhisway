@@ -9,6 +9,7 @@ from zhisway.agent import Agent
 from zhisway.agent.runtime import SessionRuntime
 from zhisway.compact.compact import TriggerKind
 from zhisway.compact.state import SessionContext
+from zhisway.compact.token import estimate_tokens
 from zhisway.config import ProviderConfig
 from zhisway.conversation import Conversation
 from zhisway.llm import (
@@ -21,7 +22,8 @@ from zhisway.llm import (
     new_provider,
 )
 from zhisway.permission.engine import new_engine
-from zhisway.tool import new_default_registry
+from zhisway.tool import Registry, Result, new_default_registry
+from zhisway.tool.read_file import ReadFileTool
 
 _SUMMARY = """<analysis>discard</analysis><summary>
 ## 1 主要请求和意图
@@ -104,6 +106,148 @@ def test_agent_spill_can_be_read_back_with_full_text(tmp_path):
     assert len(files) == 1 and files[0].path == "note.txt"
     assert files[0].content.startswith("START\r\n青禾")
     assert runtime.anchor == 3009 and runtime.anchor_len == len(convo.messages())
+
+
+@pytest.mark.parametrize("tool_name", ["read_sample", "read_file"])
+def test_agent_keeps_running_with_twelve_medium_tool_results(tmp_path, tool_name):
+    context_window = 50_000
+
+    class MediumOutputTool:
+        category = "read"
+
+        def name(self):
+            return "read_sample"
+
+        def description(self):
+            return "返回合成测试材料"
+
+        def parameters(self):
+            return {"type": "object", "properties": {}}
+
+        async def execute(self, args):
+            return Result("a" * 30_000)
+
+    class Provider:
+        name = model = "fixture"
+
+        def __init__(self):
+            self.completed_calls = 0
+            self.summary_inputs = []
+
+        async def stream(self, request):
+            if not request.tools:
+                self.summary_inputs.append(request.messages[0].content)
+                yield StreamEvent(text=_SUMMARY, done=True)
+                return
+            for index, message in enumerate(request.messages):
+                if message.tool_results:
+                    assert index > 0
+                    assert [result.tool_call_id for result in message.tool_results] == [
+                        call.id for call in request.messages[index - 1].tool_calls
+                    ]
+            tokens = estimate_tokens(0, request.messages, 0)
+            if tokens >= context_window:
+                yield StreamEvent(err=PromptTooLongError())
+                return
+            if self.completed_calls == 12:
+                yield StreamEvent(text="全部完成", done=True)
+                return
+            self.completed_calls += 1
+            path = f"sample-{self.completed_calls:02d}.txt"
+            args = json.dumps({"path": path}) if tool_name == "read_file" else "{}"
+            yield StreamEvent(
+                done=True,
+                tool_calls=[ToolCall(f"call-{self.completed_calls}", tool_name, args)],
+                finish_reason="tool_calls",
+                usage=Usage(tokens, 1),
+            )
+
+    provider = Provider()
+    registry = Registry()
+    if tool_name == "read_file":
+        for number in range(1, 13):
+            (tmp_path / f"sample-{number:02d}.txt").write_bytes(b"a" * 29_993)
+        registry.register(ReadFileTool(tmp_path))
+    else:
+        registry.register(MediumOutputTool())
+    runtime = SessionRuntime(SessionContext.create(tmp_path), context_window)
+    conv = Conversation()
+    events = asyncio.run(
+        _run_agent(Agent(provider, registry, runtime=runtime), conv, "读取材料")
+    )
+
+    assert events[-1].done
+    assert conv.messages()[-1].content == "全部完成"
+    assert provider.completed_calls == 12
+    assert any(
+        event.compact is not None
+        and event.compact.after_tokens is not None
+        and event.compact.after_tokens < event.compact.before_tokens
+        for event in events
+    )
+    assert not list(runtime.session.spill_dir.iterdir())
+    if tool_name == "read_file":
+        assert "sample-12.txt" in conv.messages()[0].content
+        assert "读取材料" in conv.messages()[0].content
+        assert any("此前用代号青禾沟通" in text for text in provider.summary_inputs[1:])
+        assert all("## 最近读取的文件" not in text for text in provider.summary_inputs)
+
+
+def test_compaction_recovers_the_last_meaningful_page_for_each_file(tmp_path):
+    from zhisway.permission import Mode
+
+    (tmp_path / "notes.txt").write_bytes("前言\r\n青禾\r\n结尾\r\n".encode())
+    (tmp_path / "empty.txt").touch()
+    pages = [("notes.txt", 0), ("notes.txt", 1), ("empty.txt", 0), ("notes.txt", 9)]
+
+    class Provider:
+        name = model = "fixture"
+
+        def __init__(self):
+            self.reads = enumerate(pages)
+
+        async def stream(self, request):
+            if not request.tools:
+                yield StreamEvent(text=_SUMMARY, done=True)
+                return
+            read = next(self.reads, None)
+            if read is None:
+                yield StreamEvent(text="读取完成", done=True)
+                return
+            index, (path, offset) = read
+            args = json.dumps({"path": path, "offset": offset, "limit": 1})
+            yield StreamEvent(
+                done=True,
+                tool_calls=[ToolCall(f"read-{index}", "read_file", args)],
+                finish_reason="tool_calls",
+            )
+
+    runtime = SessionRuntime(SessionContext.create(tmp_path), 128_000)
+    agent = Agent(Provider(), new_default_registry(tmp_path), runtime=runtime)
+    conv = Conversation()
+
+    async def check():
+        events = await _run_agent(agent, conv, "分段阅读文件")
+        assert events[-1].done
+        assert [
+            (row.path, row.start_line, row.content)
+            for row in runtime.recovery.snapshot()
+        ] == [
+            ("empty.txt", 1, ""),
+            ("notes.txt", 2, "青禾\r\n"),
+        ]
+        updates = [event async for event in agent.run_force_compact(conv, Mode.DEFAULT)]
+        assert updates[-1].after_tokens is not None
+
+    asyncio.run(check())
+    file_block = conv.messages()[0].content.partition("## 最近读取的文件\n")[2]
+    file_block = file_block.partition("\n\n## 当前可用工具")[0]
+    assert any(
+        line.startswith("### notes.txt（") and "从第 2 行起" in line
+        for line in file_block.splitlines()
+    )
+    assert "青禾\r\n" in file_block
+    assert "前言" not in file_block and "结尾" not in file_block
 
 
 @pytest.mark.parametrize("protocol", ["openai", "anthropic"])

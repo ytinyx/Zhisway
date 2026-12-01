@@ -91,6 +91,9 @@ async def manage_context(
         return
 
     yield CompactEvent(trigger, before, replaced_tool_results=replaced_count)
+    limit = inputs.context_window
+    if trigger is TriggerKind.EMERGENCY:
+        limit -= MANUAL_SAFETY_MARGIN
     try:
         compacted = await run_summary(
             inputs.provider,
@@ -98,11 +101,9 @@ async def manage_context(
             inputs.context_window,
             inputs.tool_defs,
             inputs.recovery,
+            result_limit=limit,
         )
         after = estimate_tokens(0, compacted, 0)
-        limit = inputs.context_window
-        if trigger is TriggerKind.EMERGENCY:
-            limit -= MANUAL_SAFETY_MARGIN
         if after >= limit:
             raise CompactError("摘要后的历史仍超出可用上下文窗口")
     except Exception as error:  # noqa: BLE001

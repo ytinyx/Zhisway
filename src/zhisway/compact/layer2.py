@@ -26,7 +26,7 @@ from .summary_prompt import (
     extract_summary,
     restore_user_section,
 )
-from .token import estimate_tokens, message_chars
+from .token import estimate_tokens, message_chars, remaining_message_bytes
 
 
 class CompactError(Exception):
@@ -110,32 +110,47 @@ async def run_summary(
     context_window: int,
     tools: list[ToolDefinition],
     recovery: RecoveryState,
+    *,
+    result_limit: int,
 ) -> list[Message]:
     files = recovery.snapshot()
-    summary = await ptl_retry(provider, messages, context_window)
     prior = (
         messages[0] if messages and isinstance(messages[0], SummaryMessage) else None
     )
-    history = messages[1 + prior.has_bridge :] if prior is not None else messages
+    history_start = 1 + prior.has_bridge if prior is not None else 0
+    history = messages[history_start:]
+    recent = pick_recent_tail(history)
+    prefix_end = len(messages) - len(recent)
+    replaced = messages[history_start:prefix_end]
+    # Short histories still supply context for an explicitly requested summary.
+    source = replaced or history
+    if prior is not None:
+        source = [Message("user", prior.content[: prior.summary_end]), *replaced]
+    summary = await ptl_retry(provider, source, context_window)
+
     earlier = prior.omitted_user_messages if prior is not None else ()
     originals = earlier + tuple(msg.content for msg in history if msg.role == "user")
     summary = restore_user_section(summary, originals)
     if summary is None:
         raise CompactError("模型摘要缺少完整的九个小节")
 
-    recent = pick_recent_tail(history)
-    replaced = history[: len(history) - len(recent)]
     omitted = earlier + tuple(msg.content for msg in replaced if msg.role == "user")
-    attachment = build_recovery_attachment(files, tools)
+    summary_content = f"## 历史会话摘要\n{summary}"
     has_bridge = bool(recent and recent[0].role == "user")
-    recovered: list[Message] = [
-        SummaryMessage(
-            "user",
-            f"## 历史会话摘要\n{summary}\n\n{attachment}",
-            omitted_user_messages=omitted,
-            has_bridge=has_bridge,
-        )
-    ]
+    summary_message = SummaryMessage(
+        "user",
+        summary_content,
+        omitted_user_messages=omitted,
+        has_bridge=has_bridge,
+        summary_end=len(summary_content),
+    )
+    recovered: list[Message] = [summary_message]
     if has_bridge:
         recovered.append(Message("assistant", "已加载上下文摘要与恢复信息。"))
-    return recovered + recent
+    recovered.extend(recent)
+    attachment = build_recovery_attachment(
+        files, tools, remaining_message_bytes(recovered, result_limit) - 2
+    )
+    if attachment:
+        summary_message.content += f"\n\n{attachment}"
+    return recovered
