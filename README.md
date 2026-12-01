@@ -238,7 +238,7 @@ uv run --locked zhisway
 - 项目服务写在根目录 `.zhisway.yaml`，共用服务写在 `~/.zhisway/config.yaml` 的 `mcp_servers` 中。项目同名项整项覆盖用户项。
 - MCP 工具的完整定义按需发送。模型可以用关键词搜索，或用 `select:mcp__服务名__工具名` 精确加载。选中的工具从下一次模型请求起可用，并在本次运行中保持已加载。实际调用继续按工具权限审批。
 - 本机进程用 `type: stdio`、`command` 和 `args`。远程服务用 `type: http` 和 Streamable HTTP 地址。`env` 与 `headers` 的值支持 `${VAR}`，缺失变量时启动会告警并填空。
-- 服务连接失败或单个工具定义无效时，程序会提示并跳过相应项。已注册的工具调用失败时，错误会作为工具结果显示。改配置或想重新发现工具时，重启程序。
+- 服务连接失败或单个工具定义无效时，程序会提示并跳过相应项。已知会话断开时，下一次工具调用会先尝试重连，验证服务身份和工具定义后继续。触发断开的调用保留原错误回执。改配置或更新工具清单时，重启程序。
 
 [MCP 配置字段](docs/superpowers/sprint-06-MCP/设计.md#配置及凭据) · [MCP 服务级权限](docs/superpowers/sprint-06-MCP/设计.md#权限如何决定调用) · [stdio 和 HTTP 验收记录](docs/superpowers/sprint-06-MCP/验收记录.md)
 

@@ -1,12 +1,16 @@
 import asyncio
+import json
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from copy import deepcopy
+from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Self, cast
 
 import httpx
+from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
@@ -16,7 +20,7 @@ from pydantic import BaseModel, SkipValidation, field_validator
 
 from .. import __version__
 from .config import Config, ServerConfig, warn
-from .tool import InvalidToolSchema, McpTool
+from .tool import Caller, InvalidToolSchema, McpTool
 
 CONNECT_TIMEOUT = 30.0
 CLOSE_TIMEOUT = 5.0
@@ -73,18 +77,107 @@ async def _transport(config: ServerConfig, work_dir: Path) -> AsyncIterator[tupl
     else:
         async with (
             httpx.AsyncClient(headers=config.headers, follow_redirects=False) as client,
-            streamable_http_client(config.url, http_client=client) as (read, write, _),
+            streamable_http_client(config.url, http_client=client) as (
+                read,
+                write,
+                get_session_id,
+            ),
         ):
-            yield read, write
+            expired = asyncio.Event()
+
+            async def observe_response(response: httpx.Response) -> None:
+                # Expiration can leave the SDK's local streams open.
+                session_id = get_session_id()
+                if (
+                    session_id
+                    and response.status_code == 404
+                    and response.request.method in ("POST", "GET")
+                    and response.request.headers.get("Mcp-Session-Id") == session_id
+                ):
+                    expired.set()
+
+            client.event_hooks["response"].append(observe_response)
+            yield read, write, expired.is_set
+
+
+def _streams_ended(read: object, write: object) -> bool:
+    return (
+        isinstance(read, MemoryObjectReceiveStream)
+        and read.statistics().open_send_streams == 0
+    ) or (
+        isinstance(write, MemoryObjectSendStream)
+        and write.statistics().open_receive_streams == 0
+    )
+
+
+def _fingerprint(model: BaseModel) -> str:
+    return json.dumps(
+        model.model_dump(mode="json", by_alias=True, exclude_none=True), sort_keys=True
+    )
+
+
+@dataclass(frozen=True)
+class _Identity:
+    protocol: str
+    server: str
+    tools: dict[str, str]
+
+
+@dataclass
+class _Discovery:
+    session: Caller
+    identity: _Identity | None
+    tools: list[McpTool]
+    ended: Callable[[], bool]
+
+
+@dataclass
+class _Connection:
+    owner: asyncio.Task[None]
+    ready: asyncio.Future[_Discovery | None]
+    stop: asyncio.Event
+
+    def active_session(self) -> Caller | None:
+        if not self.ready.done() or self.stop.is_set() or self.owner.done():
+            return None
+        discovered = self.ready.result()
+        return discovered.session if discovered and not discovered.ended() else None
+
+    def close(self) -> None:
+        self.stop.set()
+        if not self.ready.done():
+            self.ready.set_result(None)
+            if not self.owner.cancelling():
+                self.owner.cancel()
+
+
+@dataclass
+class _RegisteredServer:
+    config: ServerConfig
+    connection: _Connection
+    identity: _Identity | None = None
+    reconnecting: asyncio.Task[None] | None = None
+
+
+@dataclass(frozen=True)
+class _ManagedCaller:
+    manager: "Manager"
+    server: str
+
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any] | None = None
+    ) -> types.CallToolResult:
+        session = await self.manager._session_for(self.server)
+        # Once handed to the SDK, delivery can be uncertain.
+        return await session.call_tool(name, arguments)
 
 
 class Manager:
     def __init__(self, config: Config, work_dir: Path) -> None:
         self._config = config
         self._work_dir = work_dir
-        self._close = asyncio.Event()
-        self._owners: dict[str, asyncio.Task[None]] = {}
-        self._readiness: dict[str, asyncio.Future[list[McpTool] | None]] = {}
+        self._closed = False
+        self._servers: dict[str, _RegisteredServer] = {}
         self._tools: dict[str, McpTool] = {}
 
     async def __aenter__(self) -> Self:
@@ -101,30 +194,45 @@ class Manager:
     def tools(self) -> list[McpTool]:
         return [self._tools[name] for name in sorted(self._tools)]
 
+    def _start_connection(
+        self, name: str, config: ServerConfig, identity: _Identity | None = None
+    ) -> _Connection:
+        ready = asyncio.get_running_loop().create_future()
+        stop = asyncio.Event()
+        owner = asyncio.create_task(
+            self._serve(name, config, ready, stop, identity), name=f"mcp:{name}"
+        )
+        return _Connection(owner, ready, stop)
+
     async def _connect(self) -> None:
-        loop = asyncio.get_running_loop()
+        if self._closed:
+            return
         for name, server in self._config.servers.items():
-            ready = loop.create_future()
-            self._readiness[name] = ready
-            self._owners[name] = asyncio.create_task(
-                self._serve(name, server, ready), name=f"mcp:{name}"
+            config = deepcopy(server)
+            self._servers[name] = _RegisteredServer(
+                config, self._start_connection(name, config)
             )
-        if not self._readiness:
+        if not self._servers:
             return
 
-        done, _ = await asyncio.wait(self._readiness.values(), timeout=CONNECT_TIMEOUT)
+        done, _ = await asyncio.wait(
+            [server.connection.ready for server in self._servers.values()],
+            timeout=CONNECT_TIMEOUT,
+        )
         conflicts: set[str] = set()
-        for name, ready in sorted(self._readiness.items()):
+        for name, server in sorted(self._servers.items()):
+            ready = server.connection.ready
             if ready not in done:
                 warn(f"{name} 连接超时")
-                self._owners[name].cancel()
+                server.connection.close()
                 continue
 
-            tools = ready.result()
-            if tools is None:
+            discovered = ready.result()
+            if discovered is None:
                 continue
-            warn(f"{name} 已连接，发现 {len(tools)} 项工具")
-            for tool in tools:
+            server.identity = discovered.identity
+            warn(f"{name} 已连接，发现 {len(discovered.tools)} 项工具")
+            for tool in discovered.tools:
                 full_name = tool.name()
                 if full_name in conflicts:
                     continue
@@ -135,26 +243,65 @@ class Manager:
                 else:
                     self._tools[full_name] = tool
 
+    async def _session_for(self, name: str) -> Caller:
+        server = self._servers.get(name)
+        if self._closed or server is None:
+            raise ConnectionError("MCP 服务已关闭")
+        pending = server.reconnecting
+        if pending is None or pending.done():
+            session = server.connection.active_session()
+            if session is not None:
+                return session
+            if server.identity is None:
+                raise ConnectionError("MCP 服务身份不可用")
+            pending = asyncio.create_task(self._reconnect(name, server))
+            server.reconnecting = pending
+        await asyncio.shield(pending)
+        session = server.connection.active_session()
+        if session is None or self._closed:
+            raise ConnectionError("MCP 服务重连失败")
+        return session
+
+    async def _reconnect(self, name: str, server: _RegisteredServer) -> None:
+        previous = server.connection
+        previous.close()
+        done, _ = await asyncio.wait((previous.owner,), timeout=CLOSE_TIMEOUT)
+        if not done:
+            if not previous.owner.cancelling():
+                previous.owner.cancel()
+            warn(f"{name} 的原会话收尾超时")
+            return
+        if self._closed:
+            return
+
+        connection = self._start_connection(name, server.config, server.identity)
+        server.connection = connection
+        done, _ = await asyncio.wait((connection.ready,), timeout=CONNECT_TIMEOUT)
+        if not done:
+            connection.close()
+            warn(f"{name} 重连超时")
+
     async def _serve(
         self,
         name: str,
         config: ServerConfig,
-        ready: asyncio.Future[list[McpTool] | None],
+        ready: asyncio.Future[_Discovery | None],
+        stop: asyncio.Event,
+        identity: _Identity | None,
     ) -> None:
         failure = "无法建立传输"
         try:
             async with (
-                _transport(config, self._work_dir) as (read, write),
+                _transport(config, self._work_dir) as streams,
                 _DiscoverySession(
-                    read,
-                    write,
+                    *streams[:2],
                     client_info=types.Implementation(
                         name="zhisway", version=__version__
                     ),
                 ) as session,
             ):
                 failure = "无法初始化会话"
-                await session.initialize()
+                handshake = await session.initialize()
                 failure = "无法发现工具"
                 secrets = tuple(
                     sorted(
@@ -171,14 +318,16 @@ class Manager:
                         reverse=True,
                     )
                 )
+                caller = _ManagedCaller(self, name)
                 tools: dict[str, McpTool] = {}
+                fingerprints: dict[str, str] = {}
                 seen = set()
                 cursor = None
                 while True:
                     page = await session.list_tools(cursor=cursor)
                     for definition in page.tools:
                         try:
-                            tool = McpTool(name, definition, session, secrets)
+                            tool = McpTool(name, definition, caller, secrets)
                         except InvalidToolSchema:
                             warn(f"跳过 {name} 的无效工具参数 Schema")
                             continue
@@ -188,33 +337,63 @@ class Manager:
                         if tool.name() in tools:
                             warn(f"{name} 的同名工具保留最后一项")
                         tools[tool.name()] = tool
+                        fingerprints[tool.name()] = _fingerprint(definition)
                     cursor = page.nextCursor
                     if not cursor:
                         break
                     if cursor in seen:
                         raise ValueError("MCP 工具分页重复")
                     seen.add(cursor)
+                if ready.done():
+                    return
+                discovered_identity = (
+                    _Identity(
+                        handshake.protocolVersion,
+                        _fingerprint(handshake.serverInfo),
+                        fingerprints,
+                    )
+                    if handshake is not None
+                    else None
+                )
+                if identity is not None and discovered_identity != identity:
+                    warn(f"{name} 重连后的服务身份或工具定义已变化")
+                    ready.set_result(None)
+                    return
                 failure = "连接已中断"
-                ready.set_result(list(tools.values()))
-                await self._close.wait()
+                read, write, *ended = streams
+                ready.set_result(
+                    _Discovery(
+                        session,
+                        discovered_identity,
+                        list(tools.values()),
+                        lambda: (
+                            _streams_ended(read, write)
+                            or any(check() for check in ended)
+                        ),
+                    )
+                )
+                await stop.wait()
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001
             warn(f"{name} {failure}")
+        finally:
             if not ready.done():
                 ready.set_result(None)
 
     async def aclose(self) -> None:
         self._tools.clear()
-        self._close.set()
-        owners, self._owners = self._owners, {}
-        readiness, self._readiness = self._readiness, {}
+        self._closed = True
+        servers, self._servers = self._servers, {}
+        owners = set()
+        for server in servers.values():
+            server.connection.close()
+            owners.add(server.connection.owner)
+            if server.reconnecting is not None:
+                owners.add(server.reconnecting)
         if not owners:
             return
-        for name, task in owners.items():
-            if not readiness[name].done() and not task.cancelling():
-                task.cancel()
-        _, pending = await asyncio.wait(owners.values(), timeout=CLOSE_TIMEOUT)
+        _, pending = await asyncio.wait(owners, timeout=CLOSE_TIMEOUT)
         if pending:
             warn("服务收尾已达时间上限")
             for task in pending:
