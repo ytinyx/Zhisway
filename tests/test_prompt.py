@@ -138,5 +138,6 @@ def test_environment_omits_unavailable_git(tmp_path, monkeypatch, error):
 def test_plan_reminder_wraps_full_and_short_variants():
     assert system_reminder("测试") == "<system-reminder>\n测试\n</system-reminder>"
     assert "/do" in plan_reminder(True)
+    assert "仅用只读工具" in plan_reminder(True)
     assert len(plan_reminder(False)) < len(plan_reminder(True))
     assert plan_reminder(False).endswith("</system-reminder>")
