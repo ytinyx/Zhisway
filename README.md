@@ -319,7 +319,7 @@ Get-Content -LiteralPath $latestLog.FullName -Encoding utf8 |
 
 ### 系统提示词与缓存
 
-对话请求会带上固定系统提示词和可用的工作目录、平台、日期、Git 改动数量等环境信息。计划模式会额外加上只读和等待执行的提醒。缓存用量以模型接口返回为准。配置好模型后，可从源码根目录运行 `uv run --locked python examples/smoke.py --provider 0`，用第一条模型配置发两次真实请求，查看 `cache_write`（缓存写入）和 `cache_read`（缓存读取）各是多少 Token。[系统提示词和两种协议的缓存格式](docs/superpowers/sprint-04-系统提示词/设计.md) · [已观察到的缓存命中和待验项](docs/superpowers/sprint-04-系统提示词/验收记录.md#deepseek-实测)
+对话请求会带上固定系统提示词和可用的工作目录、平台、机器架构、命令 Shell、日期及 Git 改动数量等环境信息。固定提示词约束授权、工具使用和完成前验证。计划模式会额外加上只读和等待执行的提醒。缓存用量以模型接口返回为准。配置好模型后，可从源码根目录运行 `uv run --locked python examples/smoke.py --provider 0`，用第一条模型配置发两次真实请求，查看 `cache_write`（缓存写入）和 `cache_read`（缓存读取）各是多少 Token。[系统提示词和两种协议的缓存格式](docs/superpowers/sprint-04-系统提示词/设计.md) · [已观察到的缓存命中和待验项](docs/superpowers/sprint-04-系统提示词/验收记录.md#deepseek-实测)
 
 ## 运行工具评测
 

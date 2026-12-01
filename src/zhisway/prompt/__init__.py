@@ -9,11 +9,9 @@ def render_banner(version: str, cwd: str) -> str:
 
 
 def assemble_system(modules: list[Module]) -> str:
-    return "\n\n".join(
-        module.content
-        for module in sorted(modules, key=lambda item: item.priority)
-        if module.content
-    )
+    ordered_modules = sorted(modules, key=lambda module: module.priority)
+    sections = (module.content.strip() for module in ordered_modules)
+    return "\n\n".join(filter(None, sections))
 
 
 def build_system_prompt() -> str:

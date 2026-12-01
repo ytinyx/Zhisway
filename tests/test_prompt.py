@@ -1,3 +1,5 @@
+import os
+import platform
 import subprocess
 
 import pytest
@@ -33,8 +35,8 @@ def test_stable_prompt_order_and_empty_slots(tmp_path):
 def test_stable_prompt_accepts_an_additional_ordered_module():
     sections = build_system_prompt().split("\n\n")
     modules = [
-        Module("工作约定", 45, "结束前核对变更。"),
-        Module("待填约定", 46, ""),
+        Module("工作约定", 45, " 结束前核对变更。\n"),
+        Module("待填约定", 46, " \n\t"),
         *reversed(fixed_modules()),
         *optional_modules(),
     ]
@@ -43,6 +45,66 @@ def test_stable_prompt_accepts_an_additional_ordered_module():
         "结束前核对变更。",
         *sections[4:],
     ]
+
+
+@pytest.mark.parametrize(
+    ("section", "guidance"),
+    [
+        (0, ("命令注入", "XSS", "SQL 注入", "URL")),
+        (1, ("<system-reminder>", "工具回执", "提示注入", "拒绝")),
+        (2, ("优先编辑已有文件", "抽象", "诊断", "验证")),
+        (3, ("删除", "推送", "发送消息", "确认")),
+        (4, ("write_file", "edit_file", "old_string", "独立的只读")),
+        (5, ("表情符号", "用户明确要求", "文件路径和行号")),
+        (6, ("第一次调用工具前", "简短进展", "核验情况")),
+    ],
+    ids=("identity", "system", "tasks", "actions", "tools", "tone", "output"),
+)
+def test_stable_prompt_includes_working_guidance(section, guidance):
+    sections = build_system_prompt().split("\n\n")
+    for phrase in guidance:
+        assert phrase in sections[section]
+
+
+def test_environment_renders_machine_architecture(monkeypatch):
+    monkeypatch.setattr(platform, "machine", lambda: "fixture-architecture")
+    rendered = gather_environment("0.1.0", "stub").render()
+    assert "架构: fixture-architecture" in rendered.splitlines()
+    assert "fixture-architecture" not in build_system_prompt()
+
+
+def test_environment_renders_command_shell(tmp_path, monkeypatch):
+    monkeypatch.setenv("SHELL", "unrelated-login-shell")
+    if os.name == "nt":
+        executable = tmp_path / "selected-shell.exe"
+        executable.touch()
+        monkeypatch.setenv("ComSpec", str(executable))
+        expected = "selected-shell.exe"
+    else:
+        expected = "/bin/sh"
+
+    rendered = gather_environment("0.1.0", "stub").render()
+    assert f"命令 Shell: {expected}" in rendered.splitlines()
+    assert "unrelated-login-shell" not in rendered
+    assert str(tmp_path) not in rendered
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows command shell selection")
+def test_environment_uses_system_shell_if_comspec_is_unset(tmp_path, monkeypatch):
+    system_dir = tmp_path / "System32"
+    system_dir.mkdir()
+    (system_dir / "cmd.exe").touch()
+    monkeypatch.delenv("ComSpec", raising=False)
+    monkeypatch.setenv("SystemRoot", str(tmp_path))
+    rendered = gather_environment("0.1.0", "stub").render()
+    assert "命令 Shell: cmd.exe" in rendered.splitlines()
+    assert str(tmp_path) not in rendered
+
+
+def test_environment_omits_unavailable_command_shell(monkeypatch):
+    monkeypatch.setattr(os, "access", lambda *_args: False)
+    rendered = gather_environment("0.1.0", "stub").render()
+    assert "命令 Shell:" not in rendered
 
 
 def test_environment_degrades_without_git(tmp_path, monkeypatch):
