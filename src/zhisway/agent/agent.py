@@ -496,11 +496,18 @@ class Agent:
         except (TypeError, ValueError):
             values = {}
         safe_values = _mask_arguments(values, self._secrets)
-        preview = " · ".join(
+        preview_parts = [
             str(safe_values[key])
             for key in ("path", "command", "pattern", "glob")
             if key in safe_values
-        )
+        ]
+        if call.name == "read_file":
+            preview_parts.extend(
+                f"{key}={safe_values[key]}"
+                for key in ("offset", "limit")
+                if type(safe_values.get(key)) is int
+            )
+        preview = " · ".join(preview_parts)
         if len(preview) > 80:
             preview = preview[:79] + "…"
         name = mask_credentials(call.name, self._secrets)

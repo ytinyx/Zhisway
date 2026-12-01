@@ -187,19 +187,21 @@ async def _run_tool(tool: Tool, payload: str, timeout: float) -> Result:
 def new_default_registry(work_dir: Path) -> Registry:
     from .bash import BashTool
     from .edit_file import EditFileTool
+    from .file_state_cache import FileStateCache
     from .glob_tool import GlobTool
     from .grep_tool import GrepTool
     from .read_file import ReadFileTool
     from .write_file import WriteFileTool
 
     registry = Registry()
-    for tool_type in (
-        ReadFileTool,
-        WriteFileTool,
-        EditFileTool,
-        BashTool,
-        GlobTool,
-        GrepTool,
+    file_state = FileStateCache()
+    for tool in (
+        ReadFileTool(work_dir, file_state_cache=file_state),
+        WriteFileTool(work_dir, file_state_cache=file_state),
+        EditFileTool(work_dir, file_state_cache=file_state),
+        BashTool(work_dir),
+        GlobTool(work_dir),
+        GrepTool(work_dir),
     ):
-        registry.register(tool_type(work_dir))
+        registry.register(tool)
     return registry

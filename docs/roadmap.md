@@ -9,7 +9,7 @@ Zhisway 当前聚焦终端编程助手，后续将扩展为桌面通用助手。
 | 阶段 | 交付目标 | 技术文档 | 实际进度 |
 | --- | --- | --- | --- |
 | 01 终端流式对话 | 同一份 YAML 配多个模型，启动时选定一个。通过 TUI 验收两种协议、流式显示、多轮历史、Markdown、计时、错误恢复和退出。每次模型调用写一行本地 JSONL。 | [设计](superpowers/sprint-01-终端流式对话/设计.md) · [实施计划](superpowers/sprint-01-终端流式对话/实施计划.md) | 基础对话与日志已验收，换行提交回归已复验 · [验收记录](superpowers/sprint-01-终端流式对话/验收记录.md) |
-| 02 工具系统 | 注册和执行六项工具，Anthropic Messages 与 Chat Completions 各完成一次结果回灌，TUI 展示工具状态和结果。 | [设计](superpowers/sprint-02-工具系统/设计.md) · [实施计划](superpowers/sprint-02-工具系统/实施计划.md) | 跨行读改和递归匹配去重回归通过。两套 DeepSeek 已实测读文件回灌，Chat Completions 已实测三工具参数日志，原生终端工具交互待验 · [验收记录](superpowers/sprint-02-工具系统/验收记录.md) |
+| 02 工具系统 | 执行六项内置工具，支持按行分段读取、文件版本检查和编辑预览。两种模型协议接收工具回执。 | [设计](superpowers/sprint-02-工具系统/设计.md) · [实施计划](superpowers/sprint-02-工具系统/实施计划.md) | 分段读取、外部修改拦截、变更预览和终端审批已通过离线回归。两套 DeepSeek 已实测读文件回灌 · [验收记录](superpowers/sprint-02-工具系统/验收记录.md) |
 | 03 Agent 循环 | 多批工具调用、保序并发、用量、停止约束、计划模式和生成取消。 | [设计](superpowers/sprint-03-Agent循环/设计.md) · [实施计划](superpowers/sprint-03-Agent循环/实施计划.md) | 两协议读写闭环及取消回执通过。状态栏与 JSONL 的取消用量差异已离线复验，原生窗口及相同时序的真实端点待验 · [验收记录](superpowers/sprint-03-Agent循环/验收记录.md) |
 | 04 系统提示词 | 固定模块、环境段、计划提醒和两协议缓存用量。 | [设计](superpowers/sprint-04-系统提示词/设计.md) · [实施计划](superpowers/sprint-04-系统提示词/实施计划.md) | 两协议前缀与真实计划态续答通过。环境变化后的实际缓存命中待验 · [验收记录](superpowers/sprint-04-系统提示词/验收记录.md) |
 | 05 权限系统 | 五层工具判定、允许与拒绝及询问规则、四档模式和终端审批。 | [设计](superpowers/sprint-05-权限系统/设计.md) · [实施计划](superpowers/sprint-05-权限系统/实施计划.md) | 已验收审批、显式询问、本地授权持久化和实际测试命令 · [验收记录](superpowers/sprint-05-权限系统/验收记录.md) |

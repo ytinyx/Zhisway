@@ -146,7 +146,13 @@ def test_jsonl_records_redacted_tool_arguments_and_nested_digest(tmp_path):
     call.prepared(messages)
     call.record_tool_calls(
         [
-            ToolCall("read", "read_file", json.dumps({"path": f"notes/{secret}.txt"})),
+            ToolCall(
+                "read",
+                "read_file",
+                json.dumps(
+                    {"path": f"notes/{secret}.txt", "offset": 2000, "limit": 50}
+                ),
+            ),
             ToolCall(
                 "write", "write_file", '{"path":"summary.txt","content":"私有写入正文"}'
             ),
@@ -179,7 +185,14 @@ def test_jsonl_records_redacted_tool_arguments_and_nested_digest(tmp_path):
     row = json.loads(raw)
     assert row["messages_digest"] == expected and row["n_messages"] == 1
     assert row["tool_calls"] == [
-        {"name": "read_file", "arguments": {"path": "notes/[redacted].txt"}},
+        {
+            "name": "read_file",
+            "arguments": {
+                "path": "notes/[redacted].txt",
+                "offset": "2000",
+                "limit": "50",
+            },
+        },
         {
             "name": "write_file",
             "arguments": {"path": "summary.txt", "content": "[redacted]"},

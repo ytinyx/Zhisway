@@ -549,6 +549,25 @@ async def _run_agent(agent, conv, question=_QUESTION):
     return [event async for event in agent.run(conv, question)]
 
 
+def test_agent_exposes_line_read_range_in_tool_event(tmp_path):
+    from zhisway.agent import Agent, Phase
+    from zhisway.conversation import Conversation
+    from zhisway.llm import StreamEvent
+
+    (tmp_path / "notes.txt").write_text(
+        "first\nsecond\nthird\nfourth\n", encoding="utf-8"
+    )
+    read = _calls("page", "read_file", {"path": "notes.txt", "offset": 2, "limit": 1})
+    provider = _ScriptProvider([read], [StreamEvent(text="完成", done=True)])
+    agent = Agent(provider, new_default_registry(tmp_path))
+    events = asyncio.run(_run_agent(agent, Conversation()))
+    (tool,) = [
+        event.tool for event in events if event.tool and event.tool.phase is Phase.END
+    ]
+    assert "offset=2" in tool.args_preview and "limit=1" in tool.args_preview
+    assert tool.result is not None and "3\tthird" in tool.result.content
+
+
 def test_agent_runs_one_batch_and_continues_once(tmp_path):
     from zhisway.agent import Agent, Phase
     from zhisway.conversation import Conversation

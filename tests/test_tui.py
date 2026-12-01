@@ -255,13 +255,14 @@ def test_single_file_and_configured_test_command(tmp_path, monkeypatch):
     run_tests = _calls("test", "bash", {"command": command})
     policy.persist_local_allow(run_tests.tool_calls[0])
     (tmp_path / "summary.txt").write_text("旧代号", encoding="utf-8")
+    read = _calls("read-for-edit", "read_file", {"path": "summary.txt"})
     write = _calls(
         "write",
         "edit_file",
         {"path": "summary.txt", "old_string": "旧代号", "new_string": "青禾"},
     )
     provider = _ScriptProvider(
-        [write], [run_tests], [StreamEvent(text="完成"), StreamEvent(done=True)]
+        [read], [write], [run_tests], [StreamEvent(text="完成"), StreamEvent(done=True)]
     )
     monkeypatch.setattr(select, "new_provider", lambda _conf: provider)
     app = ZhiswayApp(
@@ -272,7 +273,7 @@ def test_single_file_and_configured_test_command(tmp_path, monkeypatch):
 
     async def check():
         async with app.run_test(size=(60, 30)) as pilot:
-            await app.submit("写摘要，再运行这个项目的测试")
+            await app.submit("读取并更新摘要，再运行这个项目的测试")
             approval = await _wait_for_approval(app)
             assert approval.name == "edit_file"
             assert (tmp_path / "summary.txt").read_text(encoding="utf-8") == "旧代号"

@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
 _REDACTED = "[redacted]"
 _TOOL_ARGUMENT_FIELDS = {
-    "read_file": ("path",),
+    "read_file": ("path", "offset", "limit"),
     "write_file": ("path", "content"),
     "edit_file": ("path", "old_string", "new_string"),
     "glob": ("path", "pattern"),
@@ -55,6 +55,8 @@ def _log_text(value: str, secrets: tuple[str, ...]) -> str:
 def _log_argument(
     tool: str, field: str, value: object, secrets: tuple[str, ...]
 ) -> str:
+    if field in ("offset", "limit"):
+        return _log_text(str(value), secrets) if type(value) is int else _REDACTED
     if not isinstance(value, str):
         return _REDACTED
     if field == "command":

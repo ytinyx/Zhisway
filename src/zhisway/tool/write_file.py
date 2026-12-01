@@ -2,25 +2,34 @@ import asyncio
 import os
 import stat
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Lock
 
 from . import Result, parse_arguments
+from .file_state_cache import (
+    FileStateCache,
+    FileStateError,
+    FileVersion,
+    require_unchanged,
+)
 
 
 class WriteFileTool:
     category = "write"
 
-    def __init__(self, work_dir: Path) -> None:
+    def __init__(
+        self, work_dir: Path, *, file_state_cache: FileStateCache | None = None
+    ) -> None:
         self._work_dir = work_dir
+        self._file_state_cache = file_state_cache
 
     def name(self) -> str:
         return "write_file"
 
     def description(self) -> str:
-        return "创建或完全覆盖 UTF-8 文本文件，按需创建父目录。"
+        return "创建或完全覆盖 UTF-8 文本文件。覆盖前先用 read_file 读取已有文件。"
 
     def parameters(self) -> dict:
         return {
@@ -33,7 +42,22 @@ class WriteFileTool:
         values = parse_arguments(args)
         path = await asyncio.to_thread(_resolve_target, self._work_dir / values["path"])
         data = values["content"].encode("utf-8")
-        await _write_bytes(path, data)
+        cache = self._file_state_cache
+        lock = cache.write_lock if cache is not None else nullcontext()
+        try:
+            async with lock:
+                check_current = None
+                if cache is not None:
+                    expected = await cache.require_read(path, allow_create=True)
+
+                    def check_current() -> None:
+                        require_unchanged(path, expected)
+
+                version = await _write_bytes(path, data, check_current=check_current)
+                if cache is not None:
+                    cache.record(path, version)
+        except FileStateError as error:
+            return Result(str(error), is_error=True)
         return Result(f"已写入 {values['path']}（{len(data)} 字节）")
 
 
@@ -46,12 +70,12 @@ async def _write_bytes(
     data: bytes,
     *,
     check_current: Callable[[], None] | None = None,
-) -> None:
+) -> FileVersion:
     gate = Lock()
     cancelled = False
     replacing = False
 
-    def write() -> None:
+    def write() -> FileVersion | None:
         nonlocal replacing
         temporary: Path | None = None
         try:
@@ -64,23 +88,27 @@ async def _write_bytes(
             if os.name != "nt":
                 with suppress(FileNotFoundError):
                     os.chmod(temporary, stat.S_IMODE(target.stat().st_mode))
+            version = FileVersion.from_stat(temporary.stat())
             if check_current is not None:
                 check_current()
             with gate:
                 if cancelled:
-                    return
+                    return None
                 replacing = True
             os.replace(temporary, target)
+            return version
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
 
     worker = asyncio.create_task(asyncio.to_thread(write))
     try:
-        await asyncio.shield(worker)
+        version = await asyncio.shield(worker)
     except asyncio.CancelledError:
         with gate:
             cancelled = not replacing
-        await asyncio.shield(worker)
+        version = await asyncio.shield(worker)
         if cancelled:
             raise
+    assert version is not None
+    return version
