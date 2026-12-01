@@ -94,7 +94,7 @@ providers:
 | `protocol` | 按端点支持的接口填，固定用小写 `openai`（Chat Completions）或 `anthropic`（Anthropic Messages）。 |
 | `model` | 填供应商实际接受的模型 ID，例如 `deepseek-flash`。选模界面会同时显示 `name` 和 `model`。 |
 | `api_key` | 填这条配置使用的端点所需的密钥。 |
-| `base_url` | 兼容端点填供应商提供的 API 基础地址。省略时使用该协议的官方默认地址。 |
+| `base_url` | 兼容端点填包含主机的 HTTP 或 HTTPS 绝对地址，可以带端口和代理路径。查询部分和 `?` 分隔符均省略。省略字段或留空时使用该协议的官方默认地址。 |
 
 同一个协议可以配置多条，例如给两个 Chat Completions 模型都填 `protocol: openai`，分别填写各自的 `name`、`model` 和连接信息。
 
@@ -220,7 +220,7 @@ Zhisway 默认注册以下六个工具。你可以直接用自然语言提出任
 
 规则按本机项目规则 `.zhisway/settings.local.yaml`、共享项目规则 `.zhisway/settings.yaml`、用户规则 `~/.zhisway/settings.yaml` 的顺序匹配。第一层命中就采用该层的决定，同层依次检查 `deny`、`ask`、`allow`。例如 `ask` 中的 `Read(notes/review/**)` 会让该目录的读取等待确认。可在配置中用 `default_mode` 设置启动模式。[权限判定与规则加载](docs/superpowers/sprint-05-权限系统/设计.md) · [权限模板](.zhisway/settings.yaml.example)
 
-出现审批菜单时，用方向键和回车选择，或按 `1` 允许本次、`2` 永久允许、`3` 拒绝本次。永久允许会尝试把匹配这次调用的精确规则保存到 `.zhisway/settings.local.yaml`。例如默认模式下，让助手修改一个项目文件再跑测试，未命中已有规则时，编辑和测试命令会各自等待批准。[单文件修改和测试验收](docs/superpowers/sprint-05-权限系统/验收记录.md)
+出现审批菜单时，用方向键和回车选择，或按 `1` 允许本次、`2` 永久允许、`3` 拒绝本次。文件读取、搜索与修改的审批详情显示规范化后的项目目标，分派前复核目标。永久允许会尝试把匹配这次调用的精确规则保存到 `.zhisway/settings.local.yaml`。例如默认模式下，让助手修改一个项目文件再跑测试，未命中已有规则时，编辑和测试命令会各自等待批准。[单文件修改和测试验收](docs/superpowers/sprint-05-权限系统/验收记录.md)
 
 ## 接入 MCP 工具
 
@@ -238,13 +238,13 @@ uv run --locked zhisway
 - 项目服务写在根目录 `.zhisway.yaml`，共用服务写在 `~/.zhisway/config.yaml` 的 `mcp_servers` 中。项目同名项整项覆盖用户项。
 - MCP 工具的完整定义按需发送。模型可以用关键词搜索，或用 `select:mcp__服务名__工具名` 精确加载。选中的工具从下一次模型请求起可用，并在本次运行中保持已加载。实际调用继续按工具权限审批。
 - 本机进程用 `type: stdio`、`command` 和 `args`。远程服务用 `type: http` 和 Streamable HTTP 地址。`env` 与 `headers` 的值支持 `${VAR}`，缺失变量时启动会告警并填空。
-- 服务连接失败或单个工具定义无效时，程序会提示并跳过相应项。已知会话断开时，下一次工具调用会先尝试重连，验证服务身份和工具定义后继续。触发断开的调用保留原错误回执。改配置或更新工具清单时，重启程序。
+- 服务连接失败、单个工具定义无效，或定义含该服务的已知配置凭据时，程序会提示并跳过相应项。已知会话断开时，下一次工具调用会先尝试重连，验证服务身份和工具定义后继续。触发断开的调用保留原错误回执。改配置或更新工具清单时，重启程序。
 
 [MCP 配置字段](docs/superpowers/sprint-06-MCP/设计.md#配置及凭据) · [MCP 服务级权限](docs/superpowers/sprint-06-MCP/设计.md#权限如何决定调用) · [stdio 和 HTTP 验收记录](docs/superpowers/sprint-06-MCP/验收记录.md)
 
 ## 上下文管理
 
-- **长对话自动压缩。** 在模型条目下用 `context_window` 设置窗口大小，单位为 Token。省略或填 `0` 时，Anthropic Messages 默认 200,000，Chat Completions 默认 128,000。估算达到「窗口减 33,000」时触发自动摘要。窗口不大于 33,000 时跳过自动摘要，仍会处理大工具结果。
+- **长对话自动压缩。** 在模型条目下用 `context_window` 设置窗口大小，单位为 Token。省略或填 `0` 时，Anthropic Messages 默认 200,000，Chat Completions 默认 128,000。输入估算包含历史、系统提示、当轮提醒和工具定义，达到「窗口减 33,000」时触发自动摘要。窗口不大于 33,000 时跳过自动摘要，仍会处理大工具结果。
 - **保留近期原文。** 压缩先确定要保留的近期消息，再摘要更早的对话。恢复材料按剩余窗口裁剪，文件快照标注路径和本次读取的起始行，便于按行重读。
 - **主动压缩。** 空闲时输入 `/compact`。成功后界面会显示压缩前后的 Token 估算。按 `Esc` 中途取消会保留压缩前的会话。自动压缩连续失败 3 次后，本次会话暂停自动压缩，仍可尝试手动压缩。
 - **接口报上下文超限。** 对能识别的超限错误，助手会尝试紧急压缩。压缩成功且仍有空间时，当前模型请求最多重试一次。
@@ -300,7 +300,7 @@ Get-Content -LiteralPath $latestLog.FullName -Encoding utf8
 
 例如 `status=failed`、`error_type=auth`、`error_stage=waiting` 表示请求已准备好，但在收到首段正文之前遇到了鉴权失败。其他阶段包括 `prepare`（准备请求时）和 `streaming`（已收到正文后）。[DeepSeek 实测读法](docs/superpowers/sprint-01-终端流式对话/验收记录.md#模型调用日志验收)
 
-底部状态栏的 `↑` 和 `↓` 分别累计界面已收到的输入、输出 Token。取消发生在状态栏收到用量事件之前时，JSONL 仍可能记录 SDK 已收到的计数。压缩界面中的前后 Token 数是历史大小估算。摘要调用的日志写着 `success` 时，模型流已经正常结束，程序还会检查摘要内容和窗口预算。[取消时的用量对照](docs/superpowers/sprint-03-Agent循环/验收记录.md#状态栏与-jsonl-复验)
+底部状态栏的 `↑` 和 `↓` 分别累计界面已收到的输入、输出 Token。取消发生在状态栏收到用量事件之前时，JSONL 仍可能记录 SDK 已收到的计数。压缩界面中的前后 Token 数是主请求输入估算。摘要调用的日志写着 `success` 时，模型流已经正常结束，程序还会检查摘要内容和窗口预算。[取消时的用量对照](docs/superpowers/sprint-03-Agent循环/验收记录.md#状态栏与-jsonl-复验)
 
 ### 查看工具名和参数
 
