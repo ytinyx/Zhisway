@@ -314,7 +314,7 @@ Get-Content -LiteralPath $latestLog.FullName -Encoding utf8 |
     ConvertTo-Json -Depth 6
 ```
 
-新日志中的一项形如 `{"name":"read_file","arguments":{"path":"input.txt"}}`。程序只保留内置工具的指定字段，遮盖已配置的模型密钥、文件正文、编辑内容和 `grep` 正则。命令参数只保留固定的常用测试命令，例如 `python -m unittest -q`，其他命令记为 `[redacted]`。不完整或无效的请求、MCP 等扩展工具的参数为 `null`。旧文件仍保留生成时的名称数组。
+新日志中的一项形如 `{"name":"read_file","arguments":{"path":"input.txt","limit":"50"}}`。程序只保留内置工具的指定字段，遮盖已配置的模型密钥、文件正文、编辑内容和 `grep` 正则。命令参数只保留固定的常用测试命令，例如 `python -m unittest -q`，其他命令记为 `[redacted]`。工具批次不完整、SDK 请求失败或取消、参数超过日志输入上限或无法解析为 JSON 对象，或调用的是 MCP 等扩展工具时，参数记为 `null`。日志记录的是模型提出的调用，工具仍会校验范围，例如 `"limit": 2001` 可记为 `"limit": "2001"`，随后由读取工具拒绝。旧文件仍保留生成时的名称数组。[工具日志字段](docs/superpowers/sprint-02-工具系统/设计.md#当前日志中的工具调用)
 
 实测中，一次 DeepSeek 会话的第 1、3、5 行分别记录读取 `input.txt`、写入 `output.txt` 和运行 `python -m unittest -q`。这些行说明模型请求了什么。确认实际执行时，再核对工具回执、目标文件和命令退出码。[DeepSeek 三工具日志实测](docs/superpowers/sprint-02-工具系统/验收记录.md#deepseek-三工具日志实测)
 
