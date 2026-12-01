@@ -1,3 +1,4 @@
+import sys
 from pathlib import Path
 
 import pytest
@@ -61,6 +62,45 @@ def test_defaults_are_none_and_false(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
+    "endpoint",
+    [
+        "http://127.0.0.1:8080/proxy/v1/",
+        "https://fixture.test/proxy%3Fpath/v1",
+        "http://[::1]:9090/api",
+        "https://模型.test/v1",
+    ],
+)
+def test_config_preserves_absolute_endpoint_paths(tmp_path, endpoint):
+    from zhisway.config import load
+
+    path = write_yaml(tmp_path, {"providers": [provider(base_url=f" {endpoint} ")]})
+    assert load(path).providers[0].base_url == endpoint
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "local-fixture/v1",
+        "ftp://fixture.test/v1",
+        "http:///fixture-v1",
+        "http://[fixture-secret-in-invalid-authority",
+        "https://fixture.test:invalid-port/v1",
+        "https://fixture.test:65536/v1",
+        "https://fixture.test/v1?fixture-route=secret",
+        "https://fixture.test/v1?",
+    ],
+)
+def test_config_rejects_invalid_endpoint_without_echoing_it(tmp_path, endpoint):
+    from zhisway.config import ConfigError, load
+
+    path = write_yaml(tmp_path, {"providers": [provider(base_url=endpoint)]})
+    with pytest.raises(ConfigError, match=r"providers\[0\]\.base_url") as error:
+        load(path)
+    assert endpoint not in str(error.value)
+    assert "fixture-secret-in-invalid-authority" not in str(error.value)
+
+
+@pytest.mark.parametrize(
     ("data", "field"),
     [
         ("scalar", "配置"),
@@ -112,3 +152,27 @@ def test_yaml_error_hides_secret(tmp_path: Path) -> None:
 
     assert "YAML" in str(error.value)
     assert "fake-secret-in-yaml" not in str(error.value)
+
+
+@pytest.mark.parametrize("scalar", ["2026-02-31", "!!timestamp invalid-date"])
+def test_cli_handles_invalid_yaml_scalar_without_traceback(
+    tmp_path, monkeypatch, capsys, scalar
+):
+    from zhisway.cli import main
+
+    path = tmp_path / ".zhisway" / "config.yaml"
+    path.parent.mkdir()
+    path.write_text(
+        f"providers:\n  - name: {scalar}\n    api_key: yaml-fixture-secret\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["zhisway"])
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 1
+    messages = capsys.readouterr()
+    assert messages.out == ""
+    assert "config.yaml" in messages.err and "YAML" in messages.err
+    assert scalar not in messages.err and "yaml-fixture-secret" not in messages.err
+    assert "Traceback" not in messages.err

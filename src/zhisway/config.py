@@ -1,7 +1,9 @@
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, cast
+from urllib.parse import urlsplit
 
+import httpx
 import yaml
 
 ProtocolName = Literal["anthropic", "openai"]
@@ -48,10 +50,11 @@ def load(path: str | Path) -> Config:
 
     try:
         data = yaml.safe_load(source)
-    except yaml.YAMLError as error:
+    except (yaml.YAMLError, ValueError, AttributeError) as error:
+        # PyYAML scalar constructors can fail before attaching a source location.
         mark = getattr(error, "problem_mark", None)
         line = f"第 {mark.line + 1} 行 " if mark is not None else ""
-        raise ConfigError(f"配置文件 {path} 的{line}YAML 格式错误") from None
+        raise ConfigError(f"配置文件 {path} 的{line}YAML 格式或值有误") from None
 
     return _from_dict(data)
 
@@ -79,9 +82,7 @@ def _parse_provider(item: object, index: int) -> ProviderConfig:
     if protocol not in ("anthropic", "openai"):
         raise ConfigError(f"{location}.protocol 只能为 anthropic 或 openai")
 
-    base_url = item.get("base_url")
-    if base_url is not None and not isinstance(base_url, str):
-        raise ConfigError(f"{location}.base_url 必须是字符串")
+    base_url = _base_url(item.get("base_url"), location)
 
     thinking = item.get("thinking", False)
     if not isinstance(thinking, bool):
@@ -96,10 +97,37 @@ def _parse_provider(item: object, index: int) -> ProviderConfig:
         protocol=cast(ProtocolName, protocol),
         api_key=api_key,
         model=model,
-        base_url=(base_url.strip() or None) if base_url is not None else None,
+        base_url=base_url,
         thinking=thinking,
         context_window=context_window,
     )
+
+
+def _base_url(value: object, location: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ConfigError(f"{location}.base_url 必须是字符串")
+    value = value.strip()
+    if not value:
+        return None
+    try:
+        url = httpx.URL(value)
+        # The Chat Completions adapter also parses the original authority.
+        hostname = urlsplit(value).hostname
+        if (
+            hostname
+            and url.is_absolute_url
+            and url.scheme in ("http", "https")
+            and (url.port is None or 0 <= url.port <= 65535)
+        ):
+            # Both SDKs append the request endpoint to the raw path.
+            if b"?" in url.raw_path:
+                raise ConfigError(f"{location}.base_url 须省略 URL 查询串")
+            return value
+    except (httpx.InvalidURL, ValueError):
+        pass
+    raise ConfigError(f"{location}.base_url 必须是包含主机的 HTTP 或 HTTPS 绝对地址")
 
 
 def _required_text(item: dict, key: str, location: str) -> str:
