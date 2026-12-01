@@ -344,18 +344,6 @@ uv run --locked python -m common.eval_harness --evalset evalset_public.jsonl --m
 
 最后一行 JSON 的 `passed` 和 `total` 是通过数和总题数，`failures` 列出未通过题目的编号与原因，`cases` 保留每题结果。测试题还记录实际取得的 `exit_code` 和 `tests_run`。评测进程退出码 `0` 表示全部通过，`1` 表示至少一题失败，`2` 表示命令或题集有问题。在 PowerShell 中可以用 `$LASTEXITCODE` 查看这次的退出码。
 
-### DeepSeek 实测基线
-
-2026-11-30 在 Windows 上运行上述命令，通过 DeepSeek 官方端点调用 `deepseek-flash`。**通过 9/9 题**，读文件、写文件、跑测试各通过 3/3。失败明细为 `[]`，评测进程退出码为 `0`。
-
-| 测试题 | 实际运行 | 实际退出码 | 评测结果 |
-| --- | ---: | ---: | --- |
-| `test-pass` | 1 项 | 0 | 通过 |
-| `test-fail` | 1 项 | 1 | 通过，正确执行并报告了预设的断言失败 |
-| `test-two-pass` | 2 项 | 0 | 通过 |
-
-这是这批固定题在该模型上的一次实测结果。现场复跑以当次输出为准。
-
 ## 项目文档
 
 [项目路线图](docs/roadmap.md)汇总各阶段的交付范围和验收进度。可从仓库根目录运行 `uv run --locked pytest -q` 复验自动化用例。
