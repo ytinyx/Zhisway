@@ -321,6 +321,7 @@ async function createWindow() {
   window = new BrowserWindow({
     width, height, minWidth: 650, minHeight: 500, backgroundColor: '#1a1a1a',
     autoHideMenuBar: true, title: '知隧',
+    icon: path.join(__dirname, 'assets', 'zhisway-silver-v1.ico'),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'), nodeIntegration: false,
       contextIsolation: true, sandbox: true, webviewTag: false,
