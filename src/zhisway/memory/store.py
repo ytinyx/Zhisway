@@ -4,11 +4,13 @@ import os
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 from typing import BinaryIO
 
 import yaml
 
+from ..llm import mask_credentials
 from ..storage import atomic_write_text, try_file_lock
 from .types import (
     INDEX_BYTES,
@@ -69,15 +71,20 @@ def _encode_note(op: Operation, existing: Note | None) -> str:
         f"{key}: {json.dumps(value, ensure_ascii=False)}"
         for key, value in fields.items()
     )
-    return f"---\n{header}\n---\n\n{op.body}\n"
+    content = f"---\n{header}\n---\n\n{op.body}\n"
+    data = content.encode("utf-8")
+    if len(data) > NOTE_BYTES or _header(BytesIO(data)) != fields:
+        raise ValueError("笔记元数据无法完整读回")
+    return content
 
 
 class MemoryStore:
     """One directory of independent Markdown notes with a rebuildable index."""
 
-    def __init__(self, base: Path, scope: str):
+    def __init__(self, base: Path, scope: str, *, secrets: tuple[str, ...] = ()):
         self.root = base.resolve() / ".zhisway" / "memory"
         self.scope = scope
+        self._secrets = secrets
 
     def _path(self, name: str) -> Path:
         path = self.root / name
@@ -135,7 +142,11 @@ class MemoryStore:
         self._path(".")
         files = []
         for path in self.root.glob("*.md"):
-            if NOTE_NAME.fullmatch(path.name):
+            note_id = f"{self.scope}:{path.name}"
+            if (
+                NOTE_NAME.fullmatch(path.name)
+                and mask_credentials(note_id, self._secrets) == note_id
+            ):
                 try:
                     files.append(
                         (-path.stat(follow_symlinks=False).st_mtime_ns, path.name)
@@ -160,7 +171,8 @@ class MemoryStore:
         entries = [
             f"- [{n.title}]({n.filename}) — {n.description}" for n in self.scan()
         ]
-        atomic_write_text(self._path("MEMORY.md"), clip_index("\n".join(entries)))
+        index = mask_credentials("\n".join(entries), self._secrets)
+        atomic_write_text(self._path("MEMORY.md"), clip_index(index))
         self._path(".index-dirty").unlink(missing_ok=True)
 
     def index(self) -> str:

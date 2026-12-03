@@ -600,3 +600,125 @@ def test_default_recall_deadline_includes_scanning_time(tmp_path, monkeypatch):
         assert await asyncio.wait_for(task, 0.5) == ""
 
     asyncio.run(advance_clock())
+
+
+@pytest.mark.parametrize(
+    "alias", ["home", "launch_root", "memory_dir", "missing_memory"]
+)
+def test_home_scope_collision_keeps_only_user_notes(tmp_path, alias):
+    home = tmp_path / "user"
+    home.mkdir()
+    work = home
+    if alias != "home":
+        work = tmp_path / "launch"
+        link, target = work, home
+        if alias == "missing_memory":
+            work.mkdir()
+            link = work / ".zhisway"
+            target = home / ".zhisway"
+            target.mkdir()
+        if alias == "memory_dir":
+            link = work / ".zhisway" / "memory"
+            link.parent.mkdir(parents=True)
+            target = home / ".zhisway" / "memory"
+            target.mkdir(parents=True)
+        if os.name == "nt":
+            import subprocess
+
+            subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True
+            )
+        else:
+            link.symlink_to(target, target_is_directory=True)
+    mgr = MemoryManager(work, user_home=home)
+    assert extract(mgr, [change(kind="user_preference", body="用户正文")]) == {"a"}
+    assert not extract(
+        mgr,
+        [
+            change(kind="user_preference", slug="batch_start"),
+            change(body="项目私有正文"),
+        ],
+    )
+    for reader in (mgr, MemoryManager(tmp_path / "other_project", user_home=home)):
+        assert reader.index_text().count("user_preference_release.md") == 1
+        assert "batch_start" not in reader.index_text()
+        p = ScriptedProvider(
+            {
+                "selected_memories": [
+                    "user:user_preference_release.md",
+                    "user:project_knowledge_release.md",
+                ]
+            }
+        )
+        result = asyncio.run(reader.recall(p, 32_000, "约定"))
+        assert [row["id"] for row in p.requests[0]["candidates"]] == [
+            "user:user_preference_release.md"
+        ]
+        assert "用户正文" in result and "项目私有正文" not in result
+
+
+def test_sensitive_candidate_id_cannot_be_guessed(tmp_path):
+    secret = "fake_sensitive"
+    seed = memory(tmp_path)
+    assert extract(
+        seed,
+        [
+            change(slug=secret, body="仅隐藏候选可见"),
+            change(slug="public", body="公开正文"),
+        ],
+    ) == {"a"}
+    mgr = memory(tmp_path, (secret,))
+    p = ScriptedProvider(
+        {
+            "selected_memories": [
+                "project:project_knowledge_fake_sensitive.md",
+                "project:project_knowledge_public.md",
+            ]
+        }
+    )
+    result = asyncio.run(mgr.recall(p, 32_000, "约定"))
+    assert "公开正文" in result and "仅隐藏候选可见" not in result
+    assert [c["id"] for c in p.requests[0]["candidates"]] == [
+        "project:project_knowledge_public.md"
+    ]
+    # A secret can span the type/slug boundary of a newly proposed filename.
+    assert not extract(memory(tmp_path, ("knowledge_new",)), [change(slug="new")])
+
+
+def test_rebuilt_index_masks_existing_metadata_and_omits_sensitive_filename(tmp_path):
+    secret = "fake_sensitive"
+    seed = memory(tmp_path)
+    assert extract(
+        seed,
+        [
+            change(slug=secret),
+            change(slug="visible", title="标题" + secret, description="说明" + secret),
+        ],
+    ) == {"a"}
+    mgr = memory(tmp_path, (secret,))
+    assert extract(mgr, [change(slug="next")]) == {"a"}
+    raw = (dir_for(tmp_path) / "MEMORY.md").read_text("utf-8")
+    assert secret not in raw
+    assert "标题[redacted]" in raw and "说明[redacted]" in raw
+    assert "project_knowledge_visible.md" in raw and raw.count("](") == 2
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("title", "不能包含\x07响铃"),
+        ("description", "尾部换行\n"),
+        ("description", "x" + "\x01" * 1800 + "y"),
+        ("title", "不能包含\ufffe"),
+    ],
+    ids=["bell", "line-ending", "oversized-escaped-line", "not-yaml"],
+)
+def test_unreadable_metadata_cannot_mark_turn_processed(tmp_path, field, value):
+    mgr = memory(tmp_path)
+    original = change()
+    assert extract(mgr, [original]) == {"a"}
+    root = dir_for(tmp_path)
+    note = root / "project_knowledge_release.md"
+    before = note.read_bytes(), (root / "MEMORY.md").read_bytes()
+    assert not extract(mgr, [change("update", **{field: value})])
+    assert (note.read_bytes(), (root / "MEMORY.md").read_bytes()) == before

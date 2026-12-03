@@ -30,10 +30,19 @@ class MemoryManager:
         user_home: Path | None = None,
         secrets: tuple[str, ...] = (),
     ):
-        self._stores = {
-            "project": MemoryStore(work_dir, "project"),
-            "user": MemoryStore(user_home or Path.home(), "user"),
-        }
+        project = MemoryStore(work_dir, "project", secrets=secrets)
+        user = MemoryStore(user_home or Path.home(), "user", secrets=secrets)
+        shared = project.root == user.root
+        if not shared:
+            try:
+                shared = (
+                    project.root.resolve() == user.root.resolve()
+                    or project.root.samefile(user.root)
+                )
+            except (OSError, RuntimeError):
+                # A new project usually has no memory directory yet.
+                pass
+        self._stores = {"user": user} if shared else {"project": project, "user": user}
         self._secrets = secrets
 
     def _indexes(self) -> dict[str, str]:
@@ -75,6 +84,8 @@ class MemoryManager:
         for item in raw:
             op = Operation.parse(item, self._secrets)
             key = f"{op.scope}:{op.filename}"
+            if op.scope not in self._stores:
+                raise ValueError("此工作区没有独立的项目笔记目录")
             if key in keys or (op.op == "create") == (key in seen):
                 raise ValueError("重复或过期的笔记操作")
             keys.add(key)

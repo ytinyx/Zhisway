@@ -11,6 +11,8 @@ TYPE_SCOPE = {
 }
 SLUG = re.compile(r"[a-z0-9_]{1,64}")
 NOTE_NAME = re.compile(r"(" + "|".join(TYPE_SCOPE) + r")_([a-z0-9_]{1,64})\.md")
+# Plain single-line metadata must survive both JSON quoting and YAML loading.
+INVALID_METADATA = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ufffe\uffff]")
 INDEX_BYTES = 25_000
 INDEX_LINES = 200
 NOTE_BYTES = 65_536
@@ -54,10 +56,10 @@ def checked_text(value: object, limit: int, *, multiline: bool = False) -> str:
         or not value.strip()
         or "\x00" in value
         or len(value.encode("utf-8")) > limit
-        or (not multiline and len(value.splitlines()) != 1)
+        or (not multiline and INVALID_METADATA.search(value))
     ):
         raise ValueError("无效的笔记字段")
-    return value.strip()
+    return value.strip() if multiline else value
 
 
 @dataclass(frozen=True)
@@ -83,14 +85,15 @@ class Operation:
         if set(raw) != fields or not all(isinstance(v, str) for v in raw.values()):
             raise ValueError("无效的笔记字段")
         op, scope, kind, slug = (raw[key] for key in ("op", "scope", "type", "slug"))
+        filename = f"{kind}_{slug}.md"
+        note_id = f"{scope}:{filename}"
         if (
             op not in ("create", "update", "delete")
             or TYPE_SCOPE.get(kind) != scope
             or not SLUG.fullmatch(slug)
-            or mask_credentials(slug, secrets) != slug
+            or mask_credentials(note_id, secrets) != note_id
         ):
             raise ValueError("无效的笔记操作或目标")
-        filename = f"{kind}_{slug}.md"
         if op == "delete":
             return cls(op, scope, kind, filename)
         return cls(

@@ -83,7 +83,7 @@ async def recall_entries(
                 cost = len(_json(summary).encode("utf-8")) + 1
                 if remaining >= cost:
                     payload["candidates"].append(summary)
-                    available[note.id] = note
+                    available[summary["id"]] = note
                     remaining -= cost
             if not available:
                 return ()
