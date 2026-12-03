@@ -10,7 +10,6 @@ const shapes: Record<string, string> = {
   send: 'M12 19V5m-6.5 6.5L12 5l6.5 6.5', close: 'm6 6 12 12M18 6 6 18',
   shield: 'm12 3 8 3v5c0 4.5-3 7.7-8 10-5-2.3-8-5.5-8-10V6zM8.5 12l2.2 2.3 4.7-5',
   code: 'm9 7-5 5 5 5m6-10 5 5-5 5m-4 4 2-18',
-  more: 'M5 12h.1m6.9 0h.1m6.9 0h.1',
   chat: 'M5 5h14v10H9l-4 4z',
   pin: 'm14 3 7 7-3 1-3 4v3l-4-4-5 5-1-1 5-5-4-4h3l4-3z',
   edit: 'm14 6 4 4M4 16 16 4a2 2 0 0 1 4 4L8 20H4z',
@@ -22,6 +21,11 @@ const shapes: Record<string, string> = {
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65"
        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
     <rect v-if="name === 'stop'" x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none" />
+    <g v-else-if="name === 'more'" fill="currentColor" stroke="none">
+      <circle cx="5" cy="12" r="1.7" />
+      <circle cx="12" cy="12" r="1.7" />
+      <circle cx="19" cy="12" r="1.7" />
+    </g>
     <path v-else :d="shapes[name]" />
   </svg>
 </template>

@@ -48,8 +48,15 @@ function showActivePlaceholder(id: string) {
     && !query.value.trim()
 }
 
+const relativeTime = new Intl.RelativeTimeFormat('zh-CN', { numeric: 'auto' })
+
 function activityLabel(row: SessionRow) {
-  return row.modified_at ? new Date(row.modified_at * 1000).toLocaleString('zh-CN') : ''
+  if (!row.modified_at) return ''
+  const elapsed = Math.max(0, Math.floor(Date.now() / 1000 - row.modified_at))
+  if (elapsed < 60) return '刚刚'
+  if (elapsed < 3600) return relativeTime.format(-Math.floor(elapsed / 60), 'minute')
+  if (elapsed < 86400) return relativeTime.format(-Math.floor(elapsed / 3600), 'hour')
+  return relativeTime.format(-Math.floor(elapsed / 86400), 'day')
 }
 
 function dismiss(restoreFocus = false) {
@@ -74,8 +81,11 @@ async function openOverlay(next: SidebarOverlay) {
   const sidebar = next.anchor.closest('.workspace-sidebar')?.getBoundingClientRect()
   const box = flyout.value.getBoundingClientRect()
   const menu = next.kind === 'menu'
-  const x = menu ? anchor.right - box.width : (sidebar?.right ?? anchor.right) + 9
-  const y = menu ? anchor.bottom + 6 : anchor.top - 3
+  const beside = (sidebar?.right ?? anchor.right) + 12
+  const fitsBeside = beside + box.width <= innerWidth - 10
+  const x = fitsBeside ? beside : anchor.right - box.width
+  const rowTop = next.anchor.closest('.workspace-row')?.getBoundingClientRect().top ?? anchor.top
+  const y = fitsBeside ? rowTop : anchor.bottom + 7
   position.value = {
     left: Math.max(8, Math.min(x, innerWidth - box.width - 8)) + 'px',
     top: Math.max(8, Math.min(y, innerHeight - box.height - 8)) + 'px',
@@ -211,10 +221,12 @@ onBeforeUnmount(() => {
                 @keydown.esc="closePreviewOnEscape">
           <Icon name="folder" /><span>{{ item.label }}</span><Icon v-if="item.pinned" class="workspace-pin" name="pin" />
         </button>
-        <button type="button" class="icon-button workspace-more" :aria-label="'工作区操作：' + item.label"
-                aria-haspopup="menu" :aria-expanded="overlay?.kind === 'menu' && overlay.workspace.id === item.id"
-                @click="toggleMenu($event, item)"><Icon name="more" /></button>
-        <button type="button" class="icon-button" :aria-label="'在' + item.label + '新建会话'" title="新建会话" @click="select(item.id)"><Icon name="compose" /></button>
+        <div class="workspace-actions">
+          <button type="button" class="icon-button workspace-more" :aria-label="'工作区操作：' + item.label"
+                  aria-haspopup="menu" :aria-expanded="overlay?.kind === 'menu' && overlay.workspace.id === item.id"
+                  @click="toggleMenu($event, item)"><Icon name="more" /></button>
+          <button type="button" class="icon-button" :aria-label="'在' + item.label + '新建会话'" title="新建会话" @click="select(item.id)"><Icon name="compose" /></button>
+        </div>
       </div>
       <ul>
         <li v-for="row in visibleSessions(item.id)" :key="row.session_id">
@@ -242,18 +254,22 @@ onBeforeUnmount(() => {
         <strong>{{ overlay.session?.title ?? overlay.workspace.label }}</strong>
       </div>
       <template v-if="overlay.session">
-        <div class="sidebar-preview-meta"><span>{{ overlay.workspace.label }}</span><span>{{ activityLabel(overlay.session) }}</span></div>
+        <div class="sidebar-preview-meta">
+          <span class="sidebar-preview-workspace"><Icon name="folder" /><span>{{ overlay.workspace.label }}</span></span>
+          <span>{{ activityLabel(overlay.session) }}</span>
+        </div>
         <div v-if="overlay.session.model" class="sidebar-preview-model">{{ overlay.session.model }}</div>
       </template>
       <template v-else>
-        <div class="sidebar-preview-count">{{ rows[overlay.workspace.id]?.length ?? 0 }} 个会话</div>
-        <div class="sidebar-preview-path">{{ overlay.workspace.path }}</div>
+        <div class="sidebar-preview-count"><Icon name="chat" />{{ rows[overlay.workspace.id]?.length ?? 0 }} 个会话</div>
+        <div class="sidebar-preview-path"><Icon name="folder-open" /><span>{{ overlay.workspace.path }}</span></div>
       </template>
     </template>
     <template v-else>
       <button type="button" role="menuitem" tabindex="-1" @click="select(overlay.workspace.id)"><Icon name="compose" />新建会话</button>
       <button type="button" role="menuitem" tabindex="-1" @click="pin(overlay.workspace)"><Icon name="pin" />{{ overlay.workspace.pinned ? '取消置顶' : '置顶工作区' }}</button>
       <button type="button" role="menuitem" tabindex="-1" @click="edit(overlay.workspace)"><Icon name="edit" />编辑工作区</button>
+      <div class="sidebar-menu-separator" role="separator" />
       <button type="button" role="menuitem" tabindex="-1" @click="openFolder(overlay.workspace)"><Icon name="folder-open" />在资源管理器中打开</button>
     </template>
   </div>

@@ -683,6 +683,10 @@ test('Windows Electron previews sidebar entries and keeps workspace actions sepa
 
     const project = button(page, '侧栏样例')
     const preview = page.locator('[data-sidebar-overlay="preview"]')
+    await page.mouse.move(600, 70)
+    const idleProject = await project.boundingBox()
+    const workspaceRow = await page.locator('.workspace-row').boundingBox()
+    assert.ok(workspaceRow.width - idleProject.width < 8, 'idle workspace titles can use the whole row')
     await project.hover()
     await preview.waitFor({ timeout: 3000 })
     assert.equal(await preview.getAttribute('role'), 'tooltip')
@@ -702,6 +706,10 @@ test('Windows Electron previews sidebar entries and keeps workspace actions sepa
     const menu = page.getByRole('menu')
     await menu.waitFor()
     await preview.waitFor({ state: 'hidden' })
+    const menuBounds = await menu.boundingBox()
+    const sidebarBounds = await page.locator('.workspace-sidebar').boundingBox()
+    assert.ok(menuBounds.x >= sidebarBounds.x + sidebarBounds.width - 0.5,
+      'workspace actions open beside the sidebar and leave its rows visible')
     assert.equal(await session.count(), 1, 'opening workspace actions does not leave the session')
     for (const name of ['置顶工作区', '编辑工作区', '在资源管理器中打开', '新建会话']) {
       assert.equal(await menu.getByRole('menuitem', { name, exact: true }).count(), 1)
