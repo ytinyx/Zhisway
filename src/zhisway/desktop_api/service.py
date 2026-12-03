@@ -30,6 +30,7 @@ from ..worktree.session import Selection
 from .model_providers import ModelProviders
 from .run_changes import ObservedWrite
 from .runs import Approval, Run, TextRedactor
+from .workspace_files import InvalidFileDirectory, list_workspace_files
 
 
 @dataclass
@@ -199,6 +200,23 @@ class DesktopService:
             provider.api_key for provider in workspace.providers
         )
         return self.workspace_info(workspace_id)
+
+    async def workspace_files(self, wid: str, directory: str) -> dict:
+        workspace = self.workspace(wid)
+        try:
+            return await asyncio.to_thread(
+                list_workspace_files, workspace.root, directory, self.secrets(wid)
+            )
+        except (InvalidFileDirectory, RuntimeError):
+            raise RequestError(400, "file_directory", "无法浏览此目录。") from None
+        except (FileNotFoundError, NotADirectoryError):
+            raise RequestError(
+                404, "file_directory_missing", "目录不存在或已移除。"
+            ) from None
+        except OSError:
+            raise RequestError(
+                403, "file_directory_unavailable", "无法读取此目录。"
+            ) from None
 
     async def sessions(self, wid: str, *, archived: bool = False) -> list[dict]:
         workspace = self.workspace(wid)

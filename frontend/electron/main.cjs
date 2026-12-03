@@ -263,6 +263,10 @@ function handlers() {
   handle('setDefaultModel', (providerId, model) => workspaceOperation(() =>
     backend.request('/model-providers/default', { provider_id: identifier(providerId), model }, 'PUT')))
   handle('getWorkspace', id => backend.request(ws(id)))
+  handle('listWorkspaceFiles', (wid, directory = '') => {
+    if (typeof directory !== 'string') throw Error('Invalid directory')
+    return backend.request(ws(wid) + '/files?' + new URLSearchParams({ directory }))
+  })
   handle('pickWorkspaceDirectory', pickWorkspaceDirectory)
   handle('replaceWorkspaceDirectory', (id, token) => workspaceOperation(() => replaceWorkspaceDirectory(id, token)))
   handle('openWorkspaceFolder', async id => {

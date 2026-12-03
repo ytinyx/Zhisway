@@ -1,5 +1,11 @@
 export type PermissionMode = 'default' | 'acceptEdits' | 'plan' | 'bypassPermissions'
 
+export interface WorkspaceFileEntry {
+  name: string
+  path: string
+  directory: boolean
+}
+
 export interface Workspace {
   id: string
   path: string
@@ -206,6 +212,7 @@ interface Bridge {
   removeModelProvider(id: string): Response<ModelProviderCatalog>
   setDefaultModel(providerId: string, model: string): Response<ModelProviderCatalog>
   getWorkspace(wid: string): Response<Workspace>
+  listWorkspaceFiles(wid: string, directory: string): Response<{ entries: WorkspaceFileEntry[]; truncated: boolean }>
   pickWorkspace(): Response<Workspace | null>
   pickWorkspaceDirectory(wid: string): Response<WorkspaceDirectoryChoice | null>
   replaceWorkspaceDirectory(wid: string, token: string): Response<Workspace>

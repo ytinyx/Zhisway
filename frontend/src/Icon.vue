@@ -2,6 +2,8 @@
 defineProps<{ name: string }>()
 const shapes: Record<string, string> = {
   sidebar: 'M3 5h18v14H3zM9 5v14',
+  'right-sidebar': 'M3 5h18v14H3zM15 5v14',
+  plus: 'M5 12h14m-7-7v14',
   folder: 'M3 7h7l2 3h9v9H3z',
   'folder-add': 'M13 6h-2L9 4H4a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h15a1 1 0 0 0 1-1v-7M18 4v6m-3-3h6',
   doc: 'M5 3h9l5 5v13H5zM14 3v6h5M8 13h8m-8 4h6',

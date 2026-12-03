@@ -1,24 +1,68 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, nextTick, watch } from 'vue'
 import DiffView from './DiffView.vue'
 import Icon from './Icon.vue'
 import PaneResizeHandle from './PaneResizeHandle.vue'
 import RunChangesPane from './RunChangesPane.vue'
-import type { Approval, FileChange } from './protocol'
+import WorkspaceFilesPane from './WorkspaceFilesPane.vue'
+import { workspaceTabLabels, type WorkspaceTab } from './workspaceTabs'
+import type { Approval, FileChange, Workspace } from './protocol'
 import type { FileDiff } from './fileDiff'
 import type { resolvePaneWidths } from './paneWidths'
 
 const props = defineProps<{
-  approval?: Approval; decision?: string; overlay: boolean; tab: 'request' | 'changes'
+  approval?: Approval; decision?: string; overlay: boolean
+  workspace: Workspace; tabs: WorkspaceTab[]; selected: string
   changes: FileChange[]; incomplete: boolean; available: boolean
   diff?: FileDiff | null; active: boolean; busy: boolean
   widthRange: ReturnType<typeof resolvePaneWidths>['review']
 }>()
 const emit = defineEmits<{
-  close: []; tab: [tab: 'request' | 'changes']; returnApproval: []; always: []
+  close: []; selectTab: [id: string]; newTab: []; closeTab: [id: string]
+  launchTab: [id: string, kind: 'files' | 'changes']; returnApproval: []; always: []
   resize: [width: number]; saveWidth: []; resetWidth: []
 }>()
 const wide = computed(() => props.widthRange.width > props.widthRange.defaultWidth)
+const launchOptions = [
+  { kind: 'files', name: '文件', icon: 'folder' },
+  { kind: 'changes', name: '变更', icon: 'doc-add' },
+] as const
+
+watch(() => props.selected, async id => {
+  await nextTick()
+  document.getElementById(id)?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+})
+
+async function focusSelected() {
+  await nextTick()
+  document.getElementById(props.selected)?.focus()
+}
+
+function selectWithKeyboard(event: KeyboardEvent, id: string) {
+  const index = props.tabs.findIndex(tab => tab.id === id)
+  const count = props.tabs.length
+  if (event.key === 'Delete') {
+    event.preventDefault()
+    dismissTab(id)
+    return
+  }
+  if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+  event.preventDefault()
+  const next = event.key === 'Home' ? 0 : event.key === 'End' ? count - 1
+    : (index + count + (event.key === 'ArrowLeft' ? -1 : 1)) % count
+  emit('selectTab', props.tabs[next].id)
+  void focusSelected()
+}
+
+function dismissTab(id: string) {
+  emit('closeTab', id)
+  void focusSelected()
+}
+
+function newTab() {
+  emit('newTab')
+  void focusSelected()
+}
 
 function toggleWidth() {
   if (wide.value) emit('resetWidth')
@@ -48,44 +92,68 @@ const status = computed(() => {
     <PaneResizeHandle class="review-divider" label="调整审阅栏宽度" orientation="vertical" :direction="-1"
                       controls="review-pane" :value="widthRange.width" :min="widthRange.min" :max="widthRange.max"
                       @resize="emit('resize', $event)" @commit="emit('saveWidth')" @reset="emit('resetWidth')" />
-    <header class="review-tabs">
-      <button v-if="approval" type="button" :aria-pressed="tab === 'request'" @click="emit('tab', 'request')">当前请求</button>
-      <button type="button" :aria-pressed="tab === 'changes'" @click="emit('tab', 'changes')">本轮变更 <small>{{ changes.length }}</small></button>
+    <header class="workspace-tabs-bar">
+      <div class="workspace-tab-list" role="tablist" aria-label="右侧标签页">
+        <div v-for="tab in tabs" :key="tab.id" class="workspace-tab" role="presentation" :class="{ current: selected === tab.id }">
+          <button :id="tab.id" class="workspace-tab-trigger" type="button" role="tab"
+                  :tabindex="selected === tab.id ? 0 : -1" :aria-selected="selected === tab.id"
+                  :aria-controls="tab.id + '-panel'" :aria-label="workspaceTabLabels[tab.kind]"
+                  @click="emit('selectTab', tab.id)" @keydown="selectWithKeyboard($event, tab.id)">
+            <Icon :name="tab.kind === 'files' ? 'folder' : tab.kind === 'home' ? 'plus' : 'doc-add'" />
+            <span>{{ workspaceTabLabels[tab.kind] }}</span>
+            <small v-if="tab.kind === 'changes' && changes.length">{{ changes.length }}</small>
+          </button>
+          <button class="workspace-tab-close" type="button" :tabindex="selected === tab.id ? 0 : -1"
+                  :aria-label="'关闭' + (tab.kind === 'home' ? '新标签页' : workspaceTabLabels[tab.kind] + '标签页')"
+                  @click="dismissTab(tab.id)"><Icon name="close" /></button>
+        </div>
+      </div>
+      <button type="button" class="icon-button" aria-label="新建右侧标签页" title="新建标签页" @click="newTab"><Icon name="plus" /></button>
       <button v-if="!overlay" type="button" class="icon-button review-resize" :aria-pressed="wide" :aria-label="wide ? '还原审阅栏宽度' : '加宽审阅栏'"
               :disabled="!wide && widthRange.max === widthRange.defaultWidth" @click="toggleWidth">↔</button>
       <button type="button" class="icon-button review-close" aria-label="关闭审阅栏" title="关闭审阅栏" @click="emit('close')"><Icon name="close" /></button>
     </header>
-    <RunChangesPane v-if="tab === 'changes' || !approval" v-bind="{ changes, incomplete, available }" />
-    <div v-else :key="approval.id" class="review-body request-review">
-      <header class="review-file">
-        <Icon :name="path ? 'doc' : 'code'" />
-        <h2 :title="path || approval.name">{{ path || approval.name }}</h2>
-        <span v-if="diff && !writing && !diff.alignmentLimited" class="line-counts"><i class="added">+{{ diff.added }}</i><i class="removed">−{{ diff.removed }}</i></span>
-      </header>
-      <p v-if="diff" class="review-note">{{ writing ? '拟写入内容' : '拟替换片段 · 行号相对于片段' }}<template v-if="diff.alignmentLimited"> · 大片段按写前、写后顺序展示</template></p>
-      <DiffView v-if="rows.length" :rows="rows" :label="writing ? '拟写入内容' : '拟替换片段差异'" />
-      <div v-else class="review-placeholder">
-        <pre v-if="command" class="request-command">{{ command }}</pre>
-        <p v-if="command && approval.operation_dir" class="why">运行目录 {{ approval.operation_dir }}</p>
-        <p v-if="diff" class="why">{{ writing ? '拟写入空文件。' : '片段为空。' }}</p>
-        <pre v-if="!command && !diff" class="request-command">{{ JSON.stringify(approval.args, null, 2) }}</pre>
+    <section v-for="tab in tabs" v-show="tab.id === selected" :id="tab.id + '-panel'" :key="tab.id"
+             class="workspace-tab-content" role="tabpanel" :aria-labelledby="tab.id">
+      <div v-if="tab.kind === 'home'" class="workspace-tab-launcher">
+        <button v-for="option in launchOptions" :key="option.kind" type="button" @click="emit('launchTab', tab.id, option.kind); focusSelected()">
+          <Icon :name="option.icon" /><span>{{ option.name }}</span>
+        </button>
       </div>
-      <footer class="review-footer">
-        <span class="review-status" :class="{ pending: !decision }"><i v-if="!decision" class="amber-dot" />{{ status }}</span>
-        <details class="arguments request-details">
-          <summary>请求详情</summary>
-          <div class="request-details-body">
-            <p v-if="reason" class="why">{{ reason }}</p>
-            <p v-if="approval.operation_dir && !command" class="why">运行目录 {{ approval.operation_dir }}</p>
-            <p><code>{{ approval.name }}</code></p>
-            <template v-if="approval.allow_rule">
-              <p>授权范围 <code>{{ approval.allow_rule }}</code></p>
-              <button v-if="active" type="button" class="flat" :disabled="busy" @click="emit('always')">始终允许此规则</button>
-            </template>
-          </div>
-        </details>
-        <button v-if="active && overlay" type="button" class="flat return-approval" @click="emit('returnApproval')">返回审批</button>
-      </footer>
-    </div>
+      <WorkspaceFilesPane v-else-if="tab.kind === 'files'" :workspace="workspace" />
+      <RunChangesPane v-else-if="tab.kind === 'changes'" v-bind="{ changes, incomplete, available }" />
+      <div v-else-if="approval" :key="approval.id" class="review-body request-review">
+        <header class="review-file">
+          <Icon :name="path ? 'doc' : 'code'" />
+          <h2 :title="path || approval.name">{{ path || approval.name }}</h2>
+          <span v-if="diff && !writing && !diff.alignmentLimited" class="line-counts"><i class="added">+{{ diff.added }}</i><i class="removed">−{{ diff.removed }}</i></span>
+        </header>
+        <p v-if="diff" class="review-note">{{ writing ? '拟写入内容' : '拟替换片段 · 行号相对于片段' }}<template v-if="diff.alignmentLimited"> · 大片段按写前、写后顺序展示</template></p>
+        <DiffView v-if="rows.length" :rows="rows" :label="writing ? '拟写入内容' : '拟替换片段差异'" />
+        <div v-else class="review-placeholder">
+          <pre v-if="command" class="request-command">{{ command }}</pre>
+          <p v-if="command && approval.operation_dir" class="why">运行目录 {{ approval.operation_dir }}</p>
+          <p v-if="diff" class="why">{{ writing ? '拟写入空文件。' : '片段为空。' }}</p>
+          <pre v-if="!command && !diff" class="request-command">{{ JSON.stringify(approval.args, null, 2) }}</pre>
+        </div>
+        <footer class="review-footer">
+          <span class="review-status" :class="{ pending: !decision }"><i v-if="!decision" class="amber-dot" />{{ status }}</span>
+          <details class="arguments request-details">
+            <summary>请求详情</summary>
+            <div class="request-details-body">
+              <p v-if="reason" class="why">{{ reason }}</p>
+              <p v-if="approval.operation_dir && !command" class="why">运行目录 {{ approval.operation_dir }}</p>
+              <p><code>{{ approval.name }}</code></p>
+              <template v-if="approval.allow_rule">
+                <p>授权范围 <code>{{ approval.allow_rule }}</code></p>
+                <button v-if="active" type="button" class="flat" :disabled="busy" @click="emit('always')">始终允许此规则</button>
+              </template>
+            </div>
+          </details>
+          <button v-if="active && overlay" type="button" class="flat return-approval" @click="emit('returnApproval')">返回审批</button>
+        </footer>
+      </div>
+      <p v-else class="review-note">该审批请求已不可用。</p>
+    </section>
   </aside>
 </template>

@@ -162,6 +162,10 @@ def create_app(token: str, *, profile_dir: Path | None = None) -> FastAPI:
     async def read_workspace(wid: str):
         return service.workspace_info(wid)
 
+    @app.get(workspace + "/files")
+    async def files(wid: str, directory: Annotated[str, Query(max_length=4096)] = ""):
+        return await service.workspace_files(wid, directory)
+
     @app.get(workspace + "/sessions")
     async def sessions(wid: str, archived: bool = False):
         return await service.sessions(wid, archived=archived)

@@ -235,32 +235,6 @@ test('Windows Electron configures and uses custom model providers', {
   }
 })
 
-test('Windows Electron selects, streams, audits, approves, stops, and resumes the same JSONL', {
-  timeout: 110000, skip: process.platform !== 'win32',
-}, async () => {
-  const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'zhisway-s15-'))
-  const profile = path.join(temp, 'profile')
-  const workspace = path.join(temp, '一个', '青禾项目')
-  const missingConfig = path.join(temp, '另一个', '青禾项目')
-  const model = await modelFixture()
-  let app, page
-  try {
-    await fixtureWorkspace(workspace, model.port, 2)
-    await fixtureWorkspace(missingConfig, model.port, 0)
-    const first = await pilot(profile)
-    app = first.app
-    page = first.page
-    await pick(app, page, workspace, true)
-    assert.equal(await page.locator('.active-heading').count(), 0)
-    await pick(app, page, workspace)
-    await page.getByRole('heading', { name: '知你所想 隧你所托' }).waitFor()
-    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1360, 820))
-    if (process.env.ZHISWAY_DESKTOP_SCREENSHOTS) await page.screenshot({ path: path.join(process.env.ZHISWAY_DESKTOP_SCREENSHOTS, '新会话实机.png') })
-    assert.equal(await page.locator('.workspace-sidebar').evaluate(node => node.getBoundingClientRect().width), 220)
-    assert.equal(await page.locator('.hero-mark').evaluate(node => node.naturalWidth), 1254)
-
-    const typed = page.getByRole('textbox', { name: '输入消息' })
-    await button(page, '读一份文件').click()
 test('Windows Electron applies the four composer permission modes to the next run', {
   timeout: 35000, skip: process.platform !== 'win32',
 }, async () => {
@@ -371,6 +345,33 @@ test('Windows Electron applies the four composer permission modes to the next ru
     await fs.rm(temp, { recursive: true, force: true, maxRetries: 4, retryDelay: 250 })
   }
 })
+
+test('Windows Electron selects, streams, audits, approves, stops, and resumes the same JSONL', {
+  timeout: 110000, skip: process.platform !== 'win32',
+}, async () => {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'zhisway-s15-'))
+  const profile = path.join(temp, 'profile')
+  const workspace = path.join(temp, '一个', '青禾项目')
+  const missingConfig = path.join(temp, '另一个', '青禾项目')
+  const model = await modelFixture()
+  let app, page
+  try {
+    await fixtureWorkspace(workspace, model.port, 2)
+    await fixtureWorkspace(missingConfig, model.port, 0)
+    const first = await pilot(profile)
+    app = first.app
+    page = first.page
+    await pick(app, page, workspace, true)
+    assert.equal(await page.locator('.active-heading').count(), 0)
+    await pick(app, page, workspace)
+    await page.getByRole('heading', { name: '知你所想 隧你所托' }).waitFor()
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1360, 820))
+    if (process.env.ZHISWAY_DESKTOP_SCREENSHOTS) await page.screenshot({ path: path.join(process.env.ZHISWAY_DESKTOP_SCREENSHOTS, '新会话实机.png') })
+    assert.equal(await page.locator('.workspace-sidebar').evaluate(node => node.getBoundingClientRect().width), 220)
+    assert.equal(await page.locator('.hero-mark').evaluate(node => node.naturalWidth), 1254)
+
+    const typed = page.getByRole('textbox', { name: '输入消息' })
+    await button(page, '读一份文件').click()
 
     await (await openModelChooser(page)).selectOption('1')
     await button(page, '模型设置').click()
@@ -1560,6 +1561,105 @@ test('startup recovers after unavailable Python and rejects another window', {
     const closed = app.waitForEvent('close')
     await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close())
     await closed
+  } finally {
+    if (app) await app.evaluate(({ app }) => app.exit(0)).catch(() => {})
+    await fs.rm(temp, { recursive: true, force: true, maxRetries: 4, retryDelay: 250 })
+  }
+})
+
+test('Windows Electron keeps workspace files and changes in separate closable tabs', {
+  skip: process.platform !== 'win32', timeout: 35000,
+}, async () => {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'zhisway-workspace-tabs-'))
+  const workspace = path.join(temp, '右栏测试工作区')
+  const nextWorkspace = path.join(temp, '另一个右栏工作区')
+  const directory = '试验 文档'
+  const nestedFile = 'nested workspace note.md'
+  let app
+  try {
+    await fs.mkdir(path.join(workspace, directory), { recursive: true })
+    await fs.writeFile(path.join(workspace, 'workspace-note.md'), 'Root workspace fixture')
+    await fs.writeFile(path.join(workspace, directory, nestedFile), 'Nested workspace fixture')
+    await fs.mkdir(nextWorkspace)
+    await fs.writeFile(path.join(nextWorkspace, 'next-project.md'), 'Second workspace fixture')
+    const opened = await pilot(path.join(temp, 'profile'))
+    app = opened.app
+    const page = opened.page
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1400, 780))
+    await pick(app, page, workspace)
+    await page.locator('.active-heading').filter({ hasText: path.basename(workspace) }).waitFor()
+
+    await button(page, '打开右侧栏').click()
+    const tabs = page.getByRole('tablist', { name: '右侧标签页' })
+    const tab = name => tabs.getByRole('tab', { name, exact: true })
+    const newTab = button(page, '新建右侧标签页')
+    const files = page.getByRole('region', { name: '工作区文件' })
+    const rootFile = files.getByText('workspace-note.md', { exact: true })
+    const insideFile = files.getByText(nestedFile, { exact: true })
+    const emptyChanges = page.getByText('本轮暂无已确认的文件变更。', { exact: true })
+    await tab('新标签页').waitFor()
+    await button(page, '文件').click()
+    await tab('文件').waitFor()
+    await rootFile.waitFor()
+    await button(files, directory).click()
+    await insideFile.waitFor()
+
+    await newTab.click()
+    await button(page, '文件').click()
+    const firstFiles = tab('文件').nth(0)
+    const secondFiles = tab('文件').nth(1)
+    await secondFiles.waitFor()
+    await rootFile.waitFor()
+    assert.equal(await insideFile.isVisible(), false)
+
+    await secondFiles.press('ArrowLeft')
+    await insideFile.waitFor()
+    assert.equal(await firstFiles.getAttribute('aria-selected'), 'true')
+    assert.equal(await firstFiles.evaluate(node => node === document.activeElement), true)
+    await firstFiles.press('ArrowRight')
+    await rootFile.waitFor()
+    assert.equal(await secondFiles.getAttribute('aria-selected'), 'true')
+
+    await secondFiles.press('Delete')
+    await secondFiles.waitFor({ state: 'detached' })
+    await insideFile.waitFor()
+
+    await newTab.click()
+    await button(page, '变更').click()
+    await tab('变更').waitFor()
+    await emptyChanges.waitFor()
+    assert.equal(await tabs.getByRole('tab').count(), 2)
+    assert.equal(await tab('变更').getAttribute('aria-selected'), 'true')
+    assert.equal(await files.isVisible(), false)
+
+    await tab('文件').click()
+    assert.equal(await tab('文件').getAttribute('aria-selected'), 'true')
+    await insideFile.waitFor()
+    assert.equal(await emptyChanges.isVisible(), false)
+
+    await pick(app, page, nextWorkspace)
+    await page.locator('.active-heading').filter({ hasText: path.basename(nextWorkspace) }).waitFor()
+    await files.getByText('next-project.md', { exact: true }).waitFor()
+    assert.equal(await insideFile.isVisible(), false)
+
+    await button(page, '本轮变更').click()
+    await emptyChanges.waitFor()
+    assert.equal(await tab('变更').count(), 1)
+    assert.equal(await tab('变更').getAttribute('aria-selected'), 'true')
+    await button(page, '关闭文件标签页').click()
+    assert.equal(await tab('文件').count(), 0)
+    assert.equal(await tab('变更').getAttribute('aria-selected'), 'true')
+    await emptyChanges.waitFor()
+
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(720, 660))
+    await page.locator('.review.overlay').waitFor()
+    await button(page, '展开工作区侧栏').click()
+    await page.locator('.workspace-sidebar.drawer').waitFor()
+    await tabs.waitFor({ state: 'hidden' })
+    await button(page, '打开右侧栏').click()
+    await tabs.waitFor()
+    await page.locator('.workspace-sidebar.drawer').waitFor({ state: 'hidden' })
+    assert.equal(await tab('变更').getAttribute('aria-selected'), 'true')
   } finally {
     if (app) await app.evaluate(({ app }) => app.exit(0)).catch(() => {})
     await fs.rm(temp, { recursive: true, force: true, maxRetries: 4, retryDelay: 250 })

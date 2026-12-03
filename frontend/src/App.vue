@@ -14,6 +14,8 @@ import { useWorkspacePresentation } from './workspacePresentation'
 import { usePaneSize } from './paneSizePreference'
 import { resolvePaneWidths } from './paneWidths'
 import { useDesktop } from './useDesktop'
+import { useWorkspaceTabs } from './workspaceTabs'
+import type { WorkspaceTabKind } from './workspaceTabs'
 import { proposedDiff } from './fileDiff'
 import { timeline } from './timeline'
 import type { Decision, EditWorkspace } from './protocol'
@@ -40,7 +42,9 @@ const settingsOpen = ref(false)
 let settingsOpener: HTMLButtonElement | undefined
 const follow = ref(true)
 const reviewId = ref('')
-const reviewTab = ref<'request' | 'changes' | null>(null)
+const panel = useWorkspaceTabs()
+const { tabs: rightTabs, selected: activeRightTab, visible: rightOpen } = panel
+const reviewTab = computed(() => rightTabs.value.find(tab => tab.id === activeRightTab.value)?.kind)
 const { size: sidebarWidth, save: saveSidebarWidth } = usePaneSize('sidebar-width')
 const { size: reviewWidth, save: saveReviewWidth, reset: resetReviewWidth } = usePaneSize('review-width')
 const { size: chatWidth, save: saveChatWidth, reset: resetChatWidth } = usePaneSize('chat-content-width')
@@ -55,7 +59,7 @@ const fittedReviewWidth = ref<number>()
 const paneWidths = computed(() => resolvePaneWidths({
   viewport: width.value,
   sidebarVisible: sidebar.value,
-  reviewVisible: !!reviewTab.value,
+  reviewVisible: rightOpen.value,
   sidebarWidth: sidebarWidth.value,
   reviewWidth: fittedReviewWidth.value ?? reviewWidth.value,
 }))
@@ -85,7 +89,7 @@ const overlay = computed(() => paneWidths.value.overlay)
 const chatSizing = computed(() => {
   const panes = paneWidths.value
   const side = sidebar.value && !panes.narrow ? panes.sidebar.width : 0
-  const review = reviewTab.value && !panes.overlay ? panes.review.width : 0
+  const review = rightOpen.value && !panes.overlay ? panes.review.width : 0
   const max = Math.max(0, Math.floor(width.value - side - review - 48))
   const min = Math.min(280, max)
   return { min, max, width: Math.min(max, Math.max(min, chatWidth.value ?? 820)) }
@@ -111,7 +115,7 @@ function resize() {
 function applySidebarWidth(value?: number) {
   const previousReview = paneWidths.value.review.width
   sidebarWidth.value = value
-  if (reviewTab.value && !overlay.value && paneWidths.value.review.width > previousReview) {
+  if (rightOpen.value && !overlay.value && paneWidths.value.review.width > previousReview) {
     // Keep the opposite edge where it was after fitting the window. A window resize can use its saved size again.
     fittedReviewWidth.value = previousReview
   }
@@ -145,21 +149,36 @@ const editWorkspace: EditWorkspace = async (workspace, name, token) => {
   }
   return result
 }
-async function openReview(tab: 'request' | 'changes', event: MouseEvent) {
+async function openReview(event: MouseEvent, tab?: WorkspaceTabKind) {
   reviewTrigger = event.currentTarget as HTMLElement
   followDecision = ''
-  reviewTab.value = tab
+  if (tab === 'request' && !rightTabs.value.some(item => item.kind === 'changes')) panel.add('changes')
+  if (tab) panel.open(tab)
+  else panel.reveal()
   if (narrow.value) sidebar.value = false
   await nextTick()
   document.querySelector<HTMLElement>('.review-close')?.focus()
 }
 function showReview(id: string, event: MouseEvent) {
   reviewId.value = id
-  void openReview('request', event)
+  void openReview(event, 'request')
 }
 function showChanges(event: MouseEvent) {
-  reviewId.value = ''
-  void openReview('changes', event)
+  void openReview(event, 'changes')
+}
+function toggleRightPane(event: MouseEvent) {
+  if (rightOpen.value) {
+    reviewTrigger = event.currentTarget as HTMLElement
+    void closeReview()
+  } else void openReview(event)
+}
+function launchTab(id: string, kind: 'files' | 'changes') {
+  const tab = rightTabs.value.find(item => item.id === id)
+  if (tab?.kind === 'home') tab.kind = kind
+}
+function closePanelTab(id: string) {
+  panel.close(id)
+  if (!rightOpen.value) void closeReview()
 }
 function decide(id: string, decision: Decision) {
   if (decision !== 'deny' && reviewTab.value === 'request' && review.value?.approval?.id === id) {
@@ -168,16 +187,21 @@ function decide(id: string, decision: Decision) {
   }
   void approve(id, decision)
 }
-watch(() => review.value?.decision, decision => {
+watch(() => review.value?.decision, async decision => {
   if (!followDecision || review.value?.approval?.id !== followDecision || !decision) return
   followDecision = ''
   if ((decision === 'allow' || decision === 'always') && reviewTab.value === 'request') {
+    const focusedInRequest = document.activeElement?.closest('.request-review')
     reviewId.value = ''
-    reviewTab.value = 'changes'
+    panel.open('changes')
+    if (focusedInRequest) {
+      await nextTick()
+      document.getElementById(activeRightTab.value)?.focus()
+    }
   }
 })
 async function closeReview() {
-  reviewTab.value = null
+  rightOpen.value = false
   followDecision = ''
   await nextTick()
   if (reviewTrigger?.isConnected) reviewTrigger.focus()
@@ -192,15 +216,16 @@ function focusApproval() {
   document.querySelector<HTMLElement>('.approval-card .approval-details')?.focus()
 }
 function keyboard(event: KeyboardEvent) {
-  const modal = reviewTab.value && overlay.value ? document.querySelector('.review')
+  if (settingsOpen.value || event.defaultPrevented) return
+  const modal = rightOpen.value && overlay.value ? document.querySelector('.review')
     : narrow.value && sidebar.value ? document.querySelector('.workspace-sidebar') : null
   if (event.key === 'Escape') {
-    if (reviewTab.value) { event.preventDefault(); void closeReview() }
+    if (rightOpen.value) { event.preventDefault(); void closeReview() }
     else if (narrow.value && sidebar.value) { sidebar.value = false; sidebarButton.value?.focus() }
   }
   if (event.key !== 'Tab' || !modal) return
   const targets = [...modal.querySelectorAll<HTMLElement>('button,input,summary,[tabindex="0"]')]
-    .filter(element => element.offsetParent !== null && !element.hasAttribute('disabled'))
+    .filter(element => element.offsetParent !== null && !element.hasAttribute('disabled') && element.tabIndex >= 0)
   if (!targets.length) return
   const first = targets[0], last = targets[targets.length - 1]
   if (event.shiftKey ? document.activeElement === first || !modal.contains(document.activeElement)
@@ -252,8 +277,9 @@ watch(viewKey, (next, previous) => {
   if (chat.value && previous) scrollPositions.set(previous, chat.value.scrollTop)
   pendingScroll = next
   reviewId.value = ''
-  reviewTab.value = null
-  reviewTrigger = null
+  const request = rightTabs.value.find(tab => tab.kind === 'request')
+  if (request) panel.close(request.id)
+  if (!wid.value) rightOpen.value = false
   followDecision = ''
 }, { flush: 'sync' })
 watch(items, async () => {
@@ -288,6 +314,8 @@ async function toggleSidebar() {
   sidebar.value = !sidebar.value
   fittedReviewWidth.value = undefined
   if (sidebar.value && narrow.value) {
+    rightOpen.value = false
+    followDecision = ''
     await nextTick()
     document.querySelector<HTMLElement>('.workspace-sidebar button')?.focus()
   }
@@ -310,6 +338,8 @@ onBeforeUnmount(() => {
       <div class="active-heading" v-if="workspace" :title="detail?.operation_path || workspace.operation_path">{{ workspacePresentation.label(workspace) }} <span>/</span> {{ title }}</div>
       <button v-if="workspace" class="flat changes-toggle" type="button" aria-label="本轮变更" @click="showChanges">本轮变更 <small>{{ changes.length }}</small></button>
       <div class="connection"><i :class="{ connected: ready }" />{{ connecting ? '正在连接' : !ready ? '服务未连接' : reconnecting ? '正在重连' : '本机服务已连接' }}</div>
+      <button v-if="workspace" type="button" class="icon-button right-pane-toggle" :aria-expanded="rightOpen"
+              :aria-label="rightOpen ? '收起右侧栏' : '打开右侧栏'" @click="toggleRightPane"><Icon name="right-sidebar" /></button>
     </header>
 
     <div class="layout">
@@ -412,12 +442,14 @@ onBeforeUnmount(() => {
         </template>
       </main>
 
-      <button v-if="reviewTab && overlay" class="scrim review-scrim" type="button" aria-label="关闭审阅覆盖层" tabindex="-1" @click="closeReview" />
-      <ReviewPane v-if="reviewTab" :approval="review?.approval" :decision="review?.decision" :overlay="overlay"
+      <button v-if="rightOpen && overlay" class="scrim review-scrim" type="button" aria-label="关闭审阅覆盖层" tabindex="-1" @click="closeReview" />
+      <ReviewPane v-if="workspace && rightTabs.length" v-show="rightOpen" :workspace="workspace"
+                  :approval="review?.approval" :decision="review?.decision" :overlay="overlay"
                   :width-range="paneWidths.review"
-                  :tab="reviewTab" :changes="changes" :incomplete="activity?.changes_incomplete ?? false"
+                  :tabs="rightTabs" :selected="activeRightTab" :changes="changes" :incomplete="activity?.changes_incomplete ?? false"
                   :diff="reviewDiff" :active="reviewingActive" :busy="!!submittingApproval"
-                  :available="changesAvailable" @tab="reviewTab = $event" @close="closeReview"
+                  :available="changesAvailable" @select-tab="panel.select" @new-tab="panel.add()" @close-tab="closePanelTab"
+                  @launch-tab="launchTab" @close="closeReview"
                   @return-approval="returnApproval" @always="activeApproval && decide(activeApproval.id, 'always')"
                   @resize="applyReviewWidth" @save-width="saveReviewWidth" @reset-width="restoreReviewWidth" />
     </div>

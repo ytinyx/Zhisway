@@ -3,9 +3,11 @@
 import sys
 import time
 
+import pywintypes
 import win32con
 import win32gui
 import win32process
+import winerror
 
 
 def windows(enumerate_windows):
@@ -14,15 +16,24 @@ def windows(enumerate_windows):
     return handles
 
 
+def is_folder_dialog(handle, pid):
+    try:
+        return (
+            win32gui.GetClassName(handle) == "#32770"
+            and win32process.GetWindowThreadProcessId(handle)[1] == pid
+            and win32gui.IsWindowVisible(handle)
+        )
+    except pywintypes.error as error:
+        if error.winerror != winerror.ERROR_INVALID_WINDOW_HANDLE:
+            raise
+        return False
+
+
 pid, command = map(int, sys.argv[1:])
 deadline = time.monotonic() + 10
 while time.monotonic() < deadline:
     for handle in windows(win32gui.EnumWindows):
-        if (
-            win32gui.GetClassName(handle) == "#32770"
-            and win32process.GetWindowThreadProcessId(handle)[1] == pid
-            and win32gui.IsWindowVisible(handle)
-        ):
+        if is_folder_dialog(handle, pid):
             children = windows(lambda callback, value: win32gui.EnumChildWindows(handle, callback, value))
             if any(win32gui.GetClassName(child) == "Button" and win32gui.GetDlgCtrlID(child) == 1 for child in children):
                 win32gui.PostMessage(handle, win32con.WM_COMMAND, command, 0)

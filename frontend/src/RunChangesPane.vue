@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, ref, useId, watch } from 'vue'
 import { describeChange } from './changeDirectories'
 import ChangeFileList from './ChangeFileList.vue'
 import DiffView from './DiffView.vue'
@@ -8,6 +8,7 @@ import { usePaneSize } from './paneSizePreference'
 import type { FileChange } from './protocol'
 
 const props = defineProps<{ changes: FileChange[]; incomplete: boolean; available: boolean }>()
+const listId = useId()
 const { size: listPreference, save: saveListSize, reset: resetListSize } = usePaneSize('change-list-height')
 const split = ref<HTMLDivElement>()
 const listViewport = ref<HTMLDivElement>()
@@ -69,10 +70,10 @@ const labels: Record<string, string> = {
       <p v-else class="why">本轮暂无已确认的文件变更。</p>
     </div>
     <div v-else-if="selectedRow" ref="split" class="change-split">
-      <div id="review-change-list" ref="listViewport" class="change-viewport" :style="listStyle">
+      <div :id="listId" ref="listViewport" class="change-viewport" :style="listStyle">
         <ChangeFileList :changes="changes" :selected-key="selected.key" @select="selectedKey = $event" />
       </div>
-      <PaneResizeHandle label="调整变更文件列表高度" orientation="horizontal" controls="review-change-list"
+      <PaneResizeHandle label="调整变更文件列表高度" orientation="horizontal" :controls="listId"
                         :value="listHeight ?? measuredListHeight" :min="minimumListHeight" :max="maximumListHeight"
                         @resize="listPreference = $event" @commit="saveListSize" @reset="resetListSize" />
       <div class="selected-diff">
