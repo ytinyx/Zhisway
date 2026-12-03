@@ -21,7 +21,7 @@ Zhisway 当前聚焦终端编程助手，后续将扩展为桌面通用助手。
 | 11 生命周期钩子 | 11 个生命周期事件、前置拦截、请求提醒、项目 Shell 与 HTTP 授权。 | [设计](superpowers/sprint-11-生命周期钩子/设计.md) · [实施计划](superpowers/sprint-11-生命周期钩子/实施计划.md) | 17 项验收覆盖权限、事件和 Windows ConPTY 两入口。两种 DeepSeek 协议均实测首轮提醒及同 ID 拒绝回执。图形窗口交互待验，子 Agent 实际调度由 Sprint 12 接续 · [验收记录](superpowers/sprint-11-生命周期钩子/验收记录.md) |
 | 12 子 Agent | 支持定义式和 Fork 任务、前后台移交、审批、取消、续派及完成提醒。 | [设计](superpowers/sprint-12-子Agent/设计.md) · [实施计划](superpowers/sprint-12-子Agent/实施计划.md) | 阶段已验收。Windows ConPTY 两入口验证 Esc 移交与 Ctrl+C 取消，两种 DeepSeek 协议实测同 ID 回执。真实缓存命中及图形终端交互待验证 · [验收记录](superpowers/sprint-12-子Agent/验收记录.md) |
 | 13 Worktree | 管理 Git 工作树、恢复会话的操作目录并隔离前后台子 Agent 的变更。 | [设计](superpowers/sprint-13-工作树隔离/设计.md) · [实施计划](superpowers/sprint-13-工作树隔离/实施计划.md) | 22 项验收覆盖创建、移交、续派、变更保护与清理。主目录 638 项回归通过，两个 Windows ConPTY 入口已实测，真实端点及图形终端待验 · [验收记录](superpowers/sprint-13-工作树隔离/验收记录.md) |
-| 14 Agent Teams | 在进程内协作，支持队员续写、共享任务、同队邮箱、Lead 唤醒、Plan 审批和工作树收敛。 | [设计](superpowers/sprint-14-团队协作/设计.md) · [实施计划](superpowers/sprint-14-团队协作/实施计划.md) | 进程内主线已验收，两个 Windows ConPTY 入口覆盖续写、审批、集成与清理。分窗实机与真实模型端点待验 · [验收记录](superpowers/sprint-14-团队协作/验收记录.md) |
+| 14 Agent Teams | 在进程内协作，支持队员续写、共享任务、同队邮箱、Lead 唤醒、Plan 审批和工作树收敛。 | [设计](superpowers/sprint-14-团队协作/设计.md) · [实施计划](superpowers/sprint-14-团队协作/实施计划.md) | 进程内主线已验收。主目录 654 项回归通过，两个 Windows ConPTY 入口覆盖续写、审批、集成与清理。分窗实机与真实模型端点待验 · [验收记录](superpowers/sprint-14-团队协作/验收记录.md) |
 
 第一阶段的基础对话通过两套 SDK 的联调和 DeepSeek 的真实对话验收。Windows Terminal 的组合键、退出清理、缩放、滚轮和退出后的原生回滚由用户完成实机复验。
 
