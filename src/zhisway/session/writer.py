@@ -28,7 +28,7 @@ RecordKind = Literal[
     "checkpoint",
     "rewind",
 ]
-Origin = Literal["user", "command"]
+Origin = Literal["user", "command", "team"]
 Outcome = Literal[
     "success", "cancelled", "truncated", "empty", "limit", "error", "handed_off"
 ]

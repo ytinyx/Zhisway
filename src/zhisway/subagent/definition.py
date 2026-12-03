@@ -22,6 +22,7 @@ class Role:
     permission_mode: str = "default"
     background: bool = False
     isolation: str = ""
+    plan_mode_required: bool = False
 
 
 def parse_role(
@@ -44,6 +45,9 @@ def parse_role(
         raise ValueError("maxTurns 需要是正整数")
     if type(background) is not bool:
         raise ValueError("background 需要是布尔值")
+    plan = meta.get("plan_mode_required", False)
+    if type(plan) is not bool:
+        raise ValueError("plan_mode_required 需要是布尔值")
     isolation = meta.get("isolation", "")
     if not isinstance(isolation, str) or isolation not in ("", "worktree"):
         raise ValueError("isolation 需要为空或 worktree")
@@ -81,6 +85,7 @@ def parse_role(
             mode,
             background,
             isolation,
+            plan,
         ),
         tuple(diagnostics),
     )

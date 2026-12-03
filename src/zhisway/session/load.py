@@ -168,7 +168,7 @@ def _decode(data: dict, line: int) -> Record:
         raise ValueError
     if kind == "message":
         origin = data.get("origin", "user")
-        if origin not in ("user", "command"):
+        if origin not in ("user", "command", "team"):
             raise ValueError
         model = _text(data, "model") if "model" in data else None
         return Record(kind, _message(data), turn, origin, outcome, model, ts=ts)
@@ -472,7 +472,7 @@ def load_session(
         loaded.title is None
         and any(
             record.kind == "message"
-            and record.origin == "command"
+            and record.origin in ("command", "team")
             and record.message.role == "user"
             and record.turn_id is not None
             for _, record in records

@@ -8,6 +8,9 @@ class AgentTool:
     category = "read"
     serial = True
 
+    def __init__(self, *, teams: bool = False) -> None:
+        self.teams = teams
+
     def name(self) -> str:
         return "agent"
 
@@ -27,6 +30,7 @@ class AgentTool:
                 "model": {"type": "string"},
                 "run_in_background": {"type": "boolean"},
                 "name": {"type": "string", "maxLength": 64},
+                **({"team_name": {"type": "string"}, "plan_mode_required": {"type": "boolean"}} if self.teams else {}),
             },
             "required": ["prompt", "description"],
             "additionalProperties": False,

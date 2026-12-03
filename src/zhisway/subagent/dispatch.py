@@ -9,7 +9,9 @@ from typing import TYPE_CHECKING
 from ..agent.event import ApprovalRequest, Event
 from ..llm import Message, ToolCall, mask_credentials
 from ..permission import Mode, Outcome
+from ..session import Record, SessionWriter
 from ..skills.executor import endpoint
+from ..teams.models import TeamError
 from ..tool import Result, parse_arguments
 from ..tool.agent_tool import HandoffResult
 from ..tool.task_tools import task_result
@@ -77,6 +79,75 @@ async def dispatch_task_call(
             runner.mode = mode
             task.readonly = mode is Mode.PLAN
             yield task_result({"task_id": task.id, "status": "async_launched"})
+            return
+
+        if team_name := args.get("team_name"):
+            scope = agent._team
+            team = scope.team() if scope is not None else None
+            if (
+                scope is None
+                or scope.member is not None
+                or team is None
+                or team.slug != team_name
+            ):
+                raise TeamError("只能向当前 Lead 已创建的团队派员。")
+            if not manager.enabled or mode is Mode.PLAN:
+                raise TeamError("当前模式不允许启动团队队员。")
+            assert scope.manager is not None
+            name = args.get("subagent_type")
+            use_fork = not name and scope.fork
+            role = (
+                Role("fork", "团队任务", "", "builtin")
+                if use_fork
+                else catalog.find(name or "general-purpose")
+            )
+            if role is None:
+                raise TeamError("找不到队员角色。")
+            model = _resolve_model(agent, args.get("model"), role.model)
+            if approval := _endpoint_approval(agent, model, args["description"]):
+                yield Event(approval=approval)
+                if not await _approved(approval, cancel):
+                    raise TeamError("未获准使用该模型服务。")
+            if cancel is not None and cancel.is_set():
+                raise TeamError("已取消派员。")
+            member = await scope.manager.add(
+                team,
+                args.get("name") or role.name,
+                role.name,
+                source=runtime.session.operation_root,
+                plan_required=args.get("plan_mode_required", False)
+                or role.plan_mode_required,
+                fingerprint=role.fingerprint,
+                model=model.name if model else "inherit",
+            )
+            if use_fork:
+                writer = SessionWriter.open(
+                    scope.manager.context(team, member), secrets=agent._secrets
+                )
+                if writer is None:
+                    raise TeamError("无法初始化队员对话。")
+                try:
+                    await writer.append_async(
+                        Record(
+                            "resume_boundary",
+                            messages=tuple(fork_messages(messages)),
+                            origin="team",
+                        )
+                    )
+                finally:
+                    await writer.aclose()
+            scope.manager.send(
+                team, "lead", member.id, args["description"], args["prompt"]
+            )
+            yield task_result(
+                {
+                    "member_id": member.id,
+                    "member": member.name,
+                    "path": member.path,
+                    "branch": member.branch,
+                    "status": member.status,
+                }
+            )
             return
 
         explicit_background = args.get("run_in_background", False)

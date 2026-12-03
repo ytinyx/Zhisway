@@ -60,12 +60,14 @@ from ..subagent.dispatch import dispatch_task_call
 from ..subagent.runner import ApprovalSink
 from ..subagent.scope import CONTROL_TOOLS
 from ..subagent.tasks import TaskRun
+from ..teams.context import TeamContext
 from ..tool import Registry, Result, parse_arguments
 from ..tool.agent_tool import HandoffResult
 from ..tool.file_history import ACTIVE_HISTORY, FileHistory
 from ..tool.read_file import ReadFileTool
 from ..tool.registry import execute_tool
 from ..tool.skill_script import SkillScript
+from ..tool.team_tools import NAMES as TEAM_TOOLS
 from ..worktree.manager import Manager as WorktreeManager
 from .event import ApprovalRequest, Event, Phase, ToolEvent
 from .runtime import SessionRuntime
@@ -110,8 +112,11 @@ class Agent:
         catalog: Catalog | None = None,
         task_approval: ApprovalSink | None = None,
         worktrees: WorktreeManager | None = None,
+        team: TeamContext | None = None,
     ) -> None:
         self._provider = provider
+        self._team = team
+        registry = team.registry(registry) if team is not None else registry
         self._base_registry = registry
         self._registry = registry
         self._secrets = secrets
@@ -397,6 +402,8 @@ class Agent:
         skill_args: str | None,
     ) -> AsyncGenerator[Event, None]:
         runtime = self._runtime
+        if self._team is not None:
+            self._team.bind(self, mode)
         turn = Turn(conv, runtime, self._provider, question, origin)
         self._turn_id = turn.id
         await self._checkpoint(question)
@@ -534,6 +541,16 @@ class Agent:
                                 ),
                             )
                         )
+                    inbox = None
+                    if self._team is not None and runtime is not None:
+                        available = remaining_message_bytes(
+                            messages, runtime.context_window - MANUAL_SAFETY_MARGIN
+                        ) - request_overhead_bytes(scoped_system, definitions, reminder)
+                        inbox = self._team.snapshot(max(0, min(available - 100, 12000)))
+                        if inbox.text:
+                            reminder = "\n\n".join(
+                                filter(None, (reminder, system_reminder(inbox.text)))
+                            )
                     overhead = request_overhead_bytes(
                         scoped_system, definitions, reminder
                     )
@@ -552,13 +569,15 @@ class Agent:
                         reminder,
                         purpose="subagent"
                         if self._task is not None
+                        or (self._team is not None and self._team.member is not None)
                         else ("skill_fork" if self._ancestors else "chat"),
                         on_dispatch=(
-                            lambda snapshot=notices: runtime.tasks.notices.consume(
-                                snapshot
+                            lambda captured=(notices if not attempt else ()), delivery=inbox: (
+                                self._confirm_dispatch(captured, delivery)
                             )
                         )
-                        if notices and runtime is not None and not attempt
+                        if (notices and not attempt)
+                        or (inbox is not None and inbox.ids)
                         else None,
                     )
                     if runtime:
@@ -721,12 +740,18 @@ class Agent:
                             )
                         elif decision is Decision.ASK:
                             tool = self._registry.get(call.name)
-                            one_time = getattr(
-                                tool, "requires_confirmation", False
-                            ) or call.name in {
-                                "task_stop",
-                                "send_message",
-                            }
+                            one_time = (
+                                getattr(tool, "requires_confirmation", False)
+                                or (
+                                    self._team is not None
+                                    and self._team.confirmation(bound or call)
+                                )
+                                or call.name
+                                in {
+                                    "task_stop",
+                                    "send_message",
+                                }
+                            )
                             respond = asyncio.get_running_loop().create_future()
                             yield Event(
                                 approval=ApprovalRequest(
@@ -1231,11 +1256,27 @@ class Agent:
             if mode is Mode.PLAN
             else self._registry.definitions()
         )
+        if self._team is not None:
+            if mode is Mode.PLAN and self._team.member is not None:
+                definitions.extend(
+                    item
+                    for item in self._registry.definitions()
+                    if item.name == "team_send_message"
+                )
+            definitions = [
+                item for item in definitions if self._team.visible(item.name)
+            ]
         if self._task is not None and self._task.background:
             definitions = [
                 item for item in definitions if item.name in self._task_background_tools
             ]
         return definitions
+
+    def _confirm_dispatch(self, notices, inbox) -> None:
+        if notices and self._runtime is not None:
+            self._runtime.tasks.notices.consume(notices)
+        if inbox is not None and self._team is not None:
+            self._team.confirm(inbox)
 
     async def _request_system(self, cancel: asyncio.Event | None) -> System:
         location = {}
@@ -1250,7 +1291,10 @@ class Agent:
             ),
             cancel,
         )
-        return await self._system_with_index(environment.render(), cancel)
+        context = self._team.instructions() if self._team is not None else ""
+        return await self._system_with_index(
+            "\n".join(filter(None, (environment.render(), context))), cancel
+        )
 
     async def _system_with_index(
         self, environment: str, cancel: asyncio.Event | None
@@ -1495,7 +1539,12 @@ class Agent:
             or self._task_tool_error(call.name) is not None
             or self._registry.get(call.name) is None
             or self._registry.argument_error(call.name, call.input) is not None
-            or (mode is Mode.PLAN and not self._registry.is_read_only(call.name))
+            or (self._team is not None and self._team.refusal(call, mode) is not None)
+            or (
+                mode is Mode.PLAN
+                and not self._registry.is_read_only(call.name)
+                and (self._team is None or not self._team.plan_protocol(call))
+            )
         ):
             return None
         fields = self._tool_hook_fields(call)
@@ -1519,6 +1568,10 @@ class Agent:
     ) -> tuple[Decision, str]:
         if reason := self._task_tool_error(call.name):
             return Decision.DENY, reason
+        if call.name in TEAM_TOOLS and self._team is None:
+            return Decision.DENY, "当前会话没有团队权限。"
+        if self._team is not None and (reason := self._team.refusal(call, mode)):
+            return Decision.DENY, reason
         tool = self._registry.get(call.name)
         if (
             self._catalog is not None
@@ -1536,7 +1589,8 @@ class Agent:
         ):
             return Decision.DENY, "当前技能作用域内没有此工具"
         read_only = self._registry.is_read_only(call.name)
-        if mode is Mode.PLAN and not read_only:
+        plan_protocol = self._team is not None and self._team.plan_protocol(call)
+        if mode is Mode.PLAN and not read_only and not plan_protocol:
             if call.name == "install_skill":
                 return Decision.DENY, "计划模式禁止安装技能，请切回默认模式后重试"
             return Decision.DENY, "计划模式仅能使用只读工具"
@@ -1557,7 +1611,9 @@ class Agent:
         ):
             return Decision.DENY, "专属工具将在下一次模型请求中发布"
         engine = self._permission_engine
-        one_time = getattr(tool, "requires_confirmation", False)
+        one_time = getattr(tool, "requires_confirmation", False) or (
+            self._team is not None and self._team.confirmation(call)
+        )
         if engine is None and not one_time:
             return Decision.ALLOW, ""
         if invalid := self._registry.argument_error(call.name, call.input):
@@ -1571,7 +1627,7 @@ class Agent:
             engine.check(
                 mode,
                 call,
-                read_only or call.name in CONTROL_TOOLS,
+                read_only or call.name in CONTROL_TOOLS or call.name in TEAM_TOOLS,
                 mcp_server=registered_server(self._registry, call.name),
                 allow_unmatched=bool(
                     self._role is not None
@@ -1654,6 +1710,14 @@ class Agent:
         ):
             return Result("已确认的文件路径发生变化", is_error=True)
         try:
+            if self._team is not None and (
+                bound.name in TEAM_TOOLS
+                or (self._team.coordinator and bound.name == "bash")
+            ):
+                result = await self._team.execute(bound, mode)
+                return Result(
+                    mask_credentials(result.content, self._secrets), result.is_error
+                )
             spill = self._checkout_spill_tool(bound)
             if spill is not None:
                 result = await execute_tool(spill, bound.input)
