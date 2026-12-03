@@ -26,6 +26,8 @@ const query = ref('')
 const width = ref(innerWidth)
 const sidebar = ref(innerWidth > 760)
 const chat = ref<HTMLElement>()
+const composer = ref<HTMLElement>()
+const composerHeight = ref(0)
 const input = ref<HTMLTextAreaElement>()
 const sidebarButton = ref<HTMLButtonElement>()
 const follow = ref(true)
@@ -209,8 +211,19 @@ function scrollChatGutter(event: WheelEvent) {
     : event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? chat.value.clientHeight : 1
   chat.value.scrollTop += event.deltaY * unit
 }
-watch(() => chatSizing.value.width, () => {
-  if (follow.value) latest()
+watch(composer, (element, _, onCleanup) => {
+  if (!element) {
+    composerHeight.value = 0
+    return
+  }
+  const measure = () => { composerHeight.value = element.offsetHeight }
+  measure()
+  const observer = new ResizeObserver(measure)
+  observer.observe(element)
+  onCleanup(() => observer.disconnect())
+}, { flush: 'post' })
+watch([() => chatSizing.value.width, composerHeight], () => {
+  if (follow.value && pendingScroll !== viewKey.value) latest()
 }, { flush: 'post' })
 watch(viewKey, (next, previous) => {
   if (chat.value && previous) scrollPositions.set(previous, chat.value.scrollTop)
@@ -296,7 +309,10 @@ onBeforeUnmount(() => {
                           @resize="applySidebarWidth" @commit="saveSidebarWidth" @reset="restoreSidebarWidth" />
       </aside>
 
-      <main class="chat-main" :style="{ '--chat-content-width': chatSizing.width + 'px' }">
+      <main class="chat-main" :style="{
+        '--chat-content-width': chatSizing.width + 'px',
+        '--chat-composer-space': composerHeight + 'px',
+      }">
         <section v-if="!workspace" class="welcome">
           <img class="hero-mark" :src="mark" alt="知隧">
           <div v-if="ready" class="empty-action"><button type="button" class="flat" @click="pick">打开工作区</button></div>
@@ -338,7 +354,7 @@ onBeforeUnmount(() => {
                                 @wheel="scrollChatGutter" />
             </div>
           </div>
-          <div id="chat-composer" class="composer-area">
+          <div id="chat-composer" ref="composer" class="composer-area">
             <button v-if="!follow && items.length" type="button" class="flat latest" @click="latest">回到最新</button>
             <div v-if="workspace.config_error" class="notice controls"><span>{{ workspace.config_error }}</span><button type="button" class="flat" @click="reload">重新读取</button></div>
             <div v-if="!ready" class="notice controls"><button type="button" class="flat" @click="bootstrap">重新连接</button></div>

@@ -23,7 +23,7 @@ Zhisway 提供终端版和 Windows 桌面版，两端复用同一 Python 核心�
 | 13 Worktree | 管理 Git 工作树、恢复会话的操作目录并隔离前后台子 Agent 的变更。 | [设计](superpowers/sprint-13-工作树隔离/设计.md) · [实施计划](superpowers/sprint-13-工作树隔离/实施计划.md) | 22 项验收覆盖创建、移交、续派、变更保护与清理。主目录 638 项回归通过，两个 Windows ConPTY 入口已实测，真实端点及图形终端待验 · [验收记录](superpowers/sprint-13-工作树隔离/验收记录.md) |
 | 14 Agent Teams | 在进程内协作，支持队员续写、共享任务、同队邮箱、Lead 唤醒、Plan 审批和工作树收敛。 | [设计](superpowers/sprint-14-团队协作/设计.md) · [实施计划](superpowers/sprint-14-团队协作/实施计划.md) | 进程内主线已验收。主目录 654 项回归通过，两个 Windows ConPTY 入口覆盖续写、审批、集成与清理。分窗实机与真实模型端点待验 · [验收记录](superpowers/sprint-14-团队协作/验收记录.md) |
 | 15 桌面版基础 | Windows Electron 源码入口，原生工作区选择、流式对话、审阅审批、停止和 JSONL 恢复。 | [设计](superpowers/sprint-15-桌面版基础/设计.md) · [实施计划](superpowers/sprint-15-桌面版基础/实施计划.md) | 18 项逐项记录。真实 Electron 配本机模拟端点完成核心闭环，OpenAI 与 Anthropic 兼容端点均实测读改和重启续写。两个终端入口通过 ConPTY，部分人工交互待复验 · [验收记录](superpowers/sprint-15-桌面版基础/验收记录.md) |
-| 16 桌面审批与变更 | 输入框上方审批、工具执行回执与右侧本轮实际变更。 | [设计](superpowers/sprint-16-桌面审批与变更/设计.md) · [实施计划](superpowers/sprint-16-桌面审批与变更/实施计划.md) · [验收记录](superpowers/sprint-16-桌面审批与变更/验收记录.md) | 真实 Electron 与本机模拟模型核对 18 项。两行审批卡、长差异与实际写入已用三文件混合裁决复验。紧凑目录和三条面板分隔线已用 16 文件实机核对，覆盖滚动、差异切换与窄窗拖动。聊天内容区可单独伸缩，消息和输入区同宽。Plan 与权限模式归入下一阶段。 |
+| 16 桌面审批与变更 | 输入框上方审批、工具执行回执与右侧本轮实际变更。 | [设计](superpowers/sprint-16-桌面审批与变更/设计.md) · [实施计划](superpowers/sprint-16-桌面审批与变更/实施计划.md) · [验收记录](superpowers/sprint-16-桌面审批与变更/验收记录.md) | 真实 Electron 与本机模拟模型核对 18 项。两行审批卡、长差异与实际写入已用三文件混合裁决复验。紧凑目录和三条面板分隔线已用 16 文件实机核对，覆盖滚动、差异切换与窄窗拖动。聊天内容区可独立伸缩。输入区悬浮和细滚动条已用长对话实机复验。Plan 与权限模式归入下一阶段。 |
 
 第一阶段的基础对话通过两套 SDK 的联调和 DeepSeek 的真实对话验收。Windows Terminal 的组合键、退出清理、缩放、滚轮和退出后的原生回滚由用户完成实机复验。
 

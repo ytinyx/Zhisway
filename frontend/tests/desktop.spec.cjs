@@ -515,6 +515,62 @@ test('Windows Electron resizes centered chat content independently of the workbe
     await page.locator('.messages .assistant pre').waitFor()
     await button(page, '发送消息').waitFor()
 
+    const input = page.getByRole('textbox', { name: '输入消息' })
+    const scroller = page.locator('.chat-scroll')
+    const composer = page.locator('.composer-area')
+    const initialScroll = await scroller.boundingBox()
+    const initialComposer = await composer.boundingBox()
+    assert.ok(initialScroll.y + initialScroll.height > initialComposer.y + 20,
+      'the transcript viewport extends behind the floating composer')
+    async function waitForUncoveredTail() {
+      await page.waitForFunction(() => {
+        const view = document.querySelector('.chat-scroll')
+        const message = document.querySelector('.messages').lastElementChild
+        const inputArea = document.querySelector('.composer-area')
+        return view.scrollHeight - view.scrollTop - view.clientHeight < 2
+          && message.getBoundingClientRect().bottom <= inputArea.getBoundingClientRect().top
+      })
+    }
+    await waitForUncoveredTail()
+    const multiline = '浮动输入框的草稿\n第二行\n第三行\n第四行\n第五行\n第六行'
+    await input.fill(multiline)
+    const multilineComposer = await composer.boundingBox()
+    assert.ok(multilineComposer.height >= initialComposer.height + 30, 'the composer grows for a multiline draft')
+    assert.ok(Math.abs((await scroller.boundingBox()).height - initialScroll.height) < 2,
+      'growing the floating composer does not shorten the transcript viewport')
+    await waitForUncoveredTail()
+    assert.equal(await input.inputValue(), multiline)
+
+    const track = await scroller.evaluate(node => {
+      const bounds = node.getBoundingClientRect()
+      return {
+        width: Number.parseFloat(getComputedStyle(node, '::-webkit-scrollbar').width),
+        gutter: (node.offsetWidth - node.clientWidth) / 2,
+        right: bounds.right, bottom: bounds.bottom, top: node.scrollTop,
+        thumbHeight: node.clientHeight ** 2 / node.scrollHeight,
+      }
+    })
+    assert.equal(track.width, 8, 'the transcript has a thin scrollbar')
+    const trackX = track.right - track.gutter / 2
+    const thumbY = track.bottom - track.thumbHeight / 2
+    await page.mouse.move(trackX, thumbY)
+    await page.mouse.down()
+    try {
+      await page.mouse.move(trackX, thumbY - 80, { steps: 6 })
+    } finally {
+      await page.mouse.up()
+    }
+    await page.waitForFunction(previous => document.querySelector('.chat-scroll').scrollTop < previous - 10, track.top)
+    await button(page, '回到最新').waitFor()
+    const readingTop = await scroller.evaluate(node => node.scrollTop)
+    const shortDraft = '还在阅读上面的内容'
+    await input.fill(shortDraft)
+    assert.equal(await input.inputValue(), shortDraft)
+    assert.ok(Math.abs(await scroller.evaluate(node => node.scrollTop) - readingTop) < 2,
+      'resizing the composer leaves the reader above the tail at the same position')
+    await button(page, '回到最新').click()
+    await waitForUncoveredTail()
+
     const left = page.getByRole('separator', { name: '调整聊天内容宽度（左侧）', exact: true })
     const right = page.getByRole('separator', { name: '调整聊天内容宽度（右侧）', exact: true })
     assert.equal(await left.count(), 1, 'the transcript has its own left resize handle')
@@ -566,7 +622,6 @@ test('Windows Electron resizes centered chat content independently of the workbe
     const initial = await contentWidth()
     const side = await geometry('.workspace-sidebar')
     const chat = await geometry('.chat-main')
-    const input = page.getByRole('textbox', { name: '输入消息' })
     await input.fill('拉伸时保留的草稿')
 
     await dragSeparator(page, right, 70, 0)
