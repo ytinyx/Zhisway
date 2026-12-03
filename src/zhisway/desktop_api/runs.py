@@ -5,6 +5,7 @@ from typing import Any
 
 from ..agent.event import ApprovalRequest
 from ..llm import mask_credentials
+from ..permission import Mode
 from .run_changes import RunChanges
 
 
@@ -43,6 +44,7 @@ class Run:
     id: str
     question: str
     model: int
+    mode: Mode = field(default=Mode.DEFAULT, kw_only=True)
     buffer_size: int = 256
     status: str = "running"
     outcome: str | None = None
@@ -110,6 +112,7 @@ class Run:
             "outcome": self.outcome,
             "last_seq": self.sequence,
             "model": self.model_name,
+            "mode": str(self.mode),
             "message": self.message,
             "saved": self.saved,
             "effects_possible": self.effects_possible,

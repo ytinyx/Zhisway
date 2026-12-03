@@ -295,7 +295,7 @@ function handlers() {
     return backend.request(session(wid, sid) + '/runs', {
       request_id: identifier(data.request_id), model_id: data.model_id,
       text: data.text, use_original: data.use_original === true, discard_unsaved: data.discard_unsaved === true,
-      model_key: data.model_key, reasoning_effort: data.reasoning_effort,
+      model_key: data.model_key, reasoning_effort: data.reasoning_effort, mode: data.mode,
     })
   }))
   handle('getRun', (wid, sid, rid) => backend.request(run(wid, sid, rid)))

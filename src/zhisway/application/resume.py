@@ -52,6 +52,7 @@ async def prepare_resume(
     scheduler: ExtractionScheduler | None = None,
     secrets: tuple[str, ...] = (),
     context: SessionContext | None = None,
+    plan_approval_hint: str | None = None,
 ) -> ResumeCandidate:
     _check_cancel(cancel)
     session = context or SessionContext.open(work_dir, info.session_id)
@@ -89,7 +90,14 @@ async def prepare_resume(
             offload_and_snip, loaded.messages, runtime.replacement, session
         )
         conv = Conversation.from_messages(messages)
-        agent = Agent(provider, registry, __version__, secrets=secrets, runtime=runtime)
+        agent = Agent(
+            provider,
+            registry,
+            __version__,
+            secrets=secrets,
+            runtime=runtime,
+            plan_approval_hint=plan_approval_hint,
+        )
         overhead = await agent.request_overhead(mode, cancel)
         before = estimate_tokens(0, messages, 0, extra_bytes=overhead)
         threshold = automatic_threshold(context_window)

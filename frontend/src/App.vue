@@ -9,6 +9,7 @@ import PaneResizeHandle from './PaneResizeHandle.vue'
 import WorkspaceSidebar from './WorkspaceSidebar.vue'
 import DesktopSettings from './DesktopSettings.vue'
 import ComposerModelPicker from './ComposerModelPicker.vue'
+import ComposerPermissionPicker from './ComposerPermissionPicker.vue'
 import { useWorkspacePresentation } from './workspacePresentation'
 import { usePaneSize } from './paneSizePreference'
 import { resolvePaneWidths } from './paneWidths'
@@ -21,7 +22,7 @@ import wordmark from '../../docs/superpowers/sprint-15-桌面版基础/品牌素
 
 const {
   workspaces, rows, wid, sid, detail, run, activity, submittingApproval, active, ready, connecting, reconnecting,
-  error, submitBusy, archiveUnsaved, workspace, draft, model, reasoning, viewKey, runningHere,
+  error, submitBusy, archiveUnsaved, workspace, draft, model, reasoning, permissionMode, viewKey, runningHere,
   runningElsewhere, bootstrap, pick, reload, refreshModels, send, openSession, removeWorkspace, replaceWorkspaceDirectory, changeSession, approve, stop, retryDraft,
 } = useDesktop()
 const md = new MarkdownIt({ html: false, linkify: false, typographer: false })
@@ -398,7 +399,7 @@ onBeforeUnmount(() => {
             <form class="composer" aria-label="输入区" @submit.prevent="runningHere ? stop() : sendMessage()">
               <textarea ref="input" v-model="draft" rows="1" aria-label="输入消息" :placeholder="runningHere ? '可以先写下后续问题…' : '发送消息'" @keydown="keyInput" />
               <div class="composer-bottom">
-                <span class="permission"><Icon name="shield" />默认权限</span>
+                <ComposerPermissionPicker :key="wid" v-model="permissionMode" />
                 <span v-if="archiveUnsaved && (run?.saved === false || detail?.saved === false)" class="unsaved">仅本次窗口，尚未保存</span>
                 <ComposerModelPicker v-model:model="model" v-model:reasoning="reasoning" :models="workspace.models"
                                      :disabled="runningHere || !ready" @configure="openSettings" />

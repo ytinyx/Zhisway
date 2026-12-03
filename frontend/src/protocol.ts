@@ -1,3 +1,5 @@
+export type PermissionMode = 'default' | 'acceptEdits' | 'plan' | 'bypassPermissions'
+
 export interface Workspace {
   id: string
   path: string
@@ -141,6 +143,7 @@ export interface Run {
   message: string
   last_seq: number
   model: string
+  mode: PermissionMode
   saved: boolean
   timeline: TimelineEvent[]
   pending: Approval[]
@@ -178,6 +181,7 @@ export interface SendRequest {
   model_id: number
   model_key?: string
   reasoning_effort?: ReasoningEffort
+  mode?: PermissionMode
   text: string
   use_original?: boolean
   discard_unsaved?: boolean

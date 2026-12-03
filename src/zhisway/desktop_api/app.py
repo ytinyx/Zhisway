@@ -45,6 +45,7 @@ class StartRequest(KeyedRequest):
     model_id: int = Field(ge=0)
     model_key: str | None = Field(default=None, min_length=1, max_length=768)
     reasoning_effort: Literal["low", "medium", "high"] | None = None
+    mode: Literal["default", "acceptEdits", "plan", "bypassPermissions"] = "default"
     use_original: bool = False
     discard_unsaved: bool = False
 

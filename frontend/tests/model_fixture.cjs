@@ -23,7 +23,8 @@ async function modelFixture() {
     requests.push(body)
     authorization.push(req.headers.authorization)
     const messages = body.messages
-    const userIndex = messages.findLastIndex(message => message.role === 'user')
+    const userIndex = messages.findLastIndex(message => message.role === 'user'
+      && !String(message.content).startsWith('<system-reminder>'))
     const question = messages[userIndex]?.content ?? ''
     const results = messages.slice(userIndex + 1).filter(message => message.role === 'tool')
     const reads = [
@@ -63,6 +64,16 @@ async function modelFixture() {
       ]
       if (results.length < writes.length) tools([writes[results.length]])
       else { send({ content: '目录变更已写入。' }); finish('stop') }
+    } else if (question.startsWith('权限验证 ')) {
+      if (!results.length) {
+        const target = question.endsWith('跳过常规确认') ? 'permission-bypass.txt' : 'permission-mode.txt'
+        tools([['mode-write-' + requests.length, 'write_file', { path: target, content: question }]])
+      } else if (results.length === 1 && !question.endsWith('默认权限')) {
+        tools([['mode-command-' + requests.length, 'bash', { command: 'echo permission-mode-fixture' }]])
+      } else {
+        send({ content: '权限样例完成。' })
+        finish('stop')
+      }
     } else if (question.includes('慢速')) {
       send({ content: '正在逐字输出' })
       const delayed = setTimeout(() => { send({ content: '这句不应保存' }); finish('stop') }, 18000)

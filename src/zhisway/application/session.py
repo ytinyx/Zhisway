@@ -24,6 +24,8 @@ from .hooks import close_session_hooks, dispatch_session_hook
 from .resume import prepare_resume
 from .workspace import Workspace, workspace_resources, worktree_permission
 
+_DESKTOP_PLAN_APPROVAL = "从权限菜单切换模式，再发送执行指令"
+
 
 async def archive_usage(
     runtime: SessionRuntime, usage: Usage, incomplete: bool
@@ -49,6 +51,7 @@ class SharedSession:
     manager: Manager | None = None
     tree: Worktree | None = None
     notices: list[str] = field(default_factory=list)
+    mode: Mode = field(default=Mode.DEFAULT, kw_only=True)
 
     def agent(
         self, provider: Provider, *, observe_write=None, note_untracked=None
@@ -61,6 +64,7 @@ class SharedSession:
             secrets=self.secrets,
             permission_engine=self.permissions,
             hooks=self.hooks,
+            plan_approval_hint=_DESKTOP_PLAN_APPROVAL,
             observe_write=observe_write,
             note_untracked=note_untracked,
         )
@@ -83,10 +87,12 @@ class SharedSession:
         self.providers.append((config, provider))
         return provider
 
-    async def close(self) -> None:
+    async def close(self, *, mode: Mode | None = None) -> None:
         try:
             await self.runtime.tasks.close()
-            await close_session_hooks(self.hooks, self.runtime, Mode.DEFAULT)
+            await close_session_hooks(
+                self.hooks, self.runtime, self.mode if mode is None else mode
+            )
             await self.runtime.scheduler.shutdown()
         finally:
             try:
@@ -109,6 +115,7 @@ async def open_session(
     model_index: int,
     cancel: asyncio.Event,
     *,
+    mode: Mode = Mode.DEFAULT,
     original: bool = False,
     manager: Manager | None = None,
     secrets: tuple[str, ...] = (),
@@ -161,12 +168,13 @@ async def open_session(
                 provider,
                 registry,
                 context_window=window,
-                mode=Mode.DEFAULT,
+                mode=mode,
                 instructions=instructions,
                 memory=memory,
                 cancel=cancel,
                 secrets=secrets,
                 context=context,
+                plan_approval_hint=_DESKTOP_PLAN_APPROVAL,
             )
             runtime, conversation = candidate.runtime, candidate.conversation
             notices, incomplete = candidate.notices, candidate.usage_incomplete
@@ -186,7 +194,7 @@ async def open_session(
             hooks,
             HookEvent.SESSION_RESUME if info else HookEvent.SESSION_START,
             runtime,
-            Mode.DEFAULT,
+            mode,
         )
         return SharedSession(
             runtime,
@@ -201,6 +209,7 @@ async def open_session(
             manager if tree else None,
             tree,
             notices,
+            mode=mode,
         )
     except BaseException:
         if runtime is not None:

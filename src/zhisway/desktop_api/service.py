@@ -20,7 +20,7 @@ from ..application.workspace import Workspace
 from ..compact.state import SessionContext
 from ..config import Config, ProviderConfig
 from ..llm import Message, ProviderError, mask_credentials
-from ..permission import Mode, Outcome
+from ..permission import Mode, Outcome, parse_mode
 from ..session import list_sessions, load_session
 from ..session.list import session_info
 from ..session.manage import SessionBusy, cleanup_deleted, remove_session
@@ -446,6 +446,7 @@ class DesktopService:
             request.text,
             request.model_key or request.model_id,
             request.reasoning_effort,
+            request.mode,
             request.use_original,
             request.discard_unsaved,
         )
@@ -501,12 +502,14 @@ class DesktopService:
         )
         effective_workspace = replace(workspace, config=config)
         secrets = self.secrets(wid)
+        mode, _ = parse_mode(request.mode)
         run = Run(
             wid,
             sid,
             uuid4().hex,
             mask_credentials(request.text, secrets),
             index,
+            mode=mode,
         )
         if detail["run"] and self.current and self.current[0] == (wid, sid):
             run.history = history_items(
@@ -536,8 +539,12 @@ class DesktopService:
     ) -> SharedSession:
         key = run.workspace_id, run.session_id
         previous = self.current
+        if previous and run.mode is Mode.PLAN:
+            await previous[1].runtime.hook_state.cancel_tasks(execution=True)
         if previous and previous[0] == key:
-            return previous[1]
+            session = previous[1]
+            session.mode = run.mode
+            return session
         context = self.context(*key)
         infos = await asyncio.to_thread(list_sessions, workspace.root)
         info = next((item for item in infos if item.session_id == run.session_id), None)
@@ -559,6 +566,7 @@ class DesktopService:
             info,
             run.model,
             run.cancel,
+            mode=run.mode,
             original=original,
             manager=manager,
             secrets=self.secrets(run.workspace_id),
@@ -570,7 +578,7 @@ class DesktopService:
                     await old.manager.release(old.tree.name)
                 old.manager = old.tree = None
             keep = old.runtime.has_real_user and old.runtime.saved
-            await old.close()
+            await old.close(mode=Mode.PLAN if run.mode is Mode.PLAN else None)
             if not keep:
                 self.drafts.pop(previous[0], None)
             latest = self.latest(*previous[0])
@@ -621,7 +629,7 @@ class DesktopService:
             session.notices.clear()
             provider = session.provider(workspace.providers[run.model], secrets)
             reason, notes = await check_submission(
-                session.hooks, session.runtime, Mode.DEFAULT, text, run.cancel
+                session.hooks, session.runtime, run.mode, text, run.cancel
             )
             if run.cancel.is_set():
                 outcome = "cancelled"
@@ -635,7 +643,7 @@ class DesktopService:
                 ).run(
                     session.conversation,
                     text,
-                    Mode.DEFAULT,
+                    run.mode,
                     run.cancel,
                     submission_notes=notes,
                     turn_id=run.id,

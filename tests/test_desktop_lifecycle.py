@@ -294,6 +294,92 @@ def test_submission_hook_blocks_and_keeps_same_session(tmp_path, model, monkeypa
         assert http.get(session).json()["title"] is None
 
 
+def test_desktop_validates_permission_mode_and_keeps_it_on_retry(tmp_path, model):
+    configure(tmp_path)
+    with client() as http:
+        session = new_session(http, register(http, tmp_path))
+        body = {"text": "edit requires approval", "model_id": 0, "request_id": "mode"}
+        invalid = http.post(session + "/runs", json={**body, "mode": "unknown"})
+        assert invalid.status_code == 422
+        assert http.get("/v1/runtime").json()["active"] is None
+        assert not model.requests
+
+        run = submit(http, session, body["text"], "mode")
+        snap = poll(http, run, lambda value: value["pending"])
+        assert snap["mode"] == "default"
+        assert submit(http, session, body["text"], "mode", mode="default") == run
+        changed = http.post(session + "/runs", json={**body, "mode": "acceptEdits"})
+        assert changed.status_code == 409
+        assert changed.json()["code"] == "request_conflict"
+        assert http.get(run).json()["pending"] == snap["pending"]
+        assert not (tmp_path / "created.txt").exists()
+        http.post(run + "/stop").raise_for_status()
+
+
+def test_desktop_plan_mode_reaches_session_hooks_and_tool_execution(
+    tmp_path,
+    model,
+    monkeypatch,
+):
+    from test_hook_config import put, rule
+    from test_hook_runtime import command
+
+    from zhisway.hooks.engine import HookEngine
+
+    configure(tmp_path)
+    home = tmp_path / "isolated-home"
+    script = tmp_path / "marker.py"
+    script.write_text(
+        "from pathlib import Path\nPath('hook-ran').write_text('executed')\n",
+        encoding="utf-8",
+    )
+    put(
+        home,
+        [
+            rule(event, event, action={"type": "shell", "command": command(script)})
+            for event in ("SessionStart", "UserPromptSubmit", "SessionEnd")
+        ],
+    )
+    load = HookEngine.load
+    monkeypatch.setattr(
+        HookEngine, "load", lambda root, **kw: load(root, home=home, **kw)
+    )
+    marker = tmp_path / "hook-ran"
+    with client() as http:
+        sessions = register(http, tmp_path)
+        session = new_session(http, sessions)
+        run = submit(http, session, "edit in plan mode", mode="plan")
+        snap = poll(
+            http, run, lambda value: value["status"] == "finished" or value["pending"]
+        )
+        assert snap["status"] == "finished"
+        assert snap["outcome"] == "success" and snap["mode"] == "plan"
+        assert not snap["pending"]
+        assert "权限菜单" in model.requests[0].reminder
+        assert model.requests[-1].messages[-1].tool_results[0].is_error
+        assert not (tmp_path / "created.txt").exists()
+        assert not marker.exists()
+
+        ordinary = new_session(http, sessions, "ordinary")
+        run = submit(http, ordinary, "ordinary")
+        assert (
+            poll(http, run, lambda value: value["status"] == "finished")["outcome"]
+            == "success"
+        )
+        assert marker.exists()
+        marker.unlink()
+
+        run = submit(http, session, "continue planning", "resume", mode="plan")
+        assert (
+            poll(http, run, lambda value: value["status"] == "finished")["outcome"]
+            == "success"
+        )
+        assert not marker.exists(), (
+            "switching into a Plan turn must skip the prior session's executable exit hook"
+        )
+    assert not marker.exists()
+
+
 def test_limit_with_allowed_tool_preserves_result(tmp_path, model, monkeypatch):
     configure(tmp_path)
     (tmp_path / ".zhisway/settings.local.yaml").write_text(

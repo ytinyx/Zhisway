@@ -16,6 +16,8 @@ npm --prefix frontend run desktop:dev
 
 [桌面版设计](docs/superpowers/sprint-15-桌面版基础/设计.md) · [验收记录](docs/superpowers/sprint-15-桌面版基础/验收记录.md)
 
+输入框左下角的权限菜单可以切换默认权限、接受编辑、计划模式和跳过常规确认。选中的模式用于下一轮。同一个窗口内，各工作区保留各自的选择。刷新或重新启动后回到默认权限。[桌面权限模式](docs/superpowers/sprint-17-桌面权限模式/设计.md)
+
 ## 配置与启动
 
 先克隆仓库，或下载仓库 ZIP 并解压。以下步骤以 Windows PowerShell 和 DeepSeek 为例。

@@ -114,6 +114,7 @@ class Agent:
         task_approval: ApprovalSink | None = None,
         worktrees: WorktreeManager | None = None,
         team: TeamContext | None = None,
+        plan_approval_hint: str | None = None,
         observe_write=None,
         note_untracked=None,
     ) -> None:
@@ -142,6 +143,7 @@ class Agent:
         self._catalog = catalog
         self._task_approval = task_approval
         self._worktrees = worktrees
+        self._plan_approval_hint = plan_approval_hint
         self._turn_id = ""
         self._observe_write = observe_write
         self._note_untracked = note_untracked
@@ -188,6 +190,7 @@ class Agent:
             task=task,
             task_background_tools=task_background_tools,
             worktrees=self._worktrees,
+            plan_approval_hint=self._plan_approval_hint,
         )
 
     async def run(
@@ -1416,7 +1419,10 @@ class Agent:
     def _request_reminder(self, mode: Mode, iteration: int) -> str:
         planning = mode is Mode.PLAN
         reminders = (
-            plan_reminder((iteration - 1) % PLAN_REMINDER_INTERVAL == 0)
+            plan_reminder(
+                (iteration - 1) % PLAN_REMINDER_INTERVAL == 0,
+                approval_hint=self._plan_approval_hint,
+            )
             if planning
             else "",
             deferred_tool_reminder(self._registry.pending_names(read_only=planning)),

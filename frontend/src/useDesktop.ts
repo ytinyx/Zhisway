@@ -1,5 +1,5 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { applyEvent, newestSnapshot, type Active, type ChangeSession, type Decision, type Delivery, type ReasoningEffort, type RemoveWorkspace, type Run, type SendRequest,
+import { applyEvent, newestSnapshot, type Active, type ChangeSession, type Decision, type Delivery, type PermissionMode, type ReasoningEffort, type RemoveWorkspace, type Run, type SendRequest,
   type SessionDetail, type SessionRow, type Workspace } from './protocol'
 
 const bridge = window.zhisway
@@ -24,6 +24,7 @@ export function useDesktop() {
   const archiveUnsaved = ref(false)
   const modelFor = ref<Record<string, string>>({})
   const reasoningFor = ref<Record<string, ReasoningEffort>>({})
+  const modeFor = ref<Record<string, PermissionMode>>({})
   const drafts = ref<Record<string, string>>({})
   const viewRevision = ref(0)
   const keyFor = new Map<string, string>()
@@ -42,6 +43,10 @@ export function useDesktop() {
   const draft = computed({
     get: () => drafts.value[viewKey.value] ?? '',
     set: text => { drafts.value[viewKey.value] = text },
+  })
+  const permissionMode = computed<PermissionMode>({
+    get: () => modeFor.value[wid.value] ?? 'default',
+    set: mode => { modeFor.value[wid.value] = mode },
   })
   const model = computed({
     get: () => {
@@ -222,6 +227,7 @@ export function useDesktop() {
     if (id !== replacement.id) {
       rowRequests.set(id, (rowRequests.get(id) ?? 0) + 1)
       delete rows.value[id]
+      delete modeFor.value[id]
       if (wid.value === id) await openSession(replacement.id)
     }
     void readRows(replacement.id).catch(() => {})
@@ -234,6 +240,7 @@ export function useDesktop() {
     workspaces.value = workspaces.value.filter(item => item.id !== id)
     rowRequests.set(id, (rowRequests.get(id) ?? 0) + 1)
     delete rows.value[id]
+    delete modeFor.value[id]
     if (wid.value === id) {
       await openSession('')
       try { localStorage.removeItem('zhisway.selection') }
@@ -271,6 +278,7 @@ export function useDesktop() {
     const env = workspace.value
     const selected = selectedModel.value
     const effort = reasoning.value === 'default' ? undefined : reasoning.value
+    const mode = permissionMode.value
     const text = draft.value
     if (!env || !selected || !text.trim() || submitBusy.value || runningHere.value || runningElsewhere.value) return
     const previousKey = viewKey.value
@@ -289,9 +297,9 @@ export function useDesktop() {
       }
       const key = env.id + '/' + id
       let request = requestFor.get(key)
-      if (!request || request.text !== text || request.model_key !== selected.key || request.reasoning_effort !== effort
+      if (!request || request.text !== text || request.model_key !== selected.key || request.reasoning_effort !== effort || request.mode !== mode
           || !!request.use_original !== !!options.use_original || !!request.discard_unsaved !== !!options.discard_unsaved) {
-        request = { request_id: freshKey(), text, model_id: selected.id, model_key: selected.key, reasoning_effort: effort, ...options }
+        request = { request_id: freshKey(), text, model_id: selected.id, model_key: selected.key, reasoning_effort: effort, mode, ...options }
         requestFor.set(key, request)
       }
       const response = await bridge.startRun(env.id, id, request)
@@ -423,7 +431,7 @@ export function useDesktop() {
 
   return {
     workspaces, rows, wid, sid, detail, run, activity, submittingApproval, active, ready, connecting, reconnecting, error,
-    submitBusy, archiveUnsaved, workspace, draft, model, reasoning, viewKey, runningHere, runningElsewhere,
+    submitBusy, archiveUnsaved, workspace, draft, model, reasoning, permissionMode, viewKey, runningHere, runningElsewhere,
     bootstrap, pick, reload, refreshModels, send, openSession, removeWorkspace, replaceWorkspaceDirectory, changeSession, approve, stop, retryDraft,
   }
 }

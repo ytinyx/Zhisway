@@ -261,6 +261,117 @@ test('Windows Electron selects, streams, audits, approves, stops, and resumes th
 
     const typed = page.getByRole('textbox', { name: '输入消息' })
     await button(page, '读一份文件').click()
+test('Windows Electron applies the four composer permission modes to the next run', {
+  timeout: 35000, skip: process.platform !== 'win32',
+}, async () => {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'zhisway-permission-mode-'))
+  const workspace = path.join(temp, '权限样例')
+  const otherWorkspace = path.join(temp, '另一个权限样例')
+  const model = await modelFixture()
+  let app
+  try {
+    await fixtureWorkspace(workspace, model.port)
+    await fixtureWorkspace(otherWorkspace, model.port)
+    const opened = await pilot(path.join(temp, 'profile'))
+    app = opened.app
+    const page = opened.page
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1200, 760))
+    await pick(app, page, workspace)
+    await page.getByRole('form', { name: '输入区' }).waitFor()
+
+    const trigger = page.getByRole('button', { name: /权限模式$/ })
+    const menu = page.getByRole('menu', { name: '下一轮权限' })
+    const option = name => menu.getByRole('menuitemradio', { name, exact: true })
+    const modes = ['默认权限', '接受编辑', '计划模式', '跳过常规确认']
+    const approval = page.getByRole('region', { name: '当前审批' })
+    const file = path.join(workspace, 'permission-mode.txt')
+    let replies = 0
+    async function finishTurn() {
+      const repliesInView = page.locator('.assistant').getByText('权限样例完成。', { exact: true })
+      await repliesInView.nth(replies++).waitFor()
+      await button(page, '发送消息').waitFor()
+    }
+    async function choose(name) {
+      await trigger.click()
+      await option(name).click()
+      await menu.waitFor({ state: 'hidden' })
+      assert.equal(await trigger.innerText(), name)
+      assert.equal(await trigger.getAttribute('aria-label'), name + '，下一轮权限模式')
+    }
+
+    assert.equal(await trigger.count(), 1, 'the composer permission label opens a menu')
+    assert.equal(await trigger.getAttribute('aria-label'), '默认权限，下一轮权限模式')
+    await trigger.press('Enter')
+    await menu.waitFor()
+    assert.equal(await menu.getByRole('menuitemradio').count(), modes.length)
+    for (const name of modes) await option(name).waitFor()
+    assert.equal(await option(modes[0]).getAttribute('aria-checked'), 'true')
+    const triggerBox = await trigger.boundingBox()
+    const openMenuBox = await menu.boundingBox()
+    assert.ok(openMenuBox.y + openMenuBox.height <= triggerBox.y, 'the menu opens above the input toolbar')
+    await option(modes[0]).press('ArrowDown')
+    assert.equal(await option(modes[1]).evaluate(node => node === document.activeElement), true)
+    await option(modes[1]).press('Escape')
+    await menu.waitFor({ state: 'hidden' })
+    assert.equal(await trigger.evaluate(node => node === document.activeElement), true)
+    await trigger.press('Enter')
+    await option(modes[0]).press('Shift+Tab')
+    await menu.waitFor({ state: 'hidden' })
+    assert.equal(await trigger.evaluate(node => node === document.activeElement), true)
+
+    await send(page, '权限验证 默认权限')
+    await approval.getByText('写入 permission-mode.txt', { exact: true }).waitFor()
+    await choose('接受编辑')
+    await assert.rejects(fs.access(file), { code: 'ENOENT' })
+    await button(approval, '拒绝本次').click()
+    await finishTurn()
+
+    await send(page, '权限验证 接受编辑')
+    await approval.getByText('运行命令 · echo permission-mode-fixture', { exact: true }).waitFor()
+    assert.equal(await fs.readFile(file, 'utf8'), '权限验证 接受编辑')
+    await button(approval, '拒绝本次').click()
+    await finishTurn()
+
+    await choose('计划模式')
+    const planStart = model.requests.length
+    await send(page, '权限验证 计划模式')
+    await finishTurn()
+    assert.equal(await fs.readFile(file, 'utf8'), '权限验证 接受编辑')
+    assert.deepEqual(model.requests[planStart].tools.map(item => item.function.name).sort(), ['glob', 'grep', 'read_file'])
+
+    await choose('跳过常规确认')
+    await send(page, '权限验证 跳过常规确认')
+    await finishTurn()
+    assert.equal(await fs.readFile(path.join(workspace, 'permission-bypass.txt'), 'utf8'), '权限验证 跳过常规确认')
+    const commandResult = model.requests.at(-1).messages.findLast(message => message.role === 'tool')
+    assert.match(commandResult.content, /permission-mode-fixture/)
+
+    await pick(app, page, otherWorkspace)
+    await page.locator('.active-heading').filter({ hasText: '另一个权限样例' }).waitFor()
+    assert.equal(await trigger.innerText(), '默认权限', 'a different workspace starts with default permissions')
+    await button(page, '权限样例').click()
+    await button(page, '权限验证 默认权限').click()
+    assert.equal(await trigger.innerText(), '跳过常规确认')
+    await page.reload()
+    await trigger.waitFor()
+    assert.equal(await trigger.innerText(), '默认权限', 'reloading resets the next permission selection')
+
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(650, 620))
+    await page.waitForFunction(() => innerWidth === 650)
+    await trigger.click()
+    await menu.waitFor()
+    const narrowBox = await menu.boundingBox()
+    assert.ok(narrowBox.x >= 0 && narrowBox.x + narrowBox.width <= 650 && narrowBox.y >= 0)
+    if (process.env.ZHISWAY_DESKTOP_SCREENSHOTS) {
+      await page.screenshot({ path: path.join(process.env.ZHISWAY_DESKTOP_SCREENSHOTS, '权限选择.png') })
+    }
+  } finally {
+    if (app) await app.evaluate(({ app }) => app.exit(0)).catch(() => {})
+    model.close()
+    await fs.rm(temp, { recursive: true, force: true, maxRetries: 4, retryDelay: 250 })
+  }
+})
+
     await (await openModelChooser(page)).selectOption('1')
     await button(page, '模型设置').click()
     await typed.dispatchEvent('keydown', { key: 'Enter', isComposing: true, keyCode: 229 })
