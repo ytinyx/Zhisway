@@ -5,6 +5,9 @@ import Icon from './Icon.vue'
 import ReviewPane from './ReviewPane.vue'
 import ApprovalCard from './ApprovalCard.vue'
 import ToolReceipt from './ToolReceipt.vue'
+import PaneResizeHandle from './PaneResizeHandle.vue'
+import { usePaneSize } from './paneSizePreference'
+import { resolvePaneWidths } from './paneWidths'
 import { useDesktop } from './useDesktop'
 import { proposedDiff } from './fileDiff'
 import { timeline } from './timeline'
@@ -28,6 +31,16 @@ const sidebarButton = ref<HTMLButtonElement>()
 const follow = ref(true)
 const reviewId = ref('')
 const reviewTab = ref<'request' | 'changes' | null>(null)
+const { size: sidebarWidth, save: saveSidebarWidth } = usePaneSize('sidebar-width')
+const { size: reviewWidth, save: saveReviewWidth, reset: resetReviewWidth } = usePaneSize('review-width')
+const fittedReviewWidth = ref<number>()
+const paneWidths = computed(() => resolvePaneWidths({
+  viewport: width.value,
+  sidebarVisible: sidebar.value,
+  reviewVisible: !!reviewTab.value,
+  sidebarWidth: sidebarWidth.value,
+  reviewWidth: fittedReviewWidth.value ?? reviewWidth.value,
+}))
 const activeApproval = computed(() => run.value?.pending[0])
 const pendingDiff = computed(() => proposedDiff(activeApproval.value))
 const pendingTotals = computed(() => activeApproval.value?.name === 'edit_file' && !pendingDiff.value?.alignmentLimited
@@ -49,8 +62,8 @@ const review = computed(() => {
 const reviewingActive = computed(() => !!activeApproval.value && review.value?.approval?.id === activeApproval.value.id)
 const reviewDiff = computed(() => reviewTab.value !== 'request' ? null
   : reviewingActive.value ? pendingDiff.value : proposedDiff(review.value?.approval))
-const narrow = computed(() => width.value <= 760)
-const overlay = computed(() => width.value - (sidebar.value && !narrow.value ? 220 : 0) < 840)
+const narrow = computed(() => paneWidths.value.narrow)
+const overlay = computed(() => paneWidths.value.overlay)
 const title = computed(() => detail.value?.title ?? (run.value?.timeline.find(item => item.type === 'user.message')?.text?.slice(0, 50) || '新会话'))
 const prompts = [
   { name: '读一份文件', icon: 'doc', text: '请读取 README.md，告诉我当前标题。' },
@@ -64,8 +77,29 @@ const outcomes: Record<string, string> = {
 
 function resize() {
   const wasNarrow = narrow.value
+  if (width.value !== innerWidth) fittedReviewWidth.value = undefined
   width.value = innerWidth
   if (wasNarrow !== narrow.value) sidebar.value = !narrow.value
+}
+function applySidebarWidth(value?: number) {
+  const previousReview = paneWidths.value.review.width
+  sidebarWidth.value = value
+  if (reviewTab.value && !overlay.value && paneWidths.value.review.width > previousReview) {
+    // Keep the opposite edge where it was after fitting the window. A window resize can use its saved size again.
+    fittedReviewWidth.value = previousReview
+  }
+}
+function restoreSidebarWidth() {
+  applySidebarWidth()
+  saveSidebarWidth()
+}
+function applyReviewWidth(value: number) {
+  fittedReviewWidth.value = undefined
+  reviewWidth.value = value
+}
+function restoreReviewWidth() {
+  fittedReviewWidth.value = undefined
+  resetReviewWidth()
 }
 function list(id: string) {
   return (rows.value[id] ?? []).filter(row => row.title.toLowerCase().includes(query.value.trim().toLowerCase()))
@@ -186,6 +220,7 @@ function focusDraft(text: string) { draft.value = text; input.value?.focus() }
 function busyLink() { if (active.value) void select(active.value.workspace_id, active.value.session_id) }
 async function toggleSidebar() {
   sidebar.value = !sidebar.value
+  fittedReviewWidth.value = undefined
   if (sidebar.value && narrow.value) {
     await nextTick()
     document.querySelector<HTMLElement>('.workspace-sidebar button')?.focus()
@@ -213,26 +248,33 @@ onBeforeUnmount(() => {
 
     <div class="layout">
       <button v-if="narrow && sidebar" class="scrim" aria-label="关闭工作区抽屉" @click="sidebar = false; sidebarButton?.focus()" />
-      <aside v-if="sidebar" class="workspace-sidebar" :class="{ drawer: narrow }" aria-label="工作区"
+      <aside v-if="sidebar" id="workspace-sidebar" class="workspace-sidebar" :class="{ drawer: narrow }" aria-label="工作区"
+             :style="{ width: paneWidths.sidebar.width + 'px' }"
              :role="narrow ? 'dialog' : undefined" :aria-modal="narrow || undefined">
-        <header><span>工作区</span><button class="icon-button" type="button" aria-label="打开工作区" title="打开工作区" :disabled="!ready" @click="pick"><Icon name="plus" /></button></header>
-        <div class="search"><Icon name="search" /><input v-model="query" type="search" placeholder="搜索会话" aria-label="搜索会话"></div>
-        <section v-for="item in workspaces" :key="item.id">
-          <div class="workspace-row" :class="{ selected: item.id === wid }">
-            <button type="button" class="project" :title="item.path" @click="select(item.id)"><Icon name="folder" /><span>{{ item.name }}</span></button>
-            <button type="button" class="icon-button" :aria-label="'在' + item.name + '新建会话'" title="新建会话" @click="select(item.id)"><Icon name="compose" /></button>
-          </div>
-          <ul>
-            <li v-for="row in list(item.id)" :key="row.session_id">
-              <button type="button" class="session-row" :class="{ selected: item.id === wid && row.session_id === sid }" :title="sessionLabel(row)" @click="select(item.id, row.session_id)">
-                <span>{{ row.title }}</span><small v-if="active?.workspace_id === item.id && active.session_id === row.session_id"><i class="amber-dot" />{{ active.pending ? '待审批' : '运行中' }}</small>
-              </button>
-            </li>
-            <li v-if="active?.workspace_id === item.id && !rows[item.id]?.some(row => row.session_id === active?.session_id) && !query">
-              <button type="button" class="session-row" @click="busyLink"><span>新会话</span><small><i class="amber-dot" />{{ active.pending ? '待审批' : '运行中' }}</small></button>
-            </li>
-          </ul>
-        </section>
+        <div class="workspace-sidebar-content">
+          <header><span>工作区</span><button class="icon-button" type="button" aria-label="打开工作区" title="打开工作区" :disabled="!ready" @click="pick"><Icon name="plus" /></button></header>
+          <div class="search"><Icon name="search" /><input v-model="query" type="search" placeholder="搜索会话" aria-label="搜索会话"></div>
+          <section v-for="item in workspaces" :key="item.id">
+            <div class="workspace-row" :class="{ selected: item.id === wid }">
+              <button type="button" class="project" :title="item.path" @click="select(item.id)"><Icon name="folder" /><span>{{ item.name }}</span></button>
+              <button type="button" class="icon-button" :aria-label="'在' + item.name + '新建会话'" title="新建会话" @click="select(item.id)"><Icon name="compose" /></button>
+            </div>
+            <ul>
+              <li v-for="row in list(item.id)" :key="row.session_id">
+                <button type="button" class="session-row" :class="{ selected: item.id === wid && row.session_id === sid }" :title="sessionLabel(row)" @click="select(item.id, row.session_id)">
+                  <span>{{ row.title }}</span><small v-if="active?.workspace_id === item.id && active.session_id === row.session_id"><i class="amber-dot" />{{ active.pending ? '待审批' : '运行中' }}</small>
+                </button>
+              </li>
+              <li v-if="active?.workspace_id === item.id && !rows[item.id]?.some(row => row.session_id === active?.session_id) && !query">
+                <button type="button" class="session-row" @click="busyLink"><span>新会话</span><small><i class="amber-dot" />{{ active.pending ? '待审批' : '运行中' }}</small></button>
+              </li>
+            </ul>
+          </section>
+        </div>
+        <PaneResizeHandle class="sidebar-divider" label="调整工作区侧栏宽度" orientation="vertical"
+                          controls="workspace-sidebar" :value="paneWidths.sidebar.width"
+                          :min="paneWidths.sidebar.min" :max="paneWidths.sidebar.max"
+                          @resize="applySidebarWidth" @commit="saveSidebarWidth" @reset="restoreSidebarWidth" />
       </aside>
 
       <main class="chat-main">
@@ -300,10 +342,12 @@ onBeforeUnmount(() => {
 
       <button v-if="reviewTab && overlay" class="scrim review-scrim" type="button" aria-label="关闭审阅覆盖层" tabindex="-1" @click="closeReview" />
       <ReviewPane v-if="reviewTab" :approval="review?.approval" :decision="review?.decision" :overlay="overlay"
+                  :width-range="paneWidths.review"
                   :tab="reviewTab" :changes="changes" :incomplete="activity?.changes_incomplete ?? false"
                   :diff="reviewDiff" :active="reviewingActive" :busy="!!submittingApproval"
                   :available="changesAvailable" @tab="reviewTab = $event" @close="closeReview"
-                  @return-approval="returnApproval" @always="activeApproval && decide(activeApproval.id, 'always')" />
+                  @return-approval="returnApproval" @always="activeApproval && decide(activeApproval.id, 'always')"
+                  @resize="applyReviewWidth" @save-width="saveReviewWidth" @reset-width="restoreReviewWidth" />
     </div>
   </div>
 </template>

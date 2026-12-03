@@ -66,6 +66,17 @@ async function send(page, text) {
   await page.getByRole('textbox', { name: '输入消息' }).press('Enter')
 }
 
+async function dragSeparator(page, separator, dx, dy) {
+  const bounds = await separator.boundingBox()
+  assert.ok(bounds, 'the separator is visible before dragging')
+  const x = bounds.x + bounds.width / 2
+  const y = bounds.y + bounds.height / 2
+  await page.mouse.move(x, y)
+  await page.mouse.down()
+  await page.mouse.move(x + dx, y + dy, { steps: 6 })
+  await page.mouse.up()
+}
+
 async function state(page) {
   return page.evaluate(async () => {
     const boot = await window.zhisway.bootstrap()
@@ -316,7 +327,7 @@ test('Windows Electron selects, streams, audits, approves, stops, and resumes th
   }
 })
 
-test('Windows Electron groups actual changes and preserves the selected diff when a directory collapses', {
+test('Windows Electron groups actual changes and resizes workbench panes without losing the selected diff', {
   timeout: 35000, skip: process.platform !== 'win32',
 }, async () => {
   const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'zhisway-changes-'))
@@ -328,6 +339,8 @@ test('Windows Electron groups actual changes and preserves the selected diff whe
     const opened = await pilot(path.join(temp, 'profile'))
     app = opened.app
     const page = opened.page
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1440, 840))
+    await page.waitForFunction(() => innerWidth === 1440)
     await pick(app, page, workspace)
     await page.getByRole('heading', { name: '知你所想 隧你所托' }).waitFor()
     await send(page, '生成目录变更样例')
@@ -361,6 +374,86 @@ test('Windows Electron groups actual changes and preserves the selected diff whe
     assert.match(await pane.locator('.diff-scroll').innerText(), /# 使用指南/)
     await single.click()
     assert.match(await pane.locator('.diff-scroll').innerText(), /enabled = true/)
+
+    const left = page.getByRole('separator', { name: '调整工作区侧栏宽度', exact: true })
+    const right = page.getByRole('separator', { name: '调整审阅栏宽度', exact: true })
+    const list = page.getByRole('separator', { name: '调整变更文件列表高度', exact: true })
+    assert.equal(await left.count(), 1, 'the workspace and chat share a draggable separator')
+    assert.equal(await right.count(), 1, 'the chat and review share a draggable separator')
+    assert.equal(await list.count(), 1, 'the file list and diff share a draggable separator')
+    for (const [separator, orientation] of [[left, 'vertical'], [right, 'vertical'], [list, 'horizontal']]) {
+      assert.equal(await separator.getAttribute('aria-orientation'), orientation)
+    }
+
+    const size = (selector, dimension = 'width') =>
+      page.locator(selector).evaluate((node, property) => node.getBoundingClientRect()[property], dimension)
+    const initialSidebar = await size('.workspace-sidebar')
+    const initialChat = await size('.chat-main')
+    await dragSeparator(page, left, 80, 0)
+    const widerSidebar = await size('.workspace-sidebar')
+    const narrowerChat = await size('.chat-main')
+    assert.ok(widerSidebar >= initialSidebar + 74)
+    assert.ok(narrowerChat <= initialChat - 74)
+
+    const initialReview = await size('.review')
+    await dragSeparator(page, right, -90, 0)
+    const widerReview = await size('.review')
+    assert.ok(widerReview >= initialReview + 84)
+    assert.ok(await size('.chat-main') <= narrowerChat - 84)
+    assert.equal(await page.locator('.review.overlay').count(), 0)
+
+    const initialList = await size('.change-list', 'height')
+    await dragSeparator(page, list, 0, 100)
+    const tallerList = await size('.change-list', 'height')
+    assert.ok(tallerList >= initialList + 94)
+    assert.match(await pane.locator('.diff-scroll').innerText(), /enabled = true/)
+
+    await page.reload()
+    await button(page, '本轮变更').click()
+    await list.waitFor()
+    assert.ok(Math.abs(await size('.workspace-sidebar') - widerSidebar) < 2)
+    assert.ok(Math.abs(await size('.review') - widerReview) < 2)
+    assert.ok(Math.abs(await size('.change-list', 'height') - tallerList) < 2)
+
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1080, 840))
+    await page.waitForFunction(() => innerWidth === 1080)
+    assert.equal(await page.locator('.review.overlay').count(), 0)
+    const fittedSidebar = await size('.workspace-sidebar')
+    const fittedReview = await size('.review')
+    const fittedChat = await size('.chat-main')
+    assert.ok(fittedReview < widerReview)
+    await dragSeparator(page, left, -50, 0)
+    assert.ok(await size('.workspace-sidebar') <= fittedSidebar - 44)
+    assert.ok(Math.abs(await size('.review') - fittedReview) < 2, 'the fitted review width stays fixed when dragging the sidebar')
+    assert.ok(await size('.chat-main') >= fittedChat + 44)
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1440, 840))
+    await page.waitForFunction(expected => innerWidth === 1440
+      && Math.abs(document.querySelector('.review').getBoundingClientRect().width - expected) < 2, widerReview)
+    await left.dblclick()
+    assert.ok(Math.abs(await size('.workspace-sidebar') - initialSidebar) < 2)
+    await right.dblclick()
+    assert.ok(Math.abs(await size('.review') - initialReview) < 2)
+    await list.dblclick()
+    assert.ok(Math.abs(await size('.change-list', 'height') - initialList) < 2)
+
+    await dragSeparator(page, right, -500, 0)
+    assert.ok(await size('.chat-main') >= 320, 'the docked review cannot squeeze the chat below a usable width')
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(700, 620))
+    await page.waitForSelector('.review.overlay')
+    assert.equal(await page.locator('.workspace-sidebar').count(), 0)
+    const initialOverlay = await size('.review')
+    await dragSeparator(page, right, 85, 0)
+    assert.ok(await size('.review') <= initialOverlay - 79)
+    assert.equal(await page.locator('.review.overlay').count(), 1)
+
+    await page.keyboard.press('Escape')
+    await button(page, '展开工作区侧栏').click()
+    await page.locator('.workspace-sidebar.drawer').waitFor()
+    const initialDrawer = await size('.workspace-sidebar')
+    await dragSeparator(page, left, 60, 0)
+    assert.ok(await size('.workspace-sidebar') >= initialDrawer + 54)
+    assert.equal(await page.locator('.workspace-sidebar.drawer').count(), 1)
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
   } finally {
     if (app) await app.evaluate(({ app }) => app.exit(0)).catch(() => {})
     model.close()

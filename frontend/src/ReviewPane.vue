@@ -1,18 +1,32 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed } from 'vue'
 import DiffView from './DiffView.vue'
 import Icon from './Icon.vue'
+import PaneResizeHandle from './PaneResizeHandle.vue'
 import RunChangesPane from './RunChangesPane.vue'
 import type { Approval, FileChange } from './protocol'
 import type { FileDiff } from './fileDiff'
+import type { resolvePaneWidths } from './paneWidths'
 
 const props = defineProps<{
   approval?: Approval; decision?: string; overlay: boolean; tab: 'request' | 'changes'
   changes: FileChange[]; incomplete: boolean; available: boolean
   diff?: FileDiff | null; active: boolean; busy: boolean
+  widthRange: ReturnType<typeof resolvePaneWidths>['review']
 }>()
-const emit = defineEmits<{ close: []; tab: [tab: 'request' | 'changes']; returnApproval: []; always: [] }>()
-const wide = ref(false)
+const emit = defineEmits<{
+  close: []; tab: [tab: 'request' | 'changes']; returnApproval: []; always: []
+  resize: [width: number]; saveWidth: []; resetWidth: []
+}>()
+const wide = computed(() => props.widthRange.width > props.widthRange.defaultWidth)
+
+function toggleWidth() {
+  if (wide.value) emit('resetWidth')
+  else {
+    emit('resize', props.widthRange.max)
+    emit('saveWidth')
+  }
+}
 const path = computed(() => typeof props.approval?.args.path === 'string' ? props.approval.args.path : '')
 const command = computed(() => typeof props.approval?.args.command === 'string' ? props.approval.args.command : '')
 const writing = computed(() => props.approval?.name === 'write_file')
@@ -28,12 +42,17 @@ const status = computed(() => {
 </script>
 
 <template>
-  <aside class="review" :class="{ overlay, wide }" :role="overlay ? 'dialog' : 'region'"
+  <aside id="review-pane" class="review" :class="{ overlay }" :role="overlay ? 'dialog' : 'region'"
+         :style="{ width: widthRange.width + 'px' }"
          :aria-modal="overlay || undefined" aria-label="审阅栏">
+    <PaneResizeHandle class="review-divider" label="调整审阅栏宽度" orientation="vertical" :direction="-1"
+                      controls="review-pane" :value="widthRange.width" :min="widthRange.min" :max="widthRange.max"
+                      @resize="emit('resize', $event)" @commit="emit('saveWidth')" @reset="emit('resetWidth')" />
     <header class="review-tabs">
       <button v-if="approval" type="button" :aria-pressed="tab === 'request'" @click="emit('tab', 'request')">当前请求</button>
       <button type="button" :aria-pressed="tab === 'changes'" @click="emit('tab', 'changes')">本轮变更 <small>{{ changes.length }}</small></button>
-      <button v-if="!overlay" type="button" class="icon-button review-resize" :aria-pressed="wide" :aria-label="wide ? '还原审阅栏宽度' : '加宽审阅栏'" @click="wide = !wide">↔</button>
+      <button v-if="!overlay" type="button" class="icon-button review-resize" :aria-pressed="wide" :aria-label="wide ? '还原审阅栏宽度' : '加宽审阅栏'"
+              :disabled="!wide && widthRange.max === widthRange.defaultWidth" @click="toggleWidth">↔</button>
       <button type="button" class="icon-button review-close" aria-label="关闭审阅栏" title="关闭审阅栏" @click="emit('close')"><Icon name="close" /></button>
     </header>
     <RunChangesPane v-if="tab === 'changes' || !approval" v-bind="{ changes, incomplete, available }" />
