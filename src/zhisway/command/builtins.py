@@ -1,0 +1,83 @@
+from functools import partial
+
+from .command import Command, CommandError, CommandUsage, Kind
+from .registry import CommandRegistry
+from .ui import UI
+
+REVIEW_DIRECTIVE = (
+    "请审查当前代码变更。先了解实际变更，再指出逻辑缺陷、回归风险、"
+    "安全问题和缺少的测试。提供可定位的证据与影响。"
+)
+
+
+async def _help(registry: CommandRegistry, ui: UI, args: str) -> None:
+    if args:
+        command = registry.lookup(args)
+        if command is None:
+            raise CommandError("未知命令。输入 /help 查看可用命令。")
+        alias = "、".join(f"/{name}" for name in command.aliases)
+        lines = [command.description, f"用法 {command.usage or '/' + command.name}"]
+        if alias:
+            lines.append(f"别名 {alias}")
+        ui.output("\n".join(lines))
+        return
+    commands = registry.visible()
+    width = max(len(command.name) for command in commands)
+    ui.output(
+        "\n".join(
+            f"/{command.name:<{width}}  {command.description}" for command in commands
+        )
+    )
+
+
+async def _run(name: str, ui: UI, args: str, *, accepts_args: bool = False) -> None:
+    if args and not accepts_args:
+        raise CommandUsage
+    await ui.run(name, args)
+
+
+def _plan_kind(args: str) -> Kind:
+    return Kind.PROMPT if args else Kind.UI
+
+
+def register_builtins(registry: CommandRegistry) -> None:
+    registry.register(
+        Command(
+            "help",
+            "显示命令帮助",
+            Kind.LOCAL,
+            partial(_help, registry),
+            ("h", "?"),
+            usage="/help [命令]",
+        )
+    )
+    for name, description, kind, aliases in (
+        ("compact", "手动压缩上下文", Kind.UI, ("c",)),
+        ("do", "按计划开始执行", Kind.PROMPT, ()),
+        ("exit", "退出终端会话", Kind.UI, ()),
+        ("memory", "查看长期记忆", Kind.LOCAL, ()),
+        ("resume", "选择历史会话", Kind.UI, ()),
+        ("status", "查看模型与会话状态", Kind.LOCAL, ("s",)),
+    ):
+        registry.register(
+            Command(name, description, kind, partial(_run, name), aliases)
+        )
+    registry.register(
+        Command(
+            "plan",
+            "进入计划模式",
+            _plan_kind,
+            partial(_run, "plan", accepts_args=True),
+            ("p",),
+            usage="/plan [任务]",
+        )
+    )
+    registry.register(
+        Command(
+            "review",
+            "发起代码审查",
+            Kind.PROMPT,
+            partial(_run, "review", accepts_args=True),
+            usage="/review [关注点]",
+        )
+    )

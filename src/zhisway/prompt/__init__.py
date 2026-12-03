@@ -5,7 +5,9 @@ CAT_BANNER = " /\\_/\\\n( ^.^ )\n > v <"
 
 
 def render_banner(version: str, cwd: str) -> str:
-    return "\n".join((CAT_BANNER, f"Zhisway {version}", cwd, "就绪"))
+    return "\n".join(
+        (CAT_BANNER, f"Zhisway {version}", cwd, "就绪 · 输入 /help 查看命令")
+    )
 
 
 def assemble_system(modules: list[Module]) -> str:

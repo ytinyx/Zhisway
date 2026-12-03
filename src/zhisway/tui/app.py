@@ -17,6 +17,8 @@ from textual.widgets import OptionList, RichLog, Static, TextArea
 from .. import __version__
 from ..agent import ApprovalRequest, Mode
 from ..agent.runtime import ExtractionScheduler, SessionRuntime
+from ..command import CommandRegistry, dispatch, parse_command
+from ..command.builtins import register_builtins
 from ..compact.state import SessionContext
 from ..config import ProviderConfig, effective_context_window
 from ..conversation import Conversation
@@ -34,7 +36,8 @@ from ..session import (
     list_sessions,
 )
 from ..tool import Registry, Result
-from .commands import dispatch_command
+from .commands import TerminalCommands
+from .complete import CompletionMenu
 from .resume import ResumeError, ResumePicker, prepare_resume
 from .select import provider_at, provider_options
 from .stream import _consume_agent_events, _consume_compact, _refresh_streaming, _tick
@@ -60,7 +63,40 @@ class ChatInput(TextArea):
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("enter", "submit", "提交", priority=True),
         Binding("shift+enter,ctrl+j", "newline", "换行", priority=True),
+        Binding("up", "navigate_completion(-1)", show=False, priority=True),
+        Binding("down", "navigate_completion(1)", show=False, priority=True),
+        Binding("tab", "fill_completion", show=False, priority=True),
     ]
+
+    def __init__(self, registry: CommandRegistry, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.registry = registry
+
+    def _menu(self) -> CompletionMenu:
+        return self.screen.query_one("#completion", CompletionMenu)
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action in ("navigate_completion", "fill_completion"):
+            return self.has_focus and bool(self._menu().display)
+        return super().check_action(action, parameters)
+
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        if event.text_area is self and self.has_focus:
+            self._menu().sync(self.text)
+
+    def on_blur(self) -> None:
+        self._menu().dismiss(self.text)
+
+    def action_navigate_completion(self, delta: int) -> None:
+        self._menu().move(delta)
+
+    def action_fill_completion(self) -> None:
+        menu = self._menu()
+        selected = menu.selected()
+        if selected:
+            self.load_text(selected)
+            self.move_cursor((0, len(selected)))
+        menu.dismiss(self.text)
 
     class Submitted(Message):
         def __init__(self, text: str) -> None:
@@ -68,7 +104,14 @@ class ChatInput(TextArea):
             self.text = text
 
     def action_submit(self) -> None:
-        self.post_message(self.Submitted(self.text))
+        menu = self._menu()
+        text = self.text
+        if menu.display:
+            exact = self.registry.lookup(text)
+            if menu.moved or (exact is None and text != "/"):
+                text = menu.selected() or text
+            menu.dismiss(self.text)
+        self.post_message(self.Submitted(text))
 
     def action_newline(self) -> None:
         start, end = self.selection
@@ -91,7 +134,7 @@ class ZhiswayApp(App[None]):
     TITLE = "Zhisway"
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("ctrl+c", "interrupt_or_quit", "取消或退出", priority=True),
-        Binding("escape", "cancel_turn", "取消本轮", priority=True),
+        Binding("escape", "cancel_or_dismiss_completion", "取消本轮", priority=True),
         Binding("shift+tab", "cycle_mode", "切换权限模式", priority=True),
     ]
     CSS = """
@@ -176,6 +219,9 @@ class ZhiswayApp(App[None]):
         super().__init__(driver_class=driver_class)
         self.providers = providers
         self._tools = registry if registry is not None else Registry()
+        self._commands = CommandRegistry()
+        register_builtins(self._commands)
+        self._command_ui = TerminalCommands(self)
         self._secrets = tuple(provider.api_key for provider in providers)
         self._call_log = call_log
         self.state = SessionState.SELECTING if len(providers) > 1 else SessionState.IDLE
@@ -229,7 +275,12 @@ class ZhiswayApp(App[None]):
                 )
             with Horizontal(id="composer"):
                 yield Static("❯", id="input-prompt", markup=False)
-                yield ChatInput(id="input", placeholder="输入问题 · Shift+Enter 换行")
+                yield ChatInput(
+                    self._commands,
+                    id="input",
+                    placeholder="输入问题 · Shift+Enter 换行",
+                )
+            yield CompletionMenu(self._commands)
             yield Static(id="statusbar", markup=False)
 
     async def on_mount(self) -> None:
@@ -291,11 +342,16 @@ class ZhiswayApp(App[None]):
         await self.submit(event.text)
 
     async def submit(self, text: str) -> None:
-        if self.state is not SessionState.IDLE or not text.strip():
-            if text.strip() == "/resume":
-                composer = self.query_one("#input", ChatInput)
-                if composer.text == text:
-                    composer.clear()
+        if not text.strip() or self.state is SessionState.SELECTING:
+            return
+        parsed = parse_command(text)
+        composer = self.query_one("#input", ChatInput)
+        if self.state is not SessionState.IDLE:
+            if parsed is None:
+                return
+            if composer.text == text:
+                composer.clear()
+            if parsed.name == "resume":
                 reason = "当前操作进行中"
                 if self._approval:
                     reason = "正在等待工具审批"
@@ -303,11 +359,11 @@ class ZhiswayApp(App[None]):
                 elif self.state is SessionState.RESUMING:
                     reason = "正在恢复会话"
                 self._append_log(Text(f"{reason}，请稍后恢复会话。", style="dim"))
+                return
+            await dispatch(self._commands, self._command_ui, text)
             return
-        self.query_one("#input", ChatInput).clear()
-        if text.strip().startswith("/"):
-            await dispatch_command(self, text.strip())
-        else:
+        composer.clear()
+        if not await dispatch(self._commands, self._command_ui, text):
             self._start_turn(text)
 
     def _start_turn(self, text: str, *, origin: Origin = "user") -> None:
@@ -573,6 +629,14 @@ class ZhiswayApp(App[None]):
                 self._append_log(Text("已取消恢复。", style="dim"))
         elif self._turn_cancel is not None:
             self._turn_cancel.set()
+
+    def action_cancel_or_dismiss_completion(self) -> None:
+        composer = self.query_one("#input", ChatInput)
+        menu = self.query_one("#completion", CompletionMenu)
+        if menu.display and composer.has_focus:
+            menu.dismiss(composer.text)
+        else:
+            self.action_cancel_turn()
 
     def action_cycle_mode(self) -> None:
         if self.state is SessionState.IDLE:
