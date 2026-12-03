@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { describeChange } from './changeDirectories'
+import ChangeFileList from './ChangeFileList.vue'
 import DiffView from './DiffView.vue'
-import Icon from './Icon.vue'
 import type { FileChange } from './protocol'
 
 const props = defineProps<{ changes: FileChange[]; incomplete: boolean; available: boolean }>()
 const selectedKey = ref('')
 const selected = computed(() => props.changes.find(file => file.key === selectedKey.value) ?? props.changes[0])
+const selectedRow = computed(() => selected.value && describeChange(selected.value))
 watch(selected, file => { selectedKey.value = file?.key ?? '' }, { immediate: true })
 const rows = computed(() => {
   let followsContext = true
@@ -37,19 +39,15 @@ const labels: Record<string, string> = {
       <p v-if="!available" class="why">出于保留期限或服务重启，本轮运行快照不可用。可从对话查看已保存的工具回执。</p>
       <p v-else class="why">本轮暂无已确认的文件变更。</p>
     </div>
-    <template v-else>
-      <div class="changed-files" role="group" aria-label="本轮已写入的文件">
-        <button v-for="file in changes" :key="file.key" type="button" class="actual-file"
-                :aria-pressed="selected.key === file.key" @click="selectedKey = file.key">
-          <Icon name="doc" /><span class="changed-path" :title="file.path">{{ file.path }}</span>
-          <small>{{ file.kind === 'added' ? '新增' : '修改' }}</small>
-          <span v-if="file.added !== null || file.removed !== null" class="line-counts">
-            <i v-if="file.added !== null" class="added">+{{ file.added }}</i>
-            <i v-if="file.removed !== null" class="removed">−{{ file.removed }}</i>
-          </span>
-        </button>
-      </div>
-      <header class="review-file selected-file"><h2 :title="selected.path">{{ selected.path }}</h2></header>
+    <template v-else-if="selectedRow">
+      <ChangeFileList :changes="changes" :selected-key="selected.key" @select="selectedKey = $event" />
+      <header class="review-file selected-file">
+        <h2 :title="selected.path"><span v-if="selectedRow.parent" class="selected-parent">{{ selectedRow.parent }}/</span>{{ selectedRow.name }}</h2>
+        <span v-if="selected.added || selected.removed" class="line-counts change-counts">
+          <i v-if="selected.added" class="added">+{{ selected.added }}</i>
+          <i v-if="selected.removed" class="removed">−{{ selected.removed }}</i>
+        </span>
+      </header>
       <p v-if="selected.truncated" class="notice review-note">差异预览已截断。</p>
       <DiffView v-if="selected.preview === 'ready' && rows.length" :key="selected.key" :rows="rows" :label="selected.path + ' 的实际差异'" />
       <div v-else class="review-placeholder">

@@ -316,6 +316,58 @@ test('Windows Electron selects, streams, audits, approves, stops, and resumes th
   }
 })
 
+test('Windows Electron groups actual changes and preserves the selected diff when a directory collapses', {
+  timeout: 35000, skip: process.platform !== 'win32',
+}, async () => {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'zhisway-changes-'))
+  const workspace = path.join(temp, 'workspace')
+  const model = await modelFixture()
+  let app
+  try {
+    await fixtureWorkspace(workspace, model.port)
+    const opened = await pilot(path.join(temp, 'profile'))
+    app = opened.app
+    const page = opened.page
+    await pick(app, page, workspace)
+    await page.getByRole('heading', { name: '知你所想 隧你所托' }).waitFor()
+    await send(page, '生成目录变更样例')
+    for (const name of ['config/defaults.toml', 'docs/guide.md', 'docs/api.md']) {
+      const approval = page.getByRole('region', { name: '当前审批' })
+      await approval.getByText('写入 ' + name, { exact: true }).waitFor()
+      await approval.getByRole('button', { name: '允许本次', exact: true }).click()
+    }
+    await wait(page, '目录变更已写入。')
+    assert.equal(await fs.readFile(path.join(workspace, 'docs/api.md'), 'utf8'), '# 接口说明\n')
+    await button(page, '本轮变更').click()
+
+    const pane = page.locator('.run-changes')
+    const folder = pane.getByRole('button', { name: 'docs 2 个文件', exact: true })
+    assert.equal(await folder.count(), 1, 'the two confirmed docs changes share one directory row')
+    assert.equal(await folder.getAttribute('aria-expanded'), 'false')
+    assert.equal(await pane.locator('.file-folder').count(), 1)
+    const single = pane.locator('.actual-file').filter({ hasText: 'defaults.toml' })
+    assert.equal(await single.locator('.file-name').innerText(), 'defaults.toml')
+    assert.equal(await single.locator('.file-parent').innerText(), 'config')
+    assert.doesNotMatch(await single.innerText(), /−0/)
+
+    await folder.press('Enter')
+    assert.equal(await folder.getAttribute('aria-expanded'), 'true')
+    const guide = pane.locator('.actual-file').filter({ hasText: 'guide.md' })
+    await guide.click()
+    assert.equal(await guide.getAttribute('aria-pressed'), 'true')
+    assert.match(await pane.locator('.diff-scroll').innerText(), /# 使用指南/)
+    await folder.click()
+    assert.equal(await guide.isVisible(), false)
+    assert.match(await pane.locator('.diff-scroll').innerText(), /# 使用指南/)
+    await single.click()
+    assert.match(await pane.locator('.diff-scroll').innerText(), /enabled = true/)
+  } finally {
+    if (app) await app.evaluate(({ app }) => app.exit(0)).catch(() => {})
+    model.close()
+    await fs.rm(temp, { recursive: true, force: true, maxRetries: 4, retryDelay: 250 })
+  }
+})
+
 test('startup recovers after unavailable Python and rejects another window', {
   timeout: 50000, skip: process.platform !== 'win32',
 }, async () => {

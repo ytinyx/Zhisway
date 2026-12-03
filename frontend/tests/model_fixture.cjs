@@ -41,7 +41,15 @@ async function modelFixture() {
       finish('tool_calls')
     }
     send({ role: 'assistant' })
-    if (question.includes('慢速')) {
+    if (question === '生成目录变更样例') {
+      const writes = [
+        ['layout-defaults', 'write_file', { path: 'config/defaults.toml', content: 'enabled = true\n' }],
+        ['layout-guide', 'write_file', { path: 'docs/guide.md', content: '# 使用指南\n' }],
+        ['layout-api', 'write_file', { path: 'docs/api.md', content: '# 接口说明\n' }],
+      ]
+      if (results.length < writes.length) tools([writes[results.length]])
+      else { send({ content: '目录变更已写入。' }); finish('stop') }
+    } else if (question.includes('慢速')) {
       send({ content: '正在逐字输出' })
       const delayed = setTimeout(() => { send({ content: '这句不应保存' }); finish('stop') }, 18000)
       res.on('close', () => clearTimeout(delayed))
