@@ -1,13 +1,17 @@
+import os
 import re
+import subprocess
 from dataclasses import dataclass
+from io import StringIO
 from pathlib import Path
 
-from ..permission.sandbox import is_protected_setting
+from rich.markdown import Markdown
+
+from ..permission.sandbox import is_protected_setting, protected_setting_paths
 
 _PROJECT_FILES = ("ZHISWAY.md", "AGENTS.md", ".zhisway/ZHISWAY.md")
 _USER_FILES = ("ZHISWAY.md", "AGENTS.md")
 _MAX_INCLUDE_DEPTH = 5
-_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _INCLUDE = re.compile(r"@include\s+(.+)|@((?:\./|\.\./|~/|/).+)")
 
 
@@ -15,25 +19,47 @@ class _RejectedInstruction(ValueError):
     """Carries a diagnostic safe to render without the rejected path or data."""
 
 
+def _configuration_root(path: Path) -> Path:
+    parent = path.parent
+    return parent.parent if parent.name.casefold() == ".zhisway" else parent
+
+
+def _configuration_targets(roots: tuple[Path, ...]) -> frozenset[str]:
+    targets: set[str] = set()
+    for root in roots:
+        for path in protected_setting_paths(root):
+            try:
+                targets.add(path.resolve(strict=True).as_posix().casefold())
+            except (OSError, RuntimeError, ValueError):
+                continue
+    return frozenset(targets)
+
+
 @dataclass(frozen=True)
 class _Scope:
     root: Path
     home: Path
-    configuration_roots: tuple[Path, ...]
+    protected_targets: frozenset[str]
 
     def resolve(self, source: Path) -> Path:
+        # Check the named path before resolve() drops any protected symlink name.
+        lexical = Path(os.path.normpath(source))
+        local_root = _configuration_root(lexical)
+        if is_protected_setting(None, lexical.relative_to(local_root).as_posix()):
+            raise _RejectedInstruction("受保护配置")
+
         target = source.resolve(strict=True)
         if not target.is_relative_to(self.root):
             raise _RejectedInstruction("路径越界")
 
-        # Some instructions are in subdirectories with their own project config.
-        parent = target.parent
-        local_root = parent.parent if parent.name.casefold() == ".zhisway" else parent
-        for root in dict.fromkeys((*self.configuration_roots, local_root)):
-            if target.is_relative_to(root) and is_protected_setting(
-                root, target.relative_to(root).as_posix()
-            ):
-                raise _RejectedInstruction("受保护配置")
+        local_root = _configuration_root(target)
+        if (
+            target.as_posix().casefold() in self.protected_targets
+            or is_protected_setting(
+                local_root, target.relative_to(local_root).as_posix()
+            )
+        ):
+            raise _RejectedInstruction("受保护配置")
         if not target.is_file():
             raise _RejectedInstruction("需要普通文件")
         return target
@@ -42,12 +68,35 @@ class _Scope:
 def _project_directories(work_dir: Path) -> tuple[Path, ...]:
     directories = (work_dir, *work_dir.parents)
     for index, directory in enumerate(directories):
-        marker = directory / ".git"
         try:
-            if marker.is_dir() or marker.is_file():
-                return directories[: index + 1]
-        except OSError:
+            (directory / ".git").lstat()
+        except FileNotFoundError:
             continue
+        except OSError:
+            break
+        # A malformed nearer marker must not expand the search to a parent repository.
+        overrides = {
+            "GIT_DIR",
+            "GIT_COMMON_DIR",
+            "GIT_WORK_TREE",
+            "GIT_IMPLICIT_WORK_TREE",
+        }
+        env = {key: value for key, value in os.environ.items() if key not in overrides}
+        try:
+            root = subprocess.run(
+                ["git", "rev-parse", "--show-toplevel"],
+                cwd=directory,
+                capture_output=True,
+                check=True,
+                encoding="utf-8",
+                env=env,
+                timeout=2,
+            ).stdout.rstrip("\r\n")
+            if Path(root).resolve(strict=True) == directory:
+                return directories[: index + 1]
+        except (OSError, RuntimeError, UnicodeError, subprocess.SubprocessError):
+            pass
+        break
     return (work_dir,)
 
 
@@ -79,25 +128,19 @@ def _read_instruction(source: Path, scope: _Scope, ancestry: tuple[Path, ...]) -
     except UnicodeDecodeError:
         raise _RejectedInstruction("UTF-8 解码失败") from None
 
+    fenced_lines = {
+        index
+        for token in Markdown(content).parsed
+        if token.type == "fence" and token.map is not None
+        for index in range(*token.map)
+    }
     rendered: list[str] = []
-    fence = ""
-    for line in content.splitlines(keepends=True):
-        body = line.rstrip("\r\n")
-        marker = _FENCE.fullmatch(body)
-        if fence:
-            if marker:
-                delimiter, trailing = marker.groups()
-                if delimiter.startswith(fence) and not trailing.strip():
-                    fence = ""
+    for index, line in enumerate(StringIO(content, newline="")):
+        if index in fenced_lines:
             rendered.append(line)
             continue
-        if marker:
-            delimiter, trailing = marker.groups()
-            if delimiter[0] == "~" or delimiter[0] not in trailing:
-                fence = delimiter
-                rendered.append(line)
-                continue
 
+        body = line.rstrip("\r\n")
         include = _INCLUDE.fullmatch(body.strip())
         if not include:
             rendered.append(line)
@@ -116,9 +159,10 @@ def load_instructions(work_dir: Path, *, user_home: Path | None = None) -> str:
     work_dir = work_dir.resolve()
     home = (Path.home() if user_home is None else user_home).resolve()
     directories = _project_directories(work_dir)
-    project = _Scope(directories[-1], home, directories)
+    protected_targets = _configuration_targets((*directories, home))
+    project = _Scope(directories[-1], home, protected_targets)
     # Keep the user boundary anchored in the home directory even if .zhisway is a link.
-    user = _Scope(home / ".zhisway", home, (home,))
+    user = _Scope(home / ".zhisway", home, protected_targets)
     project_paths = [
         work_dir / "ZHISWAY.local.md",
         *(directory / file for directory in directories for file in _PROJECT_FILES),

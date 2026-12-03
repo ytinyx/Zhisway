@@ -1,3 +1,4 @@
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -9,6 +10,7 @@ def _write(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8", newline="\n")
 
 
+@pytest.mark.skipif(shutil.which("git") is None, reason="Git unavailable")
 def test_loads_local_project_and_user_instructions_in_priority_order(tmp_path):
     from zhisway.instructions import load_instructions
 
@@ -66,6 +68,81 @@ def test_without_git_uses_only_the_startup_directory(tmp_path):
     assert "上层哨兵" not in rendered
 
 
+@pytest.mark.parametrize("marker", ["无效仓库标记", "gitdir: missing-metadata\n", None])
+def test_invalid_git_marker_does_not_extend_the_workspace(tmp_path, marker):
+    from zhisway.instructions import load_instructions
+
+    parent = tmp_path / "project"
+    work_dir = parent / "nested"
+    _write(parent / "AGENTS.md", "工作区之外的父层")
+    _write(work_dir / "AGENTS.md", "启动目录指令\n@../parent-notes.md")
+    _write(parent / "parent-notes.md", "工作区之外的引用")
+    if marker is None:
+        (parent / ".git").mkdir()
+    else:
+        _write(parent / ".git", marker)
+
+    rendered = load_instructions(work_dir, user_home=tmp_path / "home")
+
+    assert "启动目录指令" in rendered
+    assert "工作区之外" not in rendered
+    assert "路径越界" in rendered
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="Git unavailable")
+def test_linked_worktree_loads_its_own_root_instructions(tmp_path):
+    from zhisway.instructions import load_instructions
+
+    repository = tmp_path / "repo"
+    worktree = tmp_path / "工作树"
+    subprocess.run(
+        ["git", "init", "--quiet", str(repository)], check=True, capture_output=True
+    )
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repository),
+            "-c",
+            "user.name=Zhisway",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "Fixture",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repository),
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            str(worktree),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    work_dir = worktree / "subdir"
+    _write(repository / "AGENTS.md", "主仓库指令")
+    _write(worktree / "AGENTS.md", "真实工作树根指令")
+    _write(work_dir / "AGENTS.md", "工作树当前目录指令")
+
+    rendered = load_instructions(work_dir, user_home=tmp_path / "home")
+
+    assert rendered.index("工作树当前目录指令") < rendered.index("真实工作树根指令")
+    assert "主仓库指令" not in rendered
+
+
 def test_keeps_fenced_examples_and_expands_includes_outside_fences(tmp_path):
     from zhisway.instructions import load_instructions
 
@@ -98,6 +175,21 @@ def test_keeps_fenced_examples_and_expands_includes_outside_fences(tmp_path):
     assert fenced in rendered
     for expected in ("带空格的文件", "相对文件", "绝对路径", "用户引用"):
         assert rendered.count(expected) == 1
+
+
+def test_preserves_fenced_examples_inside_a_nested_markdown_list(tmp_path):
+    from zhisway.instructions import load_instructions
+
+    fenced = "- 一级\n  - 二级示例\n\n    ```markdown\n    @./guidance.md\n    ```\n"
+    (tmp_path / "ZHISWAY.md").write_bytes(
+        (fenced + "\n@./guidance.md\n").replace("\n", "\r\n").encode()
+    )
+    _write(tmp_path / "guidance.md", "真实引用正文")
+
+    rendered = load_instructions(tmp_path, user_home=tmp_path / "home")
+
+    assert fenced.replace("\n", "\r\n") in rendered
+    assert rendered.count("真实引用正文") == 1
 
 
 def test_include_depth_counts_the_top_level_and_rejects_cycles(tmp_path):
@@ -179,6 +271,50 @@ def test_rejects_linked_sources_outside_scope_and_aliases_of_configs(tmp_path):
 
     assert "哨兵" not in rendered
     assert "越界" in rendered and rendered.count("配置") == 2
+
+
+@pytest.mark.parametrize("config_layer", ["project", "user"])
+def test_shares_known_config_targets_between_instruction_scopes(tmp_path, config_layer):
+    from zhisway.instructions import load_instructions
+
+    work_dir = tmp_path / "work"
+    home = tmp_path / "home"
+    scopes = {"project": work_dir, "user": home / ".zhisway"}
+    instruction_layer = "user" if config_layer == "project" else "project"
+    config = work_dir / ".zhisway" if config_layer == "project" else scopes["user"]
+    config.mkdir(parents=True)
+    target = scopes[instruction_layer] / "details.md"
+    _write(target, "另一层配置内容哨兵")
+    _write(scopes[instruction_layer] / "ZHISWAY.md", "@./details.md")
+    try:
+        (config / "config.yaml").symlink_to(target)
+    except OSError as error:
+        pytest.skip(f"无法创建符号链接：{error}")
+
+    rendered = load_instructions(work_dir, user_home=home)
+
+    assert "另一层配置内容哨兵" not in rendered
+    assert "受保护配置" in rendered
+
+
+def test_rejects_a_nested_protected_config_path_before_following_its_link(tmp_path):
+    from zhisway.instructions import load_instructions
+
+    work_dir = tmp_path / "work"
+    target = work_dir / "notes.md"
+    config_dir = work_dir / "child" / ".zhisway"
+    _write(target, "嵌套配置内容哨兵")
+    _write(work_dir / "ZHISWAY.md", "@./child/.zhisway/config.yaml")
+    config_dir.mkdir(parents=True)
+    try:
+        (config_dir / "config.yaml").symlink_to(target)
+    except OSError as error:
+        pytest.skip(f"无法创建符号链接：{error}")
+
+    rendered = load_instructions(work_dir, user_home=tmp_path / "home")
+
+    assert "嵌套配置内容哨兵" not in rendered
+    assert "受保护配置" in rendered
 
 
 def test_deduplicates_top_level_sources_with_the_same_real_path(tmp_path):

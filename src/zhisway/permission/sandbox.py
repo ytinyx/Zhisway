@@ -1,3 +1,4 @@
+from collections.abc import Iterator
 from pathlib import Path
 
 _LOCAL_SETTINGS = {
@@ -34,6 +35,10 @@ def is_protected_setting(root: Path | None, target: str) -> bool:
         for entry in _LOCAL_SETTINGS
         if (resolved := project_target(root, entry)) is not None
     )
+
+
+def protected_setting_paths(root: Path) -> Iterator[Path]:
+    return (root / entry for entry in _LOCAL_SETTINGS)
 
 
 def search_pattern_is_relative(pattern: str) -> bool:
