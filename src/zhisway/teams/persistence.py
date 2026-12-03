@@ -17,8 +17,8 @@ def safe_path(path: Path) -> Path:
 @contextmanager
 def locked(path: Path) -> Iterator[None]:
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
         safe_path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
         for _ in range(30):
             handle = try_file_lock(path)
             if handle is not None:
@@ -50,6 +50,7 @@ def read(path: Path, default: dict | None = None) -> dict:
 
 def write(path: Path, data: dict) -> None:
     try:
+        safe_path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         content = json.dumps(data, ensure_ascii=True, indent=2) + "\n"
         for attempt in range(11):
