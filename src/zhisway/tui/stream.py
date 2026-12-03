@@ -123,6 +123,8 @@ async def _consume_agent_events(
     skill: Skill | None = None,
     skill_args: str | None = None,
     prepare: Callable[[], Awaitable[str]] | None = None,
+    *,
+    submission_notes: tuple[tuple[int, str], ...] = (),
 ) -> None:
     try:
         if prepare is not None:
@@ -155,6 +157,7 @@ async def _consume_agent_events(
                 origin=origin,
                 skill=skill,
                 skill_args=skill_args,
+                submission_notes=submission_notes,
             )
         ) as events:
             async for event in events:

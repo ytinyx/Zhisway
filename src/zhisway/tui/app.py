@@ -433,6 +433,9 @@ class ZhiswayApp(App[None]):
             and self._runtime is not None
             and self._hooks.rules[HookEvent.USER_PROMPT_SUBMIT]
         ):
+            if self._runtime.rewind_pending:
+                self._command_ui.output("回退状态待结算，请先运行 /rewind retry。")
+                return
             self.state = SessionState.SUBMITTING
             self._turn_cancel = asyncio.Event()
             composer.read_only = True
@@ -465,15 +468,13 @@ class ZhiswayApp(App[None]):
             )
         )
         stopping = asyncio.create_task(cancel.wait())
+        reason = None
+        notes = ()
         try:
             await asyncio.wait((pending, stopping), return_when=asyncio.FIRST_COMPLETED)
-            if cancel.is_set():
-                self._command_ui.output("已取消提交。")
-                return
-            if reason := pending.result():
-                self._command_ui.output(reason)
-                return
-            state.waiting.pending.extend(scope.pending)
+            if not cancel.is_set():
+                reason = pending.result()
+                notes = tuple(scope.pending)
         finally:
             for task in (pending, stopping):
                 if not task.done():
@@ -487,8 +488,14 @@ class ZhiswayApp(App[None]):
             self.state = SessionState.IDLE
             self._turn_cancel = None
             self._stream_task = None
+        if cancel.is_set():
+            self._command_ui.output("已取消提交。")
+            return
+        if reason:
+            self._command_ui.output(reason)
+            return
         composer.clear()
-        self._start_turn(text)
+        self._start_turn(text, submission_notes=notes)
 
     def _publish_skills(self) -> None:
         catalog = self._skills.catalog if self._skills is not None else None
@@ -542,6 +549,7 @@ class ZhiswayApp(App[None]):
         skill: Skill | None = None,
         skill_args: str | None = None,
         prepare: Callable[[], Awaitable[str]] | None = None,
+        submission_notes: tuple[tuple[int, str], ...] = (),
     ) -> None:
         if self._runtime is not None and self._runtime.rewind_pending:
             self._command_ui.output("回退状态待结算，请先运行 /rewind retry。")
@@ -549,7 +557,15 @@ class ZhiswayApp(App[None]):
         self._begin_streaming()
         self._append_log(user_block(text))
         self._stream_task = asyncio.create_task(
-            _consume_agent_events(self, text, origin, skill, skill_args, prepare)
+            _consume_agent_events(
+                self,
+                text,
+                origin,
+                skill,
+                skill_args,
+                prepare,
+                submission_notes=submission_notes,
+            )
         )
 
     def _show_sessions(self) -> None:

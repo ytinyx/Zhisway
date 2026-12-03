@@ -32,7 +32,9 @@ async def run_process(
 ) -> tuple[int, tuple[str, bool], tuple[str, bool]]:
     windows = os.name == "nt"
     if windows:
-        argv = (sys.executable, "-I", "-c", _WIN_GATE, *argv)
+        # A Windows virtualenv executable can start its base Python before it
+        # joins the job. Start the gate directly so its children inherit the job.
+        argv = (sys._base_executable, "-I", "-c", _WIN_GATE, *argv)
     pipe = asyncio.subprocess.PIPE
     env = {key: value for key, value in os.environ.items() if key.upper() in _ENV_NAMES}
     env["PYTHONIOENCODING"] = "utf-8"

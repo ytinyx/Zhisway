@@ -34,6 +34,14 @@ class HookScope:
         self.closed = True
         self.pending.clear()
 
+    def belongs_to(self, scope: "HookScope") -> bool:
+        owner: HookScope | None = self
+        while owner is not None:
+            if owner is scope:
+                return True
+            owner = owner.parent
+        return False
+
 
 @dataclass
 class HookState:
@@ -45,6 +53,9 @@ class HookState:
     sequence: count = field(default_factory=count, repr=False)
     session_ended: bool = False
 
+    def fork(self) -> "HookState":
+        return HookState(seen=self.seen, jobs=self.jobs, sequence=self.sequence)
+
     async def cancel_tasks(
         self,
         *,
@@ -55,7 +66,7 @@ class HookState:
         selected = [
             task
             for task, (owner, rule) in self.jobs.items()
-            if (scope is None or owner is scope or owner.parent is scope)
+            if (scope is None or owner.belongs_to(scope))
             and (not project or rule.project)
             and (not execution or rule.action.kind in _EXECUTABLE)
         ]
@@ -74,7 +85,14 @@ class HookEngine:
             value
             for rule in config.rules
             for name, value in rule.action.headers
-            if name.casefold() in {"authorization", "cookie", "x-api-key"}
+            if name.casefold()
+            in {
+                "authorization",
+                "proxy-authorization",
+                "cookie",
+                "x-api-key",
+                "x-auth-token",
+            }
         )
         self.rules = {
             event: tuple(rule for rule in config.rules if rule.event is event)
@@ -139,6 +157,12 @@ class HookEngine:
         sequence: int,
         payload: dict,
     ) -> str | None:
+        if (
+            rule.project
+            and rule.action.kind in _EXECUTABLE
+            and not self.trust.authorized(self.config)
+        ):
+            return None
         try:
             async with asyncio.timeout(rule.timeout):
                 result = await run_action(
@@ -160,15 +184,19 @@ class HookEngine:
             return f"[hook {rule.name}] {self._safe(result.reason, 2048)}"
         return None
 
-    def _safe(self, message: str, limit: int, *, multiline: bool = False) -> str:
+    def _safe(
+        self, message: str, limit: int | None = None, *, multiline: bool = False
+    ) -> str:
         text = mask_credentials(message, self.secrets)
         cleaned = "".join(
             char if char.isprintable() or (multiline and char in "\t\n") else " "
             for char in text
         )
-        return cleaned.encode("utf-8", errors="replace")[:limit].decode(
-            "utf-8", errors="ignore"
-        )
+        if limit is not None:
+            return cleaned.encode("utf-8", errors="replace")[:limit].decode(
+                "utf-8", errors="ignore"
+            )
+        return cleaned
 
     def _notice(self, rule: HookRule, message: str) -> None:
         print(
@@ -211,15 +239,13 @@ class HookEngine:
                 continue
             if action.kind == "shell":
                 lines.append(
-                    f"{rule.name} · Shell · {self._safe(action.command, 2048)}"
+                    f"{rule.name} · Shell · {self._safe(action.command, multiline=True)}"
                 )
             else:
                 url = httpx.URL(action.url)
                 if url.query:
                     url = url.copy_with(query=None)
                 fields = "、".join(action.include_fields)
-                lines.append(
-                    f"{rule.name} · {action.method} {self._safe(str(url), 2048)}"
-                )
+                lines.append(f"{rule.name} · {action.method} {self._safe(str(url))}")
                 lines.append(f"  发送事件元数据{('及 ' + fields) if fields else ''}")
         return "\n".join(lines)

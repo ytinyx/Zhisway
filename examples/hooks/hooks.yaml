@@ -1,0 +1,33 @@
+hooks:
+  - name: release-reminder
+    event: SessionStart
+    action:
+      type: prompt
+      text: "修改发布文件前先核对项目的迁移说明。"
+  - name: protect-release
+    event: PreToolUse
+    if:
+      all_of:
+        - field: tool_name
+          match: {type: exact, value: write_file}
+        - field: tool_input.path
+          match: {type: exact, value: release/protected.json}
+    action:
+      type: shell
+      command: python examples/hooks/actions.py block
+    timeout: 5s
+  - name: format-python
+    event: PostToolUse
+    if:
+      all_of:
+        - field: tool_name
+          match: {type: exact, value: write_file}
+        - field: tool_input.path
+          match: {type: glob, value: "**/*.py"}
+        - field: is_error
+          match: {type: exact, value: false}
+    action:
+      type: shell
+      command: python examples/hooks/actions.py format
+    async: true
+    timeout: 10s

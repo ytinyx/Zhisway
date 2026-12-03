@@ -264,6 +264,12 @@ uv run --locked zhisway
 
 每 5 个成功回合会尝试提取长期笔记。含「记住」「记忆」「别忘」或英文整词 `remember`、`memo` 的成功回合会提前触发。项目知识和参考资料在 `.zhisway/memory/`，用户偏好和纠正反馈在 `~/.zhisway/memory/`。两级目录各用 `MEMORY.md` 列出标题和描述。[记忆系统设计](docs/superpowers/sprint-08-记忆系统/设计.md) · [复验步骤](docs/superpowers/sprint-08-记忆系统/实施计划.md) · [真实端点与终端验收](docs/superpowers/sprint-08-记忆系统/验收记录.md)
 
+## 生命周期钩子
+
+启动时加载 `~/.zhisway/hooks.yaml` 和项目的 `.zhisway/hooks.yaml`。在终端输入 `/hooks` 可以查看规则、来源和项目授权状态。项目 Shell 与 HTTP 动作需通过 `/hooks trust` 检查并确认。配置修改后重启，项目执行动作需重新确认。`/hooks revoke` 可以撤销当前项目的授权。
+
+例如，`PreToolUse` 可以拒绝对指定路径的写入，`PostToolUse` 可以在成功写入 Python 文件后运行后台格式化。Plan 模式暂停 Shell 和 HTTP 动作。[配置与动作示例](examples/hooks/hooks.yaml) · [事件与授权规则](docs/superpowers/sprint-11-生命周期钩子/设计.md) · [验收记录](docs/superpowers/sprint-11-生命周期钩子/验收记录.md)
+
 ## 查看模型调用日志
 
 从启动 Zhisway 的目录查看 `.zhisway/logs/`。每次启动为本进程分配一个 JSONL 文件名，首次写入请求记录时才创建文件。一次模型请求对应一行。`purpose` 分别记录 `chat`（主对话）、`compact`（摘要）、`extract`（笔记提取）和 `recall`（相关笔记选择）。同一问题里的工具续答、上下文摘要和重试，各次模型调用都有独立记录。日志目录由 Git 忽略。

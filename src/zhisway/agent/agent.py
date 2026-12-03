@@ -17,7 +17,7 @@ from ..compact.token import (
 )
 from ..config import effective_context_window
 from ..conversation import Conversation
-from ..hooks.engine import HookEngine, HookScope, HookState
+from ..hooks.engine import HookEngine, HookScope
 from ..hooks.events import Event as HookEvent
 from ..llm import (
     ROLE_TOOL,
@@ -91,6 +91,7 @@ class Agent:
         scope_limit: frozenset[str] | None = None,
         delegated_args: str | None = None,
         hooks: HookEngine | None = None,
+        hook_scope_parent: HookScope | None = None,
     ) -> None:
         self._provider = provider
         self._base_registry = registry
@@ -106,6 +107,7 @@ class Agent:
         self._scope_limit = scope_limit
         self._delegated_args = delegated_args
         self._hooks = hooks
+        self._hook_scope_parent = hook_scope_parent
         self._hook_scope: HookScope | None = None
 
     async def run(
@@ -118,11 +120,14 @@ class Agent:
         origin: Origin = "user",
         skill: Skill | None = None,
         skill_args: str | None = None,
+        submission_notes: tuple[tuple[int, str], ...] = (),
     ) -> AsyncGenerator[Event, None]:
         guard = self._runtime.lock if self._runtime is not None else nullcontext()
         async with guard:
             scope = (
-                HookScope()
+                HookScope(
+                    pending=list(submission_notes), parent=self._hook_scope_parent
+                )
                 if self._hooks is not None and self._runtime is not None
                 else None
             )
@@ -151,12 +156,19 @@ class Agent:
                             )
                             yield Event(notice=notice)
                         iteration = event.iter or iteration
+                        if event.approval is not None:
+                            if cancel is not None and cancel.is_set():
+                                continue
+                            yield event
+                            if not self._ancestors:
+                                await self._observe_hook_event(
+                                    event, mode, cancel, iteration
+                                )
+                            continue
                         if not self._ancestors:
                             await self._observe_hook_event(
                                 event, mode, cancel, iteration
                             )
-                        if event.approval and cancel is not None and cancel.is_set():
-                            continue
                         yield event
             except asyncio.CancelledError:
                 if self._runtime is not None and self._hooks is not None:
@@ -274,9 +286,7 @@ class Agent:
         return self._with_hook_notes(standard, notes, budget)
 
     @staticmethod
-    def _with_hook_notes(
-        standard: str, notes: tuple[str, ...], budget: int = 65536
-    ) -> str:
+    def _with_hook_notes(standard: str, notes: tuple[str, ...], budget: int) -> str:
         prefix, suffix = "<hook-reminder>\n", "\n</hook-reminder>"
         size = budget - len(system_reminder(prefix + suffix)) - 2
         if not notes or size <= 0:
@@ -349,8 +359,12 @@ class Agent:
                 attempt_notes = await self._attempt_hooks(
                     prompt, mode, cancel, iteration, 1
                 )
-                reminder = self._with_hook_notes(
-                    reminder, initial_notes + base_notes + attempt_notes
+                reminder = self._fit_hook_notes(
+                    reminder,
+                    initial_notes + base_notes + attempt_notes,
+                    staged.messages(),
+                    scoped_system,
+                    definitions,
                 )
                 overhead = request_overhead_bytes(scoped_system, definitions, reminder)
                 async with aclosing(
@@ -444,9 +458,7 @@ class Agent:
                             definitions,
                             TriggerKind.EMERGENCY,
                             cancel,
-                            overhead=request_overhead_bytes(
-                                system, definitions, standard
-                            ),
+                            overhead=overhead,
                             turn_id=turn.id,
                             mode=mode,
                         )
@@ -601,10 +613,9 @@ class Agent:
                                 and not await self._persist_allow(bound or call)
                             ):
                                 yield Event(notice="本次已允许，永久规则保存失败。")
+                    cancelled_result = Result(NOTICE_CANCELLED, is_error=True)
                     if cancel is not None and cancel.is_set():
-                        batch_results = [
-                            Result(NOTICE_CANCELLED, is_error=True) for _ in batch
-                        ]
+                        batch_results = [cancelled_result] * len(batch)
                     elif (
                         self._skills is not None
                         and self._runtime is not None
@@ -650,9 +661,7 @@ class Agent:
                         except _TurnCancelled:
                             pass
                         batch_results = [
-                            Result(NOTICE_CANCELLED, is_error=True)
-                            if task.cancelled()
-                            else task.result()
+                            cancelled_result if task.cancelled() else task.result()
                             for task in tasks
                         ]
                     for index, result, (name, args) in zip(
@@ -680,7 +689,7 @@ class Agent:
                         )
                         if (
                             calls[index].name in published
-                            and result.content != NOTICE_CANCELLED
+                            and result is not cancelled_result
                         ):
                             try:
                                 await self._hook(
@@ -858,7 +867,6 @@ class Agent:
             return
         provider = self._provider
         child_session = None
-        child_runtime = None
         child_window = runtime.context_window
         child_profiles = profiles
         try:
@@ -941,7 +949,7 @@ class Agent:
                 child_session,
                 child_window,
                 instructions=runtime.instructions,
-                hook_state=HookState(seen=runtime.hook_state.seen),
+                hook_state=runtime.hook_state.fork(),
             )
             child = Agent(
                 provider,
@@ -957,6 +965,7 @@ class Agent:
                 scope_limit=allowed,
                 delegated_args=args,
                 hooks=self._hooks,
+                hook_scope_parent=self._hook_scope,
             )
             child_conv = Conversation.from_messages(messages)
             async with aclosing(
@@ -966,6 +975,8 @@ class Agent:
             ) as stream:
                 async for event in stream:
                     if event.err is not None:
+                        if live:
+                            await self._observe_hook_event(event, mode, cancel, 1)
                         if isinstance(event.err, PromptTooLongError):
                             raise SkillError("隔离任务输入超过技能模型的窗口预算")
                         raise SkillError("隔离技能的模型请求失败")
@@ -993,8 +1004,6 @@ class Agent:
         except (SkillError, ProviderError, OSError) as error:
             yield Result(mask_credentials(str(error), self._secrets), is_error=True)
         finally:
-            if child_runtime is not None:
-                await child_runtime.hook_state.cancel_tasks()
             if provider is not self._provider:
                 await provider.aclose()
             if child_session is not None:

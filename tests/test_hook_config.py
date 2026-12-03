@@ -2,6 +2,7 @@ from pathlib import Path
 
 import yaml
 
+from zhisway.hooks.engine import HookEngine
 from zhisway.hooks.events import Event, http_payload, make_payload
 from zhisway.hooks.loader import load_hooks
 from zhisway.hooks.trust import HookTrust
@@ -33,6 +34,7 @@ def test_two_sources_and_bad_rows_do_not_hide_valid_rules(tmp_path, capsys):
             rule("keep"),
             rule("unknown", "UnknownEvent"),
             rule("blocking", "PreToolUse", **{"async": True}),
+            rule("blocking-input", "UserPromptSubmit", **{"async": True}),
             rule("mixed", **{"if": {"all_of": [], "any_of": []}}),
             rule(
                 "second",
@@ -52,17 +54,42 @@ def test_two_sources_and_bad_rows_do_not_hide_valid_rules(tmp_path, capsys):
                     }
                 },
             ),
+            rule(
+                "either",
+                "PreToolUse",
+                **{
+                    "if": {
+                        "any_of": [
+                            {
+                                "field": "tool_name",
+                                "match": {"type": "exact", "value": "read_file"},
+                            },
+                            {
+                                "field": "tool_input.path",
+                                "match": {"type": "exact", "value": "a.py"},
+                            },
+                        ]
+                    }
+                },
+            ),
         ],
     )
     config = load_hooks(root, home=home)
-    assert [entry.name for entry in config.rules] == ["keep", "second"]
+    assert [entry.name for entry in config.rules] == ["keep", "second", "either"]
     assert len(config.sources) == 2
     message = capsys.readouterr().err
-    assert all(name in message for name in ("keep", "unknown", "blocking", "mixed"))
-    active = config.rules[-1].condition
+    assert all(
+        name in message
+        for name in ("keep", "unknown", "blocking", "blocking-input", "mixed")
+    )
+    active = config.rules[1].condition
     assert active.matches({"tool_input": {"path": "a.py"}, "is_error": False})
     assert not active.matches({"tool_input": {"path": "a.py"}})
     assert not active.matches({"tool_input": {"path": "a.log"}, "is_error": False})
+    either = config.rules[-1].condition
+    assert either.matches({"tool_name": "read_file"})
+    assert either.matches({"tool_input": {"path": "a.py"}})
+    assert not either.matches({"tool_name": "write_file"})
 
 
 def test_fingerprint_authorizes_only_loaded_root_and_version(tmp_path):
@@ -84,6 +111,27 @@ def test_fingerprint_authorizes_only_loaded_root_and_version(tmp_path):
     trust.revoke(config)
     assert not trust.authorized(config)
     assert is_protected_setting(root, ".zhisway/hooks.yaml")
+
+
+def test_approval_preview_keeps_the_end_of_a_long_command_and_masks_secrets(tmp_path):
+    shell = "echo " + "x" * 2200 + "\necho PRIVATE-HEADER"
+    put(
+        tmp_path,
+        [
+            rule("long", action={"type": "shell", "command": shell}),
+            rule(
+                "web",
+                action={
+                    "type": "http",
+                    "url": "http://127.0.0.1/check?key=PRIVATE-QUERY",
+                    "headers": {"X-Auth-Token": "PRIVATE-HEADER"},
+                },
+            ),
+        ],
+    )
+    preview = HookEngine.load(tmp_path, home=tmp_path / "home").approval_details()
+    assert "x" * 2200 + "\necho " in preview
+    assert "PRIVATE-HEADER" not in preview and "PRIVATE-QUERY" not in preview
 
 
 def test_http_projection_never_implicitly_includes_prompt_or_arguments(tmp_path):

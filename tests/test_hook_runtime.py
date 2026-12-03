@@ -63,6 +63,15 @@ def test_shell_uses_project_cwd_json_stdin_and_approval(tmp_path):
         assert json.loads((root / "seen.json").read_text())["tool_input"] == {
             "path": "guard.py"
         }
+        (root / "seen.json").unlink()
+        (root / ".zhisway/hooks.yaml").write_text("hooks: []", encoding="utf-8")
+        assert (
+            await engine.dispatch(
+                Event.PRE_TOOL_USE, state, scope, "one", "default", **args
+            )
+            is None
+        )
+        assert not (root / "seen.json").exists()
 
     asyncio.run(scenario())
 
