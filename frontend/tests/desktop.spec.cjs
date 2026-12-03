@@ -40,13 +40,25 @@ async function fixtureWorkspace(root, port, models = 1) {
 async function pick(app, page, directory, cancel = false) {
   const pid = await app.evaluate(({ dialog }, directory) => {
     const original = dialog.__originalPicker ??= dialog.showOpenDialog
-    dialog.showOpenDialog = (owner, options) => original(owner, { ...options, defaultPath: directory })
+    dialog.__pickerResult = null
+    dialog.showOpenDialog = async (owner, options) => {
+      const result = await original(owner, { ...options, defaultPath: directory })
+      dialog.__pickerResult = result
+      return result
+    }
     return process.pid
   }, directory)
   const selection = promisify(execFile)(python, [
     path.join(__dirname, 'native_picker.py'), String(pid), cancel ? '2' : '1',
   ], { windowsHide: true })
   await Promise.all([button(page, '打开工作区').click(), selection])
+  let result
+  for (let attempt = 0; attempt < 100 && !result; attempt++) {
+    result = await app.evaluate(({ dialog }) => dialog.__pickerResult)
+    if (!result) await new Promise(resolve => setTimeout(resolve, 40))
+  }
+  assert.equal(result?.canceled, cancel)
+  if (!cancel) assert.equal(path.normalize(result.filePaths[0]), path.normalize(directory))
 }
 
 async function send(page, text) {
