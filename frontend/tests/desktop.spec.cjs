@@ -484,6 +484,30 @@ test('Windows Electron resizes centered chat content independently of the workbe
     const right = page.getByRole('separator', { name: '调整聊天内容宽度（右侧）', exact: true })
     assert.equal(await left.count(), 1, 'the transcript has its own left resize handle')
     assert.equal(await right.count(), 1, 'the transcript has its own right resize handle')
+    const gripOpacities = async () => Promise.all([left, right].map(handle =>
+      handle.evaluate(node => Number(getComputedStyle(node, '::after').opacity))))
+    async function waitForGrip(handle, visible) {
+      const element = await handle.elementHandle()
+      try {
+        await page.waitForFunction(({ element, visible }) => {
+          const opacity = Number(getComputedStyle(element, '::after').opacity)
+          return visible ? opacity > 0.99 : opacity < 0.01
+        }, { element, visible })
+      } finally {
+        await element.dispose()
+      }
+    }
+    await page.mouse.move(70, 25)
+    assert.deepEqual(await gripOpacities(), [0, 0], 'chat grip markers are hidden at rest')
+    await left.hover()
+    await waitForGrip(left, true)
+    assert.equal((await gripOpacities())[1], 0, 'hover reveals only the targeted grip')
+    await page.mouse.move(70, 25)
+    await waitForGrip(left, false)
+    await left.press('Tab')
+    assert.equal(await right.evaluate(node => node.matches(':focus-visible')), true)
+    await waitForGrip(right, true)
+
     const geometry = selector => page.locator(selector).evaluate(node => {
       const { x, width } = node.getBoundingClientRect()
       return { x, width }

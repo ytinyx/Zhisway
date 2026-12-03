@@ -94,6 +94,22 @@ pre { margin: 0; }
 .chat-transcript { position: relative; display: flex; flex: 1; min-height: 0; flex-direction: column; }
 .chat-width-guides { position: absolute; inset-block: 0; inset-inline-start: 50%; translate: -50% 0; width: var(--chat-content-width); pointer-events: none; }
 .chat-width-guides .pane-resizer { pointer-events: auto; }
+.chat-width-guides .pane-resizer::before { content: none; }
+.chat-width-guides .pane-resizer::after {
+  top: calc(50% - 18px); height: 36px; opacity: 0;
+  background: linear-gradient(transparent, #8492a9 35% 65%, transparent);
+  transition: opacity 140ms ease-out;
+}
+.chat-width-guides .pane-resizer:is(:focus-visible, .dragging)::after {
+  opacity: 1;
+  background: linear-gradient(transparent, #afc8e9 35% 65%, transparent);
+}
+@media (hover: hover) {
+  .chat-width-guides .pane-resizer:hover::after { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .chat-width-guides .pane-resizer::after { transition: none; }
+}
 .chat-width-left { right: 100%; }
 .chat-width-right { left: 100%; }
 .chat-scroll { flex: 1; min-height: 0; overflow: auto; scrollbar-gutter: stable both-edges; }
