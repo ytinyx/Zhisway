@@ -1,5 +1,5 @@
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from ..llm import ToolCall
@@ -41,6 +41,19 @@ class Engine:
     local: RuleSet
     local_path: Path
     start_mode: Mode
+    policy_home: Path | None = None
+
+    def refreshed(self) -> "Engine":
+        if self.root is None or self.policy_home is None:
+            return self
+        return replace(
+            self,
+            user=to_rule_set(
+                load_settings(self.policy_home / ".zhisway/settings.yaml")
+            ),
+            project=to_rule_set(load_settings(self.root / ".zhisway/settings.yaml")),
+            local=to_rule_set(self.local_settings()),
+        )
 
     def check(
         self,
@@ -195,4 +208,4 @@ def new_engine(root: Path, *, user_home: Path | None = None) -> Engine:
             if valid:
                 break
     user, project, local = (to_rule_set(entry) for entry in settings)
-    return Engine(resolved, user, project, local, local_path, start)
+    return Engine(resolved, user, project, local, local_path, start, home)

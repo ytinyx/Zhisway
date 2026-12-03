@@ -28,6 +28,7 @@ class SessionRuntime:
     anchor: int = 0
     anchor_len: int = 0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+    archive_guard: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     anchor_overhead_bytes: int | None = field(default=None, init=False)
     _tool_ids: set[str] = field(default_factory=set, init=False, repr=False)
 
@@ -44,6 +45,9 @@ class SessionRuntime:
     )
     has_real_user: bool = field(default=False, init=False)
     archive_notice: str = field(default="", init=False)
+    rewind_notice_pending: bool = field(default=True, init=False)
+    applied_rewinds: set[str] = field(default_factory=set, init=False)
+    rewind_pending: bool = field(default=False, init=False)
     file_head: str = field(default="", init=False)
     _archive_failed: bool = field(default=False, init=False)
 
@@ -53,7 +57,8 @@ class SessionRuntime:
 
     def restore_state(self, loaded: LoadedSession) -> None:
         self._tool_ids.update(loaded.tool_ids)
-        self.has_real_user = loaded.title is not None
+        self.has_real_user = loaded.has_real_user
+        self.applied_rewinds.update(loaded.committed_rewinds)
         self.success_count = len(loaded.successful_turns)
         self.pending_turns = {
             t.turn_id: TurnSnapshot(t.turn_id, t.user, t.assistant)
@@ -74,9 +79,10 @@ class SessionRuntime:
         return True
 
     async def close_writer(self) -> None:
-        writer, self.writer = self.writer, None
-        if writer is not None:
-            await writer.aclose()
+        async with self.archive_guard:
+            writer, self.writer = self.writer, None
+            if writer is not None:
+                await writer.aclose()
 
     def record_success(self, provider: Provider, turn: TurnSnapshot) -> None:
         self.success_count += 1

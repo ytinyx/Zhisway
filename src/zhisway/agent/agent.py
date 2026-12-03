@@ -662,12 +662,13 @@ class Agent:
                 )
             else:
                 runtime = self._runtime
-                if (
-                    runtime is not None
-                    and runtime.writer is not None
-                    and bound.name in {"write_file", "edit_file"}
-                ):
-                    history = FileHistory(runtime.session)
+                if runtime is not None and bound.name in {"write_file", "edit_file"}:
+                    track = runtime.writer is not None and not runtime._archive_failed
+                    history = FileHistory(
+                        runtime.session,
+                        tracked=track,
+                        writer_owned=runtime.writer is not None,
+                    )
                     token = ACTIVE_HISTORY.set(history)
                     try:
                         result = await self._registry.execute(bound.name, bound.input)
@@ -677,6 +678,13 @@ class Agent:
                         result.content += (
                             "\n本次写入超出文件备份额度，无法跨过该位置恢复文件。"
                         )
+                    if (
+                        not result.is_error
+                        and not track
+                        and runtime.rewind_notice_pending
+                    ):
+                        result.content += "\n当前会话存档中断，本次写入无持久回退记录。"
+                        runtime.rewind_notice_pending = False
                 else:
                     result = await self._registry.execute(bound.name, bound.input)
         except Exception:  # noqa: BLE001

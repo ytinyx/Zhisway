@@ -6,7 +6,7 @@ from pathlib import Path
 
 from ..compact.state import SESSION_ID, SessionContext, session_path
 from .load import load_session
-from .writer import session_lock
+from .writer import session_lock, workspace_pending_owner
 
 
 class SessionBusy(OSError):
@@ -24,9 +24,12 @@ def remove_session(session: SessionContext) -> bool:
             SessionContext.open(session.work_dir, session.session_id)
             if load_session(session).title is None:
                 raise ValueError("找不到可删除的会话。")
-            if session_path(
-                session.work_dir, session.session_id, "checkpoints", "pending.json"
-            ).exists():
+            if (
+                workspace_pending_owner(session.work_dir) == session.session_id
+                or session_path(
+                    session.work_dir, session.session_id, "checkpoints", "pending.json"
+                ).exists()
+            ):
                 raise SessionBusy("该会话有待结算的回退事务。")
             tombstone.parent.mkdir(exist_ok=True)
             os.replace(original, tombstone)

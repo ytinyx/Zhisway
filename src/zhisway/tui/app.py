@@ -390,6 +390,9 @@ class ZhiswayApp(App[None]):
             self._start_turn(text)
 
     def _start_turn(self, text: str, *, origin: Origin = "user") -> None:
+        if self._runtime is not None and self._runtime.rewind_pending:
+            self._command_ui.output("回退状态待结算，请先运行 /rewind retry。")
+            return
         self._begin_streaming()
         self._append_log(user_block(text))
         self._stream_task = asyncio.create_task(

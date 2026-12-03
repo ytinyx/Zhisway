@@ -12,7 +12,7 @@ from threading import Lock
 from time import time
 from typing import BinaryIO, Literal
 
-from ..compact.state import SessionContext, session_path
+from ..compact.state import SESSION_ID, SessionContext, session_path
 from ..compact.summary_prompt import SummaryMessage
 from ..llm import Message, Usage, mask_credentials
 from ..storage import FileLock, try_file_lock
@@ -172,6 +172,20 @@ def _managed_file(session: SessionContext, *parts: str) -> Path:
 
 def archive_path(session: SessionContext) -> Path:
     return _managed_file(session, session.session_id, "conversation.jsonl")
+
+
+def workspace_pending_owner(work_dir: Path) -> str | None:
+    try:
+        owner = (
+            session_path(work_dir, ".locks", "workspace.pending")
+            .read_text(encoding="ascii")
+            .strip()
+        )
+    except FileNotFoundError:
+        return None
+    if not SESSION_ID.fullmatch(owner):
+        raise OSError("待结算会话标识无效")
+    return owner
 
 
 def lock_session(session: SessionContext) -> FileLock | None:

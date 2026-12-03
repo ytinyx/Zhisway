@@ -17,7 +17,7 @@ from uuid import uuid4
 
 from ..compact.state import SessionContext, session_path
 from ..session.load import load_session
-from ..session.writer import session_lock
+from ..session.writer import session_lock, workspace_pending_owner
 from ..storage import try_file_lock
 
 MAX_VERSION_BYTES = 16 * 1024**2
@@ -119,13 +119,21 @@ def _image(path: Path) -> Image | None:
 
 
 class FileHistory:
-    def __init__(self, session: SessionContext) -> None:
+    def __init__(
+        self,
+        session: SessionContext,
+        *,
+        tracked: bool = True,
+        writer_owned: bool = True,
+    ) -> None:
         self.session = session
         self.root = session.work_dir
         self.directory = session_path(self.root, session.session_id, "checkpoints")
         self.pending = self.directory / "pending.json"
         self.pointer = session_path(self.root, ".locks", "workspace.pending")
         self.coverage_gap = False
+        self.tracked = tracked
+        self.writer_owned = writer_owned
 
     def _local(self, name: str) -> Path:
         return session_path(self.root, self.session.session_id, "checkpoints", name)
@@ -232,15 +240,30 @@ class FileHistory:
         if actual == change.after:
             return
         if actual != change.before:
-            raise HistoryError(f"存在外部版本冲突：{change.path}")
+            raise self._conflict(change)
         if change.after is None:
             target.unlink()
         else:
             data = self._data(change.after)
             target.parent.mkdir(parents=True, exist_ok=True)
             if _image(self._target(change.path)) != change.before:
-                raise HistoryError(f"存在外部版本冲突：{change.path}")
+                raise self._conflict(change)
             _replace(target, data, change.after.mode)
+
+    def _conflict(self, change: Change) -> HistoryError:
+        def describe(image: Image | None) -> str:
+            if image is None:
+                return "文件不存在"
+            backup = self._local("image-" + image.digest)
+            saved = f" · 备份 {backup}" if backup.is_file() else ""
+            return image.digest + saved
+
+        return HistoryError(
+            f"会话 {self.session.session_id} 的文件存在外部版本冲突：{change.path}\n"
+            f"可辨认版本 {describe(change.before)}\n"
+            f"结算目标 {describe(change.after)}\n"
+            "留存外部编辑后恢复上述任一版本，再输入 /rewind retry。"
+        )
 
     def _settle_local(self) -> None:
         try:
@@ -257,7 +280,7 @@ class FileHistory:
                 if not entries or entries[-1]["id"] != entry["id"]:
                     _json(self._local("files.json"), [*entries, entry])
             elif current != change.before:
-                raise HistoryError(f"存在外部版本冲突：{change.path}")
+                raise self._conflict(change)
         elif record["kind"] == "rewind":
             committed = record["id"] in load_session(self.session).committed_rewinds
             changes = tuple(Change.parse(item) for item in record["changes"])
@@ -274,16 +297,22 @@ class FileHistory:
         self._prune_unused_images()
 
     def _settle_workspace(self) -> None:
-        try:
-            owner = self.pointer.read_text(encoding="ascii").strip()
-        except FileNotFoundError:
+        owner = workspace_pending_owner(self.root)
+        if owner is None:
             if self._local("pending.json").exists():
-                self._settle_local()
+                if self.writer_owned:
+                    self._settle_local()
+                else:
+                    raise HistoryError("有待处理的回退事务，使用 /rewind retry。")
             return
-        if owner == self.session.session_id:
+        if owner == self.session.session_id and self.writer_owned:
             self._settle_local()
             return
-        other = SessionContext.open(self.root, owner)
+        try:
+            other = SessionContext.open(self.root, owner)
+        except FileNotFoundError:
+            self.pointer.unlink(missing_ok=True)
+            return
         lock = session_lock(other)
         if lock is None:
             raise HistoryError(f"会话 {owner} 正在处理文件事务，请稍后重试。")
@@ -297,15 +326,15 @@ class FileHistory:
             self._settle_workspace()
 
     def track_write[T](self, target: Path, data: bytes, write: Callable[[], T]) -> T:
-        if not target.is_relative_to(self.root):
-            return write()
-        relative = target.relative_to(self.root).as_posix()
-        if any(
-            part.casefold() in (".git", ".zhisway") for part in Path(relative).parts
-        ):
-            return write()
         with self._locked():
             self._settle_workspace()
+            if not self.tracked or not target.is_relative_to(self.root):
+                return write()
+            relative = target.relative_to(self.root).as_posix()
+            if any(
+                part.casefold() in (".git", ".zhisway") for part in Path(relative).parts
+            ):
+                return write()
             target = self._target(relative)
             before = _image(target)
             mode = before.mode if before else (0 if os.name == "nt" else 0o600)

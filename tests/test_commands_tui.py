@@ -68,6 +68,7 @@ def test_help_and_unknown_are_local(tmp_path, monkeypatch):
             await app.submit("/unknown")
             output = displayed(app)
             assert "/review" in output and "/help" in output
+            assert "重点检查文件版本冲突" in output
             assert "未知命令" in output
             assert not provider.requests
             assert not app.conv.messages()

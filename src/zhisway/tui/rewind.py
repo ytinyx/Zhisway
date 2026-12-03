@@ -4,6 +4,7 @@ import asyncio
 import json
 from collections.abc import Callable
 from dataclasses import replace
+from datetime import datetime
 from typing import TYPE_CHECKING, cast
 
 from ..command import CommandError, CommandUsage
@@ -16,7 +17,8 @@ from ..compact.summary_prompt import SummaryMessage
 from ..conversation import Conversation
 from ..llm import ToolCall, mask_credentials
 from ..permission import Decision, Mode
-from ..session import load_session
+from ..permission.settings import SettingsError
+from ..session import LoadedSession, load_session
 from ..session.rewind import RewindMode, rewind_record
 from ..session.writer import Record
 from ..tool.file_history import FileHistory, FilePlan, HistoryError
@@ -37,11 +39,13 @@ class RewindCommands:
         runtime = app._runtime
         if runtime is None or runtime.writer is None:
             raise CommandError("当前没有可回退的会话存档。")
+        if runtime._archive_failed and args.casefold() != "retry":
+            raise CommandError("当前会话存档中断，无法从这份历史回退。")
         history = FileHistory(runtime.session)
         if not args:
             archive = await asyncio.to_thread(load_session, runtime.session)
             lines = [
-                f"{item.identifier}  {item.label}  "
+                f"{item.identifier}  {datetime.fromtimestamp(item.timestamp):%m-%d %H:%M}  {item.label}  "
                 f"{'可回退对话' if item.conversation_available else '旧对话分支'}"
                 for item in archive.checkpoints
             ]
@@ -57,6 +61,13 @@ class RewindCommands:
             app._tools.invalidate_file_reads()
             runtime.recovery = RecoveryState()
             runtime.reset_anchor()
+            if not runtime._archive_failed:
+                loaded = await asyncio.to_thread(load_session, runtime.session)
+                if loaded.conversation_rewinds - runtime.applied_rewinds:
+                    self._reconcile(runtime, loaded)
+                else:
+                    runtime.applied_rewinds.update(loaded.committed_rewinds)
+            runtime.rewind_pending = False
             self.output("文件回退事务已结算。")
             return
         if history.pending.exists():
@@ -78,10 +89,11 @@ class RewindCommands:
             raise CommandError("该检查点已不在当前对话分支。")
 
         plan = None
+        asks = ()
         if mode != "conversation":
             try:
                 plan = await asyncio.to_thread(history.preview, checkpoint.file_head)
-                self._check_permission(plan)
+                asks = self._check_permission(plan)
             except HistoryError as error:
                 raise CommandError(str(error)) from error
         record = rewind_record(checkpoint.identifier, cast(RewindMode, mode))
@@ -98,8 +110,10 @@ class RewindCommands:
                 f"对话消息 {len(archive.messages)} → {len(projected.messages)}"
             )
         if plan is not None:
+            lines.append(f"文件 {len(plan.changes)} 个")
             lines.extend(
                 f"{'移除' if change.after is None else '恢复'}  {change.path}"
+                + ("（需本次授权）" if change.path in asks else "")
                 for change in plan.changes
             )
             if not plan.changes:
@@ -112,7 +126,9 @@ class RewindCommands:
             if runtime is not app._runtime or not app._command_ui.idle:
                 self.output("会话状态已变化，请重新选择检查点。")
                 return
-            task = asyncio.create_task(self._commit(runtime, history, record, plan))
+            task = asyncio.create_task(
+                self._commit(runtime, history, record, plan, asks)
+            )
             app._maintenance_task = task
             try:
                 await asyncio.shield(task)
@@ -124,13 +140,22 @@ class RewindCommands:
             ConfirmAction(mask_credentials("\n".join(lines), app._secrets)), confirm
         )
 
-    def _check_permission(self, plan: FilePlan) -> None:
+    def _check_permission(self, plan: FilePlan) -> tuple[str, ...]:
         app = self.app
         if app.mode is Mode.PLAN:
             raise HistoryError("计划模式下只能选择对话回退。")
         engine = app._permission_engine
         if engine is None:
-            return
+            return (
+                tuple(change.path for change in plan.changes)
+                if app.mode is Mode.DEFAULT
+                else ()
+            )
+        try:
+            engine = engine.refreshed()
+        except (OSError, SettingsError) as error:
+            raise HistoryError("无法读取当前权限规则，请检查配置后重试。") from error
+        ask = set()
         for change in plan.changes:
             arguments = json.dumps({"path": change.path}, ensure_ascii=False)
             for name in ("write_file", "edit_file"):
@@ -139,6 +164,20 @@ class RewindCommands:
                 )
                 if decision is Decision.DENY:
                     raise HistoryError(f"无法回退 {change.path}（{reason}）")
+                if decision is Decision.ASK:
+                    ask.add(change.path)
+        return tuple(sorted(ask))
+
+    def _reconcile(self, runtime: SessionRuntime, loaded: LoadedSession) -> None:
+        app = self.app
+        runtime.tracking = AutoCompactTrackingState()
+        runtime.replacement = ContentReplacementState()
+        runtime.restore_state(loaded)
+        app.conv = Conversation.from_messages(loaded.messages)
+        app._usage = loaded.usage
+        app._usage_incomplete = loaded.usage_incomplete
+        app._refresh_status()
+        app._replay_history()
 
     async def _commit(
         self,
@@ -146,6 +185,7 @@ class RewindCommands:
         history: FileHistory,
         record: Record,
         plan: FilePlan | None,
+        asks: tuple[str, ...],
     ) -> None:
         from .app import SessionState
 
@@ -156,6 +196,13 @@ class RewindCommands:
             return
         app.state = SessionState.MAINTENANCE
         try:
+            if plan is not None:
+                current_asks = self._check_permission(plan)
+                if any(path not in asks for path in current_asks):
+                    raise HistoryError("权限规则已改变，请重新预览并确认。")
+                current_plan = await asyncio.to_thread(history.preview, plan.target)
+                if current_plan != plan:
+                    raise HistoryError("文件状态已变化，请重新预览并确认。")
             if record.rewind_mode != "files":
                 projected = await asyncio.to_thread(
                     load_session, runtime.session, projected_rewind=record
@@ -165,9 +212,10 @@ class RewindCommands:
                 surviving = {turn.turn_id for turn in projected.successful_turns}
                 await runtime.scheduler.discard_turns(runtime, surviving)
             if plan is None:
+                runtime.rewind_pending = True
                 await writer.append_async(record)
             else:
-                self._check_permission(plan)
+                runtime.rewind_pending = True
                 await asyncio.to_thread(
                     history.rewind,
                     plan,
@@ -181,15 +229,9 @@ class RewindCommands:
             runtime.reset_anchor()
             app._tools.invalidate_file_reads()
             if record.rewind_mode != "files":
-                runtime.tracking = AutoCompactTrackingState()
-                runtime.replacement = ContentReplacementState()
-                runtime.restore_state(loaded)
-                app.conv = Conversation.from_messages(loaded.messages)
-                app._usage = loaded.usage
-                app._usage_incomplete = loaded.usage_incomplete
-                app._refresh_status()
-                app._replay_history()
+                self._reconcile(runtime, loaded)
             else:
+                runtime.applied_rewinds.update(loaded.committed_rewinds)
                 messages = app.conv.messages()
                 if messages and isinstance(messages[0], SummaryMessage):
                     summary = messages[0]
@@ -198,6 +240,7 @@ class RewindCommands:
                             summary, content=summary.content[: summary.summary_end]
                         )
                         app.conv.replace_messages(messages)
+            runtime.rewind_pending = False
             self.output(f"已回退到检查点 {record.checkpoint_id}。")
         except HistoryError as error:
             self.output(str(error))

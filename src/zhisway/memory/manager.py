@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from ..llm import Provider, mask_credentials
@@ -160,7 +161,15 @@ class MemoryManager:
             self._stores[scope].apply(operations, seen, generation=generations[scope])
 
     async def extract(
-        self, provider: Provider, context_window: int, turns: tuple[TurnSnapshot, ...]
+        self,
+        provider: Provider,
+        context_window: int,
+        turns: tuple[TurnSnapshot, ...],
+        *,
+        commit: Callable[
+            [frozenset[str], Callable[[], Awaitable[None]]], Awaitable[bool]
+        ]
+        | None = None,
     ) -> frozenset[str]:
         if not turns:
             return frozenset()
@@ -173,7 +182,14 @@ class MemoryManager:
                 return frozenset()
             request, ids, seen = packet
             operations = await response_json(provider, request)
-            await _storage_call(self._apply, operations, seen, generations)
+
+            async def apply() -> None:
+                await _storage_call(self._apply, operations, seen, generations)
+
+            if commit is None:
+                await apply()
+            elif not await commit(ids, apply):
+                return frozenset()
             return ids
         except Exception as exc:  # noqa: BLE001
             logger.warning("记忆提取失败（%s）", type(exc).__name__)

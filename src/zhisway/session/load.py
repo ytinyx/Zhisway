@@ -30,10 +30,12 @@ class LoadedSession:
     discard_range: tuple[int, int] | None = None
     title: str | None = None
     model: str | None = None
+    has_real_user: bool = False
     usage: Usage = field(default_factory=Usage)
     usage_incomplete: bool = True
     checkpoints: tuple[Checkpoint, ...] = ()
     committed_rewinds: set[str] = field(default_factory=set)
+    conversation_rewinds: set[str] = field(default_factory=set)
 
 
 def _utf8_text(value: object) -> str:
@@ -311,6 +313,7 @@ def _rewind_records(
                     key: index for key, index in available.items() if index <= boundary
                 }
                 rewound = True
+                loaded.conversation_rewinds.add(record.transaction_id)
             loaded.committed_rewinds.add(record.transaction_id)
             activity = record.ts
             if record.rewind_mode in ("files", "both"):
@@ -424,6 +427,7 @@ def load_session(
                     title = " ".join(m.content.split())
                     loaded.title = title if len(title) <= 50 else title[:49] + "…"
                     loaded.model = record.model
+                loaded.has_real_user = True
                 if turn:
                     users[turn] = m.content
             if turn and m.role == "assistant" and not m.tool_calls:
@@ -439,11 +443,11 @@ def load_session(
         loaded.discard_range = (pending_line, last_line)
     loaded.successful_turns = list(successes.values())
     loaded.processed_turn_ids.intersection_update(successes)
-    if rewound and loaded.title is None:
+    if rewound:
         first = next(
             (
                 record
-                for _, record in original
+                for _, record in _effective(original)
                 if record.origin == "user"
                 and record.message is not None
                 and record.message.role == "user"
@@ -452,13 +456,25 @@ def load_session(
             None,
         )
         if first is None:
-            loaded.title = f"会话 {session.session_id}"
+            loaded.title = loaded.title or f"会话 {session.session_id}"
         else:
             title = " ".join(first.message.content.split())
             loaded.title = title if len(title) <= 50 else title[:49] + "…"
             loaded.model = first.model
         if not loaded.messages:
             loaded.usage_incomplete = False
+    if (
+        loaded.title is None
+        and any(
+            record.kind == "message"
+            and record.origin == "command"
+            and record.message.role == "user"
+            and record.turn_id is not None
+            for _, record in records
+        )
+        and loaded.messages
+    ):
+        loaded.title = f"命令会话 {session.session_id}"
     if activity is not None:
         loaded.last_activity = max(loaded.last_activity or 0, activity)
     return loaded

@@ -19,6 +19,8 @@ async def _help(registry: CommandRegistry, ui: UI, args: str) -> None:
         lines = [command.description, f"用法 {command.usage or '/' + command.name}"]
         if alias:
             lines.append(f"别名 {alias}")
+        if command.example:
+            lines.append(f"示例 {command.example}")
         ui.output("\n".join(lines))
         return
     commands = registry.visible()
@@ -76,6 +78,7 @@ def register_builtins(registry: CommandRegistry) -> None:
             partial(_help, registry),
             ("h", "?"),
             usage="/help [命令]",
+            example="/help session",
         )
     )
     for name, description, kind, aliases in (
@@ -98,6 +101,7 @@ def register_builtins(registry: CommandRegistry) -> None:
             partial(_run, "plan", accepts_args=True),
             ("p",),
             usage="/plan [任务]",
+            example="/plan 检查当前项目的发布流程",
         )
     )
     registry.register(
@@ -107,6 +111,7 @@ def register_builtins(registry: CommandRegistry) -> None:
             Kind.PROMPT,
             partial(_run, "review", accepts_args=True),
             usage="/review [关注点]",
+            example="/review 重点检查文件版本冲突",
         )
     )
     registry.register(
@@ -116,6 +121,7 @@ def register_builtins(registry: CommandRegistry) -> None:
             _session_kind,
             partial(_run, "session", accepts_args=True),
             usage="/session [list | resume <ID> | new | delete <ID>]",
+            example="/session list",
         )
     )
     registry.register(
@@ -125,6 +131,7 @@ def register_builtins(registry: CommandRegistry) -> None:
             _memory_kind,
             partial(_run, "memory", accepts_args=True),
             usage="/memory [list [project|user] | edit [笔记ID] | add <类型> <短名> <正文> | clear <project|user|all>]",
+            example="/memory list project",
         )
     )
     registry.register(
@@ -134,6 +141,7 @@ def register_builtins(registry: CommandRegistry) -> None:
             _permission_kind,
             partial(_run, "permission", accepts_args=True),
             usage="/permission [mode <模式> | rules | add <规则> <allow|deny|ask> | reset]",
+            example="/permission rules",
         )
     )
     registry.register(
@@ -143,5 +151,6 @@ def register_builtins(registry: CommandRegistry) -> None:
             lambda args: Kind.UI if args else Kind.LOCAL,
             partial(_run, "rewind", accepts_args=True),
             usage="/rewind [检查点 [files|conversation|both] | retry]",
+            example="/rewind 40c1a09f632a both",
         )
     )

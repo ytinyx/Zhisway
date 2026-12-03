@@ -3,7 +3,7 @@ from typing import ClassVar
 from textual import on
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, Static, TextArea
 
@@ -19,6 +19,7 @@ class ConfirmAction(ModalScreen[bool]):
         background: $surface;
     }
     ConfirmAction Horizontal { height: auto; align: right middle; }
+    ConfirmAction VerticalScroll { height: auto; max-height: 60vh; }
     """
     BINDINGS: ClassVar = [Binding("escape", "cancel", priority=True, show=False)]
 
@@ -28,7 +29,8 @@ class ConfirmAction(ModalScreen[bool]):
 
     def compose(self) -> ComposeResult:
         with Vertical():
-            yield Static(self.text, markup=False)
+            with VerticalScroll():
+                yield Static(self.text, markup=False)
             with Horizontal():
                 yield Button("取消", id="confirm-cancel")
                 yield Button("确认", id="confirm-apply", variant="warning")

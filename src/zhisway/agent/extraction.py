@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 from ..llm import Provider
 from ..memory import TurnSnapshot
-from ..session import Record, SessionWriter
+from ..session import Record, SessionWriter, load_session
 
 if TYPE_CHECKING:
     from .runtime import SessionRuntime
@@ -100,26 +100,27 @@ class ExtractionScheduler:
         turns = tuple(t for t in job.turns if t.turn_id in source.pending_turns)
         if not turns or owner.memory is None:
             return
-        ids = await owner.memory.extract(job.provider, owner.context_window, turns)
+
+        async def commit(ids, apply):
+            record = Record(
+                "memory_processed",
+                processed_turn_ids=tuple(t.turn_id for t in turns if t.turn_id in ids),
+            )
+            active = self.active
+            if active and active.session == owner.session:
+                async with active.archive_guard:
+                    if self.active is active:
+                        if not ids.issubset(active.pending_turns):
+                            return False
+                        await apply()
+                        return active.writer is None or await active.archive(record)
+            return await _commit_detached(owner, record, apply)
+
+        ids = await owner.memory.extract(
+            job.provider, owner.context_window, turns, commit=commit
+        )
         if not ids:
             return
-        record = Record(
-            "memory_processed",
-            processed_turn_ids=tuple(t.turn_id for t in turns if t.turn_id in ids),
-        )
-        active = self.active
-        if active and active.session == owner.session:
-            if not await active.archive(record):
-                return
-        else:
-            write = asyncio.create_task(_append_detached(owner, record))
-            try:
-                stored = await asyncio.shield(write)
-            except asyncio.CancelledError:
-                await asyncio.gather(write, return_exceptions=True)
-                raise
-            if not stored:
-                return
         for runtime in (owner, self.active):
             if runtime and runtime.session == owner.session:
                 for turn_id in ids:
@@ -168,14 +169,21 @@ class ExtractionScheduler:
             await asyncio.gather(self._worker, return_exceptions=True)
 
 
-async def _append_detached(runtime: SessionRuntime, record: Record) -> bool:
-    # Acquire without waiting for another terminal and never recreate a missing archive.
-    writer = await asyncio.to_thread(
-        SessionWriter.open, runtime.session, existing_only=True
-    )
+async def _commit_detached(runtime: SessionRuntime, record: Record, apply) -> bool:
+    try:
+        writer = SessionWriter.open(runtime.session, existing_only=True)
+    except FileNotFoundError:
+        return False
     if writer is None:
         return False
     try:
+        current = await asyncio.to_thread(load_session, runtime.session)
+        eligible = {
+            turn.turn_id for turn in current.successful_turns
+        } - current.processed_turn_ids
+        if not eligible.issuperset(record.processed_turn_ids):
+            return False
+        await apply()
         await writer.append_async(record)
     finally:
         await writer.aclose()

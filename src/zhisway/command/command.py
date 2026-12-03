@@ -28,6 +28,7 @@ class Command:
     aliases: tuple[str, ...] = ()
     hidden: bool = False
     usage: str = ""
+    example: str = ""
 
     def action_kind(self, args: str) -> Kind:
         return self.kind if isinstance(self.kind, Kind) else self.kind(args)

@@ -7,13 +7,16 @@ from ..compact.state import SessionContext
 from .list import candidates
 from .load import load_session
 from .manage import cleanup_deleted
-from .writer import lock_session
+from .writer import lock_session, workspace_pending_owner
 
 logger = logging.getLogger(__name__)
 
 
 def _expired(session: SessionContext, cutoff: int) -> bool:
-    if (session.session_dir / "checkpoints" / "pending.json").exists():
+    if (
+        workspace_pending_owner(session.work_dir) == session.session_id
+        or (session.session_dir / "checkpoints" / "pending.json").exists()
+    ):
         return False
     loaded = load_session(session)
     return (
