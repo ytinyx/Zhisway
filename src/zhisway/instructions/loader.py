@@ -65,21 +65,34 @@ class _Scope:
         return target
 
 
+def _is_excluded_directory(path: Path, roots: tuple[Path, ...]) -> bool:
+    if any(path.is_relative_to(root) for root in roots):
+        return True
+    # Windows path aliases can survive resolve() with a different spelling.
+    for ancestor in (path, *path.parents):
+        try:
+            if any(ancestor.samefile(root) for root in roots):
+                return True
+        except FileNotFoundError:
+            continue
+    return False
+
+
 def _find_git(project_dir: Path) -> Path | None:
     excluded = (Path.cwd().resolve(), project_dir)
     name = "git.exe" if os.name == "nt" else "git"
     for entry in os.environ.get("PATH", "").split(os.pathsep):
         folder = Path(os.path.normpath(entry.strip('"')))
-        if not folder.is_absolute() or any(
-            folder.is_relative_to(root) for root in excluded
-        ):
+        if not folder.is_absolute():
             continue
         try:
+            if _is_excluded_directory(folder, excluded):
+                continue
             folder = folder.resolve(strict=True)
-            if any(folder.is_relative_to(root) for root in excluded):
+            if _is_excluded_directory(folder, excluded):
                 continue
             program = (folder / name).resolve(strict=True)
-            if any(program.is_relative_to(root) for root in excluded):
+            if _is_excluded_directory(program.parent, excluded):
                 continue
             if os.name == "nt" and program.suffix.casefold() != ".exe":
                 continue

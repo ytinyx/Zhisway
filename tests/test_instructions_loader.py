@@ -249,6 +249,58 @@ def test_git_program_search_requires_an_absolute_path_outside_workspace(
     assert ("验证后的仓库根指令" in rendered) is trusted_available
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows extended-length paths")
+@pytest.mark.parametrize("alias_source", ["path_entry", "program_target"])
+def test_git_discovery_rejects_windows_aliases_of_the_workspace(
+    tmp_path, monkeypatch, alias_source
+):
+    from zhisway.instructions import load_instructions
+
+    project = tmp_path / "repo"
+    work_dir = project / "src"
+    project_bin = project / "bin"
+    external_bin = tmp_path / "external"
+    _write(project / "AGENTS.md", "仓库根指令")
+    _write(work_dir / "AGENTS.md", "启动目录指令")
+    for folder in (project / ".git", project_bin, external_bin):
+        folder.mkdir()
+
+    alternate = Path("\\\\?\\" + str(project_bin))
+    assert alternate.samefile(project_bin)
+    assert not alternate.is_relative_to(project)
+    entry = alternate if alias_source == "path_entry" else external_bin
+    program = alternate / "git.exe"
+    monkeypatch.setenv("PATH", str(entry))
+
+    real_resolve = Path.resolve
+    real_is_file = Path.is_file
+    real_access = os.access
+
+    def resolve(path, *args, **kwargs):
+        if path == entry / "git.exe":
+            return program
+        return real_resolve(path, *args, **kwargs)
+
+    def is_file(path):
+        return path == program or real_is_file(path)
+
+    def access(path, mode, **kwargs):
+        return Path(path) == program or real_access(path, mode, **kwargs)
+
+    def run(command, **kwargs):
+        pytest.fail(f"Git must not launch through the workspace alias: {command[0]}")
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    monkeypatch.setattr(Path, "is_file", is_file)
+    monkeypatch.setattr(os, "access", access)
+    monkeypatch.setattr(subprocess, "run", run)
+
+    rendered = load_instructions(work_dir, user_home=tmp_path / "home")
+
+    assert "启动目录指令" in rendered
+    assert "仓库根指令" not in rendered
+
+
 def test_keeps_fenced_examples_and_expands_includes_outside_fences(tmp_path):
     from zhisway.instructions import load_instructions
 
