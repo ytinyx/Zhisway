@@ -185,9 +185,9 @@ class Manager:
             raise WorktreeError("工作树身份文件指向外部位置。")
         return marker
 
-    async def validate(self, tree: Worktree) -> None:
+    async def validate(self, tree: Worktree, *, resume_removal: bool = False) -> None:
         if (
-            tree.incomplete
+            (tree.incomplete and not resume_removal)
             or not tree.path.is_dir()
             or tree.path.resolve() != tree.path
         ):
@@ -391,14 +391,12 @@ class Manager:
                 raise WorktreeError("工作树身份已变化。")
             if self._holds.get(name.casefold(), 0) > int(own_hold):
                 raise WorktreeError("工作树正在使用。")
-            if (
-                team_owner
-                and tree.incomplete
-                and tree.removal_tip
-                and not tree.path.exists()
-            ):
+            retry = bool(team_owner and tree.incomplete and tree.removal_tip)
+            if retry and not tree.path.exists():
                 report = await self._resume_team_removal(tree, integration_ref)
             else:
+                if retry:
+                    await self._restart_team_removal(tree)
                 report = await self._remove(
                     tree, discard, integration_ref if team_owner else ""
                 )
@@ -422,6 +420,19 @@ class Manager:
                 raise
             self._release(name)
 
+    async def _restart_team_removal(self, tree: Worktree) -> None:
+        await self.validate(tree, resume_removal=True)
+        backup = next(tree.path.parent.glob(f".remove-{tree.id}-*"), None)
+        if backup is not None:
+            raise WorktreeError(f"请先核对上次清理留下的恢复产物 {backup}。")
+        removal_tip = tree.removal_tip
+        tree.incomplete, tree.removal_tip = False, ""
+        try:
+            self._save()
+        except WorktreeError:
+            tree.incomplete, tree.removal_tip = True, removal_tip
+            raise
+
     async def _remove(
         self, tree: Worktree, discard: bool, integration_ref: str = ""
     ) -> Removal:
@@ -437,8 +448,7 @@ class Manager:
         try:
             self._save()
         except WorktreeError:
-            tree.incomplete = False
-            tree.removal_tip = ""
+            tree.incomplete, tree.removal_tip = False, ""
             raise
 
         preparation = PreparedRemoval(tree)

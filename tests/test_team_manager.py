@@ -182,3 +182,42 @@ def test_close_waits_and_retries_partial_git_cleanup(request, monkeypatch):
         await worktrees.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("dirty", [False, True])
+def test_resume_cleanup_before_git_removed_the_checkout(request, dirty):
+    repo = request.getfixturevalue("worktree_repo")
+
+    async def run():
+        worktrees = await Manager.open(repo)
+        manager = TeamManager(worktrees)
+        lead = SessionContext.create(repo)
+        team = await manager.create(lead, "closing")
+        member = await manager.add(team, "alice", "general-purpose")
+        archive = manager.context(team, member).session_dir
+        tree = worktrees.find(member.tree_name)
+        team.status = "closing"
+        manager.store.save(team)
+        tree.incomplete = True
+        tree.removal_tip = tree.base_commit
+        worktrees._save()
+        if dirty:
+            (tree.path / "user.txt").write_text("keep", encoding="utf-8")
+        await worktrees.close()
+
+        worktrees = await Manager.open(repo)
+        manager = TeamManager(worktrees)
+        results = await manager.close(manager.store.get(team.slug), force=False)
+        if dirty:
+            assert member.name in results
+            assert worktrees.find(member.tree_name).team_owner == ""
+            assert (tree.path / "user.txt").read_text(encoding="utf-8") == "keep"
+            assert archive.is_dir() and git(repo, "branch", "--list", member.branch)
+        else:
+            assert not results
+            assert not tree.path.exists() and not archive.exists()
+            assert not git(repo, "branch", "--list", member.branch)
+        assert lead.session_dir.is_dir()
+        await worktrees.close()
+
+    asyncio.run(run())

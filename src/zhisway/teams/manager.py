@@ -582,7 +582,14 @@ class TeamManager:
             for member in team.members.values():
                 if self.team is not team and member.status in ("starting", "running"):
                     member.status = "interrupted"
-                if member.id in team.retained and Path(member.path).exists():
+                if (
+                    member.id in team.retained
+                    and Path(member.path).exists()
+                    and not any(
+                        tree.id == member.tree_id and tree.team_owner == team.id
+                        for tree in self.worktrees.list()
+                    )
+                ):
                     results[member.name] = team.retained[member.id]
                     continue
                 try:
