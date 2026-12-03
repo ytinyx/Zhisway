@@ -1,0 +1,41 @@
+import re
+
+from .command import Command
+
+_KEY = re.compile(r"[a-z0-9_][a-z0-9_:-]*|\?")
+
+
+class CommandRegistry:
+    def __init__(self) -> None:
+        self._commands: dict[str, Command] = {}
+        self._keys: dict[str, Command] = {}
+
+    def register(self, command: Command) -> None:
+        keys = (command.name, *command.aliases)
+        seen: set[str] = set()
+        for key in keys:
+            if not _KEY.fullmatch(key):
+                raise ValueError(f"命令名称无效：{key!r}")
+            if key in self._keys or key in seen:
+                raise ValueError(f"命令名称或别名冲突：{key}")
+            seen.add(key)
+        self._commands[command.name] = command
+        self._keys.update(dict.fromkeys(keys, command))
+
+    def lookup(self, name: str) -> Command | None:
+        return self._keys.get(name.removeprefix("/").casefold())
+
+    def visible(self) -> tuple[Command, ...]:
+        return tuple(
+            command
+            for name, command in sorted(self._commands.items())
+            if not command.hidden
+        )
+
+    def complete(self, prefix: str) -> tuple[Command, ...]:
+        prefix = prefix.removeprefix("/").casefold()
+        return tuple(
+            command
+            for command in self.visible()
+            if any(key.startswith(prefix) for key in (command.name, *command.aliases))
+        )
