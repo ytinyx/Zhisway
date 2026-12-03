@@ -91,14 +91,32 @@ class Registry:
         *,
         active: Collection[str] = (),
         inherit_active: bool = True,
+        keep_load_skill: bool = True,
+        keep_tool_search: bool = True,
+        local_files: "Registry | None" = None,
     ) -> "Registry":
         from ..mcp.search import ToolSearch
 
-        view = Registry(file_state_cache=self._file_state_cache)
+        file_state = (
+            self._file_state_cache
+            if local_files is None
+            else local_files._file_state_cache
+        )
+        view = Registry(file_state_cache=file_state)
         for name, tool in self._tools.items():
             if isinstance(tool, ToolSearch):
                 continue
-            if allowed is None or name in allowed or name == "load_skill":
+            if (
+                allowed is None
+                or name in allowed
+                or (keep_load_skill and name == "load_skill")
+            ):
+                if local_files is not None and name in {
+                    "read_file",
+                    "write_file",
+                    "edit_file",
+                }:
+                    tool = local_files.get(name) or tool
                 view.register(tool, deferred=name in self._deferred)
         for tool in extra:
             if tool.name() not in view._tools and (
@@ -107,7 +125,11 @@ class Registry:
                 view.register(tool)
         previously_active = self._active if inherit_active else set()
         view._active = view._deferred.intersection(previously_active | set(active))
-        if view._deferred and isinstance(self.get("tool_search"), ToolSearch):
+        if (
+            keep_tool_search
+            and view._deferred
+            and isinstance(self.get("tool_search"), ToolSearch)
+        ):
             view.register(ToolSearch(view))
         return view
 

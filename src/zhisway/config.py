@@ -33,6 +33,7 @@ def effective_context_window(provider: ProviderConfig) -> int:
 @dataclass
 class Config:
     providers: list[ProviderConfig]
+    enable_subagent_background: bool = True
 
 
 class ConfigError(Exception):
@@ -65,8 +66,12 @@ def _from_dict(data: object) -> Config:
     providers = data.get("providers")
     if not isinstance(providers, list) or not providers:
         raise ConfigError("providers 必须是非空列表")
+    background = data.get("enable_subagent_background", True)
+    if type(background) is not bool:
+        raise ConfigError("enable_subagent_background 必须是布尔值")
     return Config(
-        [_parse_provider(item, index) for index, item in enumerate(providers)]
+        [_parse_provider(item, index) for index, item in enumerate(providers)],
+        background,
     )
 
 
