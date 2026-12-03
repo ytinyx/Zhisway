@@ -13,7 +13,7 @@ class SessionBusy(OSError):
     pass
 
 
-def remove_session(session: SessionContext) -> bool:
+def remove_session(session: SessionContext, *, team_owner: str = "") -> bool:
     original = session.session_dir
     tombstone = session_path(session.work_dir, ".deleting", session.session_id)
     lock = session_lock(session)
@@ -22,7 +22,14 @@ def remove_session(session: SessionContext) -> bool:
     try:
         if not tombstone.is_dir():
             SessionContext.open(session.work_dir, session.session_id)
-            if load_session(session).title is None:
+            marker = session_path(session.work_dir, session.session_id, "team-member")
+            if marker.exists() and (
+                not team_owner or marker.read_text(encoding="ascii") != team_owner
+            ):
+                raise SessionBusy("会话由团队管理。")
+            if team_owner and not marker.exists():
+                raise SessionBusy("团队成员档案身份不匹配。")
+            if not team_owner and load_session(session).title is None:
                 raise ValueError("找不到可删除的会话。")
             if (
                 has_pending_workspace(session)

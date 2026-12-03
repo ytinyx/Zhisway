@@ -84,14 +84,17 @@ class TaskManager:
         self._tasks: dict[str, TaskRun] = {}
         self._finished: dict[str, None] = {}
         self.closed = False
+        self.other_running: Callable[[], int] = lambda: 0
+        self.capacity_available: Callable[[], None] = lambda: None
+
+    @property
+    def running(self) -> int:
+        return sum(task.status == "running" for task in self._tasks.values())
 
     def _accept(self) -> None:
         if self.closed:
             raise ValueError("当前会话已进入收尾")
-        if (
-            sum(task.status == "running" for task in self._tasks.values())
-            >= MAX_RUNNING
-        ):
+        if self.running + self.other_running() >= MAX_RUNNING:
             raise ValueError(f"当前会话最多同时运行 {MAX_RUNNING} 个子任务")
 
     def start(
@@ -167,6 +170,7 @@ class TaskManager:
         else:
             task.status = "completed"
             task.result = job.result()[:32768]
+        self.capacity_available()
         if not task.background:
             self._tasks.pop(task.id, None)
             self._dispose(task)

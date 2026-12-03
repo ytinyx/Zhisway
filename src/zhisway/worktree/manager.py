@@ -225,17 +225,30 @@ class Manager:
         manual: bool = True,
         base: str = "HEAD",
         reuse: bool = True,
+        team_owner: str = "",
     ) -> Worktree:
         try:
             flat = flatten(name)
         except ValueError as error:
             raise WorktreeError(str(error)) from error
-        if not manual and not TEMPORARY.fullmatch(name):
+        if team_owner and (
+            manual
+            or not re.fullmatch(r"[a-f0-9]{32}", team_owner)
+            or not name.startswith("team-")
+            or "/" not in name
+        ):
+            raise WorktreeError("团队工作树归属无效。")
+        if not manual and not team_owner and not TEMPORARY.fullmatch(name):
             raise WorktreeError("无效的临时工作树名称。")
         async with self._operations:
             existing = self._trees.get(name.casefold())
             if existing is not None:
-                if not reuse or existing.name != name or existing.manual != manual:
+                if (
+                    not reuse
+                    or existing.name != name
+                    or existing.manual != manual
+                    or existing.team_owner != team_owner
+                ):
                     raise WorktreeError("工作树名称已被占用。")
                 await self.validate(existing)
                 return existing
@@ -301,6 +314,7 @@ class Manager:
                 moment,
                 moment,
                 manual,
+                team_owner=team_owner,
             )
             try:
                 marker = await self._owner_marker(path)
@@ -325,9 +339,12 @@ class Manager:
         exclusive: bool = False,
         retain: bool = False,
         expected_id: str | None = None,
+        team_owner: str = "",
     ) -> Worktree:
         async with self._operations:
             tree = self.find(name)
+            if tree.team_owner != team_owner:
+                raise WorktreeError("工作树由团队管理。")
             if expected_id is not None and tree.id != expected_id:
                 raise WorktreeError("工作树身份已变化。")
             if exclusive and self.busy(name):
@@ -357,24 +374,55 @@ class Manager:
             self._holds.pop(key, None)
 
     async def remove(
-        self, name: str, *, discard: bool = False, own_hold: bool = False
+        self,
+        name: str,
+        *,
+        discard: bool = False,
+        own_hold: bool = False,
+        team_owner: str = "",
+        integration_ref: str = "",
+        expected_id: str | None = None,
     ) -> Removal:
         async with self._operations:
             tree = self.find(name)
+            if tree.team_owner != team_owner or (team_owner and discard):
+                raise WorktreeError("工作树由团队管理。")
+            if expected_id and tree.id != expected_id:
+                raise WorktreeError("工作树身份已变化。")
             if self._holds.get(name.casefold(), 0) > int(own_hold):
                 raise WorktreeError("工作树正在使用。")
-            report = await self._remove(tree, discard)
+            report = await self._remove(
+                tree, discard, integration_ref if team_owner else ""
+            )
             if report.directory_removed and own_hold:
                 self._release(name)
             return report
 
-    async def _remove(self, tree: Worktree, discard: bool) -> Removal:
+    async def relinquish_team(self, name: str, owner: str, expected_id: str) -> None:
+        async with self._operations:
+            tree = self.find(name)
+            if tree.team_owner != owner or tree.id != expected_id:
+                raise WorktreeError("工作树身份已变化。")
+            if self._holds.get(name.casefold(), 0) > 1:
+                raise WorktreeError("工作树正在使用。")
+            old_retained = tree.retained
+            tree.team_owner, tree.retained = "", True
+            try:
+                self._save()
+            except WorktreeError:
+                tree.team_owner, tree.retained = owner, old_retained
+                raise
+            self._release(name)
+
+    async def _remove(
+        self, tree: Worktree, discard: bool, integration_ref: str = ""
+    ) -> Removal:
         await self.validate(tree)
         ref = f"refs/heads/{tree.branch}"
         tip = (
             (await git(tree.path, "rev-parse", "--verify", ref)).strip()
             if discard
-            else await protected_tip(tree, git)
+            else await protected_tip(tree, git, integration_ref)
         )
         tree.incomplete = True
         try:
@@ -433,6 +481,7 @@ class Manager:
                 if (
                     tree.id != expected.id
                     or tree.manual
+                    or tree.team_owner
                     or tree.retained
                     or self.busy(tree.name)
                 ):

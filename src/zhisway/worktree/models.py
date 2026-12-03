@@ -22,6 +22,7 @@ class Worktree:
     incomplete: bool = False
     prepared: dict[str, str] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    team_owner: str = ""
 
     def record(self) -> dict:
         return {**asdict(self), "path": str(self.path), "source": str(self.source)}

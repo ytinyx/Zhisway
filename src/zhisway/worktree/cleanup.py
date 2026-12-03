@@ -9,6 +9,7 @@ STALE_AFTER = timedelta(hours=24)
 def stale(tree: Worktree, now: datetime) -> bool:
     if (
         tree.manual
+        or tree.team_owner
         or tree.retained
         or tree.incomplete
         or not TEMPORARY.fullmatch(tree.name)

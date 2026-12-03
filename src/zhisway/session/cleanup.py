@@ -14,7 +14,8 @@ logger = logging.getLogger(__name__)
 
 def _expired(session: SessionContext, cutoff: int) -> bool:
     if (
-        has_pending_workspace(session)
+        (session.session_dir / "team-member").exists()
+        or has_pending_workspace(session)
         or (session.session_dir / "checkpoints" / "pending.json").exists()
     ):
         return False

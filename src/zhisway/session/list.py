@@ -40,6 +40,8 @@ def list_sessions(work_dir: Path) -> list[SessionInfo]:
     result = []
     for session in candidates(work_dir):
         try:
+            if (session.session_dir / "team-member").exists():
+                continue
             loaded = load_session(session)
             if loaded.title is None:
                 continue

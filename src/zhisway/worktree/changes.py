@@ -23,7 +23,7 @@ async def tip_and_status(tree: Worktree, git: Git) -> tuple[str, set[str]]:
     return tip, set((ignored + untracked).split("\0")) - {""}
 
 
-async def protected_tip(tree: Worktree, git: Git) -> str:
+async def protected_tip(tree: Worktree, git: Git, integration_ref: str = "") -> str:
     tip, ignored = await tip_and_status(tree, git)
     try:
         if ignored - tree.prepared.keys() or any(
@@ -33,7 +33,16 @@ async def protected_tip(tree: Worktree, git: Git) -> str:
     except OSError as error:
         raise WorktreeError("无法核对工作树的本地文件。") from error
     if tip != tree.base_commit:
-        raise WorktreeError("工作树的提交与创建基准不同。")
+        if (
+            not integration_ref.startswith("refs/heads/")
+            or integration_ref == f"refs/heads/{tree.branch}"
+        ):
+            raise WorktreeError("工作树的提交与创建基准不同。")
+        try:
+            await git(tree.path, "merge-base", "--is-ancestor", tip, integration_ref)
+        except WorktreeError as error:
+            raise WorktreeError("队员提交尚未安全纳入集成目标。") from error
+        return tip
     refs = await git(
         tree.path,
         "for-each-ref",
