@@ -1,0 +1,237 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import stat
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+from threading import Lock
+from time import time
+from typing import BinaryIO, Literal
+
+from ..compact.state import SessionContext, session_path
+from ..compact.summary_prompt import SummaryMessage
+from ..llm import Message, mask_credentials
+from ..storage import FileLock, try_file_lock
+
+RecordKind = Literal[
+    "message", "turn_end", "rollback", "compact", "resume_boundary", "memory_processed"
+]
+Origin = Literal["user", "command"]
+Outcome = Literal["success", "cancelled", "truncated", "empty", "limit", "error"]
+OUTCOMES = {"success", "cancelled", "truncated", "empty", "limit", "error"}
+
+
+@dataclass(frozen=True)
+class Record:
+    kind: RecordKind
+    message: Message | None = None
+    turn_id: str | None = None
+    origin: Origin = "user"
+    outcome: Outcome | None = None
+    model: str | None = None
+    messages: tuple[Message, ...] = ()
+    discard_range: tuple[int, int] | None = None
+    processed_turn_ids: tuple[str, ...] = ()
+    ts: int = field(default_factory=lambda: int(time()))
+
+
+def _mask_arguments(raw: str, secrets: tuple[str, ...]) -> str:
+    """Keep the provider's JSON string verbatim unless one of its values needs masking."""
+    if not secrets:
+        return raw
+
+    def redact(value):
+        if isinstance(value, str):
+            return mask_credentials(value, secrets)
+        if isinstance(value, list):
+            return [redact(item) for item in value]
+        if isinstance(value, dict):
+            return {redact(key): redact(item) for key, item in value.items()}
+        return value
+
+    try:
+        parsed = json.loads(raw)
+        safe = redact(parsed)
+        if safe != parsed:
+            return json.dumps(safe, ensure_ascii=False)
+    except (ValueError, RecursionError):
+        pass
+    return mask_credentials(raw, secrets)
+
+
+def _encode_message(message: Message, secrets: tuple[str, ...]) -> dict:
+    def mask(text: str) -> str:
+        return mask_credentials(text, secrets)
+
+    data = {"role": message.role, "content": mask(message.content)}
+    if message.tool_calls:
+        data["tool_calls"] = [
+            {
+                "id": mask(c.id),
+                "name": mask(c.name),
+                "input": _mask_arguments(c.input, secrets),
+            }
+            for c in message.tool_calls
+        ]
+    if message.tool_results:
+        data["tool_results"] = [
+            {
+                "tool_call_id": mask(r.tool_call_id),
+                "content": mask(r.content),
+                "is_error": r.is_error,
+            }
+            for r in message.tool_results
+        ]
+    if isinstance(message, SummaryMessage):
+        end = message.summary_end
+        data.update(
+            message_type="summary",
+            omitted_user_messages=[
+                mask(text) for text in message.omitted_user_messages
+            ],
+            has_bridge=message.has_bridge,
+            summary_end=None if end is None else len(mask(message.content[:end])),
+        )
+    return data
+
+
+def _encode(record: Record, secrets: tuple[str, ...]) -> bytes:
+    data = {"v": 1, "type": record.kind, "ts": record.ts}
+    if record.turn_id is not None:
+        data["turn_id"] = mask_credentials(record.turn_id, secrets)
+    if record.outcome is not None:
+        data["outcome"] = record.outcome
+    if record.kind == "message":
+        if record.message is None:
+            raise ValueError("消息记录缺少消息")
+        data.update(_encode_message(record.message, secrets), origin=record.origin)
+        if record.model is not None:
+            data["model"] = mask_credentials(record.model, secrets)
+    elif record.kind in {"compact", "resume_boundary"}:
+        data["messages"] = [_encode_message(m, secrets) for m in record.messages]
+        if record.discard_range is not None:
+            data["discard_range"] = record.discard_range
+    elif record.kind == "memory_processed":
+        data["processed_turn_ids"] = [
+            mask_credentials(t, secrets) for t in record.processed_turn_ids
+        ]
+    return (json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
+        "utf-8"
+    )
+
+
+def _managed_file(session: SessionContext, *parts: str) -> Path:
+    path = session_path(session.work_dir, *parts)
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return path
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise PermissionError("会话文件需要为独立普通文件")
+    return path
+
+
+def archive_path(session: SessionContext) -> Path:
+    return _managed_file(session, session.session_id, "conversation.jsonl")
+
+
+def lock_session(session: SessionContext) -> FileLock | None:
+    # Also validates the ID of contexts constructed directly by a caller.
+    SessionContext.open(session.work_dir, session.session_id)
+    path = _managed_file(session, ".locks", session.session_id + ".lock")
+    path.parent.mkdir(exist_ok=True)
+    return try_file_lock(path)
+
+
+class SessionWriter:
+    def __init__(
+        self,
+        stream: BinaryIO,
+        lock: FileLock,
+        secrets: tuple[str, ...],
+        separator: bool,
+    ) -> None:
+        self._stream = stream
+        self._lock = lock
+        self._secrets = secrets
+        self._separator = separator
+        self._executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="session-archive"
+        )
+        self._submit_lock = Lock()
+        self._closing: Future[None] | None = None
+        self._failed = False
+
+    @classmethod
+    def open(
+        cls, session: SessionContext, *, secrets: tuple[str, ...] = ()
+    ) -> SessionWriter | None:
+        lock = lock_session(session)
+        if lock is None:
+            return None
+        try:
+            stream = archive_path(session).open("a+b")
+            try:
+                separator = False
+                if stream.seek(0, os.SEEK_END):
+                    stream.seek(-1, os.SEEK_END)
+                    separator = stream.read(1) != b"\n"
+                return cls(stream, lock, secrets, separator)
+            except BaseException:
+                stream.close()
+                raise
+        except BaseException:
+            lock.close()
+            raise
+
+    def _write(self, record: Record) -> None:
+        if self._failed:
+            raise OSError("会话存档已停止写入")
+        line = _encode(record, self._secrets)
+        try:
+            if self._separator:
+                self._stream.write(b"\n")
+                self._separator = False
+            self._stream.write(line)
+            self._stream.flush()
+            os.fsync(self._stream.fileno())
+        except OSError:
+            self._failed = True
+            raise
+
+    def _submit(self, record: Record) -> Future[None]:
+        with self._submit_lock:
+            if self._closing is not None:
+                raise OSError("会话存档已关闭")
+            return self._executor.submit(self._write, record)
+
+    def append(self, record: Record) -> None:
+        self._submit(record).result()
+
+    async def append_async(self, record: Record) -> None:
+        write = asyncio.wrap_future(self._submit(record))
+        try:
+            await asyncio.shield(write)
+        except asyncio.CancelledError:
+            # The queued write still belongs to this archive after its observer leaves.
+            write.add_done_callback(
+                lambda done: done.exception() if not done.cancelled() else None
+            )
+            raise
+
+    def _release(self) -> None:
+        try:
+            self._stream.close()
+        finally:
+            self._lock.close()
+
+    async def aclose(self) -> None:
+        with self._submit_lock:
+            if self._closing is None:
+                self._closing = self._executor.submit(self._release)
+                self._executor.shutdown(wait=False)
+            closing = self._closing
+        await asyncio.shield(asyncio.wrap_future(closing))

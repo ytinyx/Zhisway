@@ -1,3 +1,4 @@
+import re
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -18,7 +19,13 @@ def test_session_directories_and_recovery_order(tmp_path):
     other = SessionContext.create(tmp_path)
     assert first.spill_dir.is_dir() and other.spill_dir.is_dir()
     assert first.session_id != other.session_id
-    assert first.session_id.split("-")[0].isdecimal()
+    assert re.fullmatch(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{4}", first.session_id)
+    assert (
+        SessionContext.open(tmp_path, first.session_id).session_dir
+        == first.spill_dir.parent
+    )
+    with pytest.raises(ValueError):
+        SessionContext.open(tmp_path, "../outside")
 
     state = RecoveryState()
     for index in range(7):

@@ -1,10 +1,10 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from threading import RLock
-from time import time
 from uuid import uuid4
 
 from .const import (
@@ -18,31 +18,64 @@ MAX_FILE_BYTES = int(MAX_FILE_TOKENS * ESTIMATE_CHARS_PER_TOKEN)
 FILE_TRUNCATION = "\n(content truncated)"
 
 
+SESSION_ID = re.compile(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{4}")
+
+
+def session_path(work_dir: Path, *parts: str) -> Path:
+    """Resolve managed paths without following redirects inside the sessions tree."""
+    root = work_dir.resolve()
+    path = root / ".zhisway" / "sessions"
+    target = path.joinpath(*parts)
+    if not target.is_relative_to(path) or target.resolve() != target:
+        raise PermissionError("会话路径重定向或位于会话目录外")
+    return target
+
+
 @dataclass(frozen=True)
 class SessionContext:
     work_dir: Path
     session_id: str
 
     @property
+    def session_dir(self) -> Path:
+        return session_path(self.work_dir, self.session_id)
+
+    @property
     def spill_dir(self) -> Path:
-        return (
-            self.work_dir / ".zhisway" / "sessions" / self.session_id / "tool-results"
-        )
+        return session_path(self.work_dir, self.session_id, "tool-results")
 
     @classmethod
     def create(cls, work_dir: Path) -> SessionContext:
-        session = cls(work_dir.resolve(), f"{int(time())}-{uuid4().hex[:12]}")
-        try:
-            session.ensure_spill_dir()
-        except (OSError, RuntimeError):
-            # A read-only project can still send ordinary model requests.
-            pass
+        work_dir = work_dir.resolve()
+        while True:
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            session = cls(work_dir, f"{stamp}-{uuid4().hex[:4]}")
+            try:
+                session.session_dir.mkdir(parents=True, exist_ok=False)
+            except FileExistsError:
+                if session.session_dir.exists():
+                    continue
+                return session
+            except (OSError, RuntimeError):
+                return session  # A read-only workspace can still send model requests.
+            try:
+                session.ensure_spill_dir()
+            except (OSError, RuntimeError):
+                pass
+            return session
+
+    @classmethod
+    def open(cls, work_dir: Path, session_id: str) -> SessionContext:
+        if SESSION_ID.fullmatch(session_id) is None:
+            raise ValueError("会话 ID 格式无效")
+        datetime.strptime(session_id[:15], "%Y%m%d-%H%M%S")
+        session = cls(work_dir.resolve(), session_id)
+        if not session.session_dir.is_dir():
+            raise FileNotFoundError("会话目录不存在")
         return session
 
     def ensure_spill_dir(self) -> Path:
-        folder = self.spill_dir.resolve()
-        if not folder.is_relative_to(self.work_dir):
-            raise PermissionError("工具结果目录在工作区外")
+        folder = self.spill_dir
         folder.mkdir(parents=True, exist_ok=True)
         return folder
 
