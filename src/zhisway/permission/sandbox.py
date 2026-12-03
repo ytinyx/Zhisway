@@ -6,6 +6,9 @@ _LOCAL_SETTINGS = {
     ".zhisway/settings.local.yaml",
     ".zhisway/settings.local.yaml.lock",
     ".zhisway/config.yaml",
+    ".zhisway/hooks.yaml",
+    ".zhisway/hook-trust.yaml",
+    ".zhisway/hook-trust.yaml.lock",
     ".zhisway.yaml",
 }
 
@@ -32,13 +35,24 @@ def is_protected_setting(root: Path | None, target: str) -> bool:
         return True
     return any(
         resolved.casefold() == target.casefold()
-        for entry in _LOCAL_SETTINGS
+        for entry in protected_setting_paths(root)
         if (resolved := project_target(root, entry)) is not None
     )
 
 
-def protected_setting_paths(root: Path) -> Iterator[Path]:
-    return (root / entry for entry in _LOCAL_SETTINGS)
+def protected_setting_paths(root: Path | None) -> Iterator[Path]:
+    if root is None:
+        return
+    yield from (root / entry for entry in _LOCAL_SETTINGS)
+    home = Path.home().resolve()
+    for entry in (
+        ".zhisway/hooks.yaml",
+        ".zhisway/hook-trust.yaml",
+        ".zhisway/hook-trust.yaml.lock",
+    ):
+        path = home / entry
+        if path.is_relative_to(root):
+            yield path
 
 
 def search_pattern_is_relative(pattern: str) -> bool:
