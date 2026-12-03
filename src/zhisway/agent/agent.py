@@ -52,10 +52,14 @@ from ..skills.executor import ForkProfiles, endpoint
 from ..skills.install import InstallStage, fetch_package, source_origin
 from ..skills.service import SkillService
 from ..skills.summary import history_text, summary_request
+from ..subagent.catalog import Catalog
 from ..subagent.definition import Role
+from ..subagent.dispatch import dispatch_task_call
+from ..subagent.runner import ApprovalSink
 from ..subagent.scope import CONTROL_TOOLS
 from ..subagent.tasks import TaskRun
 from ..tool import Registry, Result, parse_arguments
+from ..tool.agent_tool import HandoffResult
 from ..tool.file_history import ACTIVE_HISTORY, FileHistory
 from ..tool.registry import execute_tool
 from ..tool.skill_script import SkillScript
@@ -98,6 +102,8 @@ class Agent:
         role: Role | None = None,
         task: TaskRun | None = None,
         task_background_tools: frozenset[str] = frozenset(),
+        catalog: Catalog | None = None,
+        task_approval: ApprovalSink | None = None,
     ) -> None:
         self._provider = provider
         self._base_registry = registry
@@ -118,6 +124,9 @@ class Agent:
         self._role = role
         self._task = task
         self._task_background_tools = task_background_tools
+        self._catalog = catalog
+        self._task_approval = task_approval
+        self._turn_id = ""
 
     def _spawn_child(
         self,
@@ -216,6 +225,7 @@ class Agent:
             except asyncio.CancelledError:
                 if self._runtime is not None and self._hooks is not None:
                     await self._runtime.hook_state.cancel_tasks(scope=self._hook_scope)
+                await self._cancel_subagents()
                 raise
             finally:
                 if scope is not None:
@@ -227,7 +237,16 @@ class Agent:
                     and self._hooks is not None
                 ):
                     await self._runtime.hook_state.cancel_tasks(scope=self._hook_scope)
+                if cancel is not None and cancel.is_set():
+                    await self._cancel_subagents()
                 self._hook_scope = None
+                self._turn_id = ""
+
+    async def _cancel_subagents(self) -> None:
+        if self._runtime is not None and self._turn_id and self._task is None:
+            await self._runtime.tasks.cancel_where(
+                lambda task: task.owner == self._turn_id and task.cancel_with_parent
+            )
 
     async def _observe_hook_event(
         self, event: Event, mode: Mode, cancel: asyncio.Event | None, iteration: int
@@ -352,6 +371,7 @@ class Agent:
     ) -> AsyncGenerator[Event, None]:
         runtime = self._runtime
         turn = Turn(conv, runtime, self._provider, question, origin)
+        self._turn_id = turn.id
         await self._checkpoint(question)
         staged = turn.staged
         await turn.append(Message("user", question))
@@ -452,6 +472,27 @@ class Agent:
                     reminder = self._fit_recall(
                         messages, scoped_system, definitions, reminder, entries
                     )
+                    if not attempt:
+                        notices = ()
+                        if first and runtime is not None and self._catalog is not None:
+                            budget = remaining_message_bytes(
+                                messages, runtime.context_window - MANUAL_SAFETY_MARGIN
+                            ) - request_overhead_bytes(
+                                scoped_system, definitions, reminder
+                            )
+                            notices = runtime.tasks.notices.select(budget - 42)
+                    if notices:
+                        reminder = "\n\n".join(
+                            filter(
+                                None,
+                                (
+                                    reminder,
+                                    system_reminder(
+                                        "\n\n".join(item.text for item in notices)
+                                    ),
+                                ),
+                            )
+                        )
                     overhead = request_overhead_bytes(
                         scoped_system, definitions, reminder
                     )
@@ -468,7 +509,16 @@ class Agent:
                         definitions,
                         scoped_system,
                         reminder,
-                        purpose="skill_fork" if self._ancestors else "chat",
+                        purpose="subagent"
+                        if self._task is not None
+                        else ("skill_fork" if self._ancestors else "chat"),
+                        on_dispatch=(
+                            lambda snapshot=notices: runtime.tasks.notices.consume(
+                                snapshot
+                            )
+                        )
+                        if notices and runtime is not None and not attempt
+                        else None,
                     )
                     if runtime:
                         if session_notes:
@@ -579,6 +629,7 @@ class Agent:
                 key=lambda index: (
                     self._registry.is_read_only(calls[index].name)
                     and calls[index].name != "load_skill"
+                    and calls[index].name not in CONTROL_TOOLS
                 ),
             ):
                 ordered = list(indices)
@@ -663,6 +714,31 @@ class Agent:
                     if cancel is not None and cancel.is_set():
                         batch_results = [cancelled_result] * len(batch)
                     elif (
+                        self._catalog is not None
+                        and runtime is not None
+                        and len(batch) == 1
+                        and calls[batch[0]].name in CONTROL_TOOLS
+                        and batch[0] not in refused
+                        and calls[batch[0]].name in published
+                    ):
+                        snapshot = staged.messages()
+                        if results:
+                            snapshot.append(
+                                Message(ROLE_TOOL, tool_results=list(results))
+                            )
+                        result = Result("子任务操作未完成", is_error=True)
+                        async with aclosing(
+                            dispatch_task_call(
+                                self, calls[batch[0]], snapshot, turn.id, mode, cancel
+                            )
+                        ) as updates:
+                            async for update in updates:
+                                if isinstance(update, Result):
+                                    result = update
+                                else:
+                                    yield update
+                        batch_results = [result]
+                    elif (
                         self._skills is not None
                         and self._runtime is not None
                         and len(batch) == 1
@@ -733,6 +809,24 @@ class Agent:
                         results.append(
                             ToolResult(calls[index].id, result.content, result.is_error)
                         )
+                        if isinstance(result, HandoffResult):
+                            results.extend(
+                                ToolResult(
+                                    call.id,
+                                    "主回合已移交，工具尚未执行。",
+                                    is_error=True,
+                                )
+                                for call in calls[len(results) :]
+                            )
+                            await turn.append(Message(ROLE_TOOL, tool_results=results))
+                            await turn.handoff()
+                            yield Event(tool=ToolEvent(Phase.END, name, args, result))
+                            yield Event(
+                                notice=f"子 Agent 已转后台 · {result.task_id}",
+                                done=True,
+                                outcome="handed_off",
+                            )
+                            return
                         if (
                             calls[index].name in published
                             and result is not cancelled_result
@@ -1367,6 +1461,18 @@ class Agent:
         if reason := self._task_tool_error(call.name):
             return Decision.DENY, reason
         tool = self._registry.get(call.name)
+        if (
+            self._catalog is not None
+            and tool is not None
+            and call.name in CONTROL_TOOLS
+        ):
+            if published is not None and call.name not in published:
+                return Decision.DENY, "当前工具范围不允许此子任务操作"
+            if mode is Mode.PLAN and call.name == "send_message":
+                return Decision.DENY, "Plan 模式下暂停续派"
+            if invalid := self._registry.argument_error(call.name, call.input):
+                return Decision.DENY, invalid.content
+            return Decision.ALLOW, ""
         if tool is None and (
             self._ancestors or self._registry is not self._base_registry
         ):
@@ -1491,7 +1597,10 @@ class Agent:
                     )
                     token = ACTIVE_HISTORY.set(history)
                     try:
-                        result = await self._registry.execute(bound.name, bound.input)
+                        async with runtime.mutation_lock:
+                            result = await self._registry.execute(
+                                bound.name, bound.input
+                            )
                     finally:
                         ACTIVE_HISTORY.reset(token)
                     if not result.is_error and history.coverage_gap:

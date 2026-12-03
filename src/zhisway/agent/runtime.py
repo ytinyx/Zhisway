@@ -15,6 +15,7 @@ from ..memory import MemoryManager, TurnSnapshot
 from ..permission.sandbox import project_target
 from ..session import LoadedSession, Record, SessionWriter
 from ..skills import ActiveSkills
+from ..subagent.tasks import TaskManager
 from .extraction import ExtractionScheduler
 
 
@@ -37,6 +38,8 @@ class SessionRuntime:
     writer: SessionWriter | None = None
     active_skills: ActiveSkills = field(default_factory=ActiveSkills)
     hook_state: HookState = field(default_factory=HookState, repr=False)
+    tasks: TaskManager = field(default_factory=TaskManager, repr=False)
+    mutation_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     instructions: str = ""
     memory: MemoryManager | None = None
     scheduler: ExtractionScheduler = field(

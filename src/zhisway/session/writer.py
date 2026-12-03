@@ -29,8 +29,18 @@ RecordKind = Literal[
     "rewind",
 ]
 Origin = Literal["user", "command"]
-Outcome = Literal["success", "cancelled", "truncated", "empty", "limit", "error"]
-OUTCOMES = {"success", "cancelled", "truncated", "empty", "limit", "error"}
+Outcome = Literal[
+    "success", "cancelled", "truncated", "empty", "limit", "error", "handed_off"
+]
+OUTCOMES = {
+    "success",
+    "cancelled",
+    "truncated",
+    "empty",
+    "limit",
+    "error",
+    "handed_off",
+}
 
 
 @dataclass(frozen=True)

@@ -52,6 +52,7 @@ class ChildRunner:
         self.fork = fork
         self.model = model
         self.approve = approve
+        self.parent_scope = parent._registry.names()
         self.conversation = Conversation.from_messages(messages or [])
         owner = parent._runtime
         self.runtime = SessionRuntime(
@@ -82,21 +83,22 @@ class ChildRunner:
             if parent._fork_profiles is None:
                 raise ValueError("缺少子模型配置")
             provider = parent._fork_profiles.open_provider(self.model)
+        parent_view = parent._registry.scoped(self.parent_scope, keep_load_skill=False)
         registry = scoped_registry(
-            parent._registry,
+            parent_view,
             self.runtime.session.work_dir,
             self.role,
             background=task.background,
             readonly=self.mode is Mode.PLAN,
-            fork=self.fork,
+            fork=self.fork and task.round == 1,
         )
         background_tools = scoped_registry(
-            parent._registry,
+            parent_view,
             self.runtime.session.work_dir,
             self.role,
             background=True,
             readonly=self.mode is Mode.PLAN,
-            fork=self.fork,
+            fork=self.fork and task.round == 1,
         ).names()
         try:
             child = parent._spawn_child(

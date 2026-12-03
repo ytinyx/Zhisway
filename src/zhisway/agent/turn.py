@@ -63,3 +63,12 @@ class Turn:
             await self.runtime.archive(
                 Record("rollback", turn_id=self.id, outcome="error")
             )
+
+    async def handoff(self) -> None:
+        self.conversation.replace_messages(self.staged.messages())
+        if self.runtime is not None:
+            await self.runtime.archive(
+                Record("turn_end", turn_id=self.id, outcome="handed_off")
+            )
+            if self.real_user:
+                self.runtime.has_real_user = True

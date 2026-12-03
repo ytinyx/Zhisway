@@ -1,4 +1,4 @@
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
@@ -61,6 +61,15 @@ class Request:
     reminder: str = ""
     purpose: RequestPurpose = "chat"
     max_output_tokens: int | None = None
+    on_dispatch: Callable[[], None] | None = field(
+        default=None, repr=False, compare=False
+    )
+
+    def mark_dispatched(self) -> None:
+        callback = self.on_dispatch
+        self.on_dispatch = None
+        if callback is not None:
+            callback()
 
 
 @dataclass

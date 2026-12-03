@@ -29,6 +29,7 @@ class TaskRun:
     cancel_with_parent: bool = True
     origin: str = "user"
     readonly: bool = False
+    cleanup: Callable[[], None] | None = field(default=None, repr=False)
     round: int = 1
     status: str = "running"
     result: str = ""
@@ -41,6 +42,7 @@ class TaskRun:
     output_tokens: int = 0
     approval: ApprovalRequest | None = field(default=None, repr=False)
     cancel: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    activity: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     handoff: asyncio.Future[str] = field(init=False, repr=False)
     job: asyncio.Task[str] = field(init=False, repr=False)
 
@@ -94,6 +96,7 @@ class TaskManager:
         background: bool = False,
         origin: str = "user",
         readonly: bool = False,
+        cleanup: Callable[[], None] | None = None,
     ) -> TaskRun:
         self._accept()
         if background and not self.enabled:
@@ -108,6 +111,7 @@ class TaskManager:
             cancel_with_parent=not background or origin.startswith("hook:"),
             origin=origin,
             readonly=readonly,
+            cleanup=cleanup,
         )
         self._tasks[task.id] = task
         self._schedule(task, prompt)
@@ -136,14 +140,21 @@ class TaskManager:
             task.result = job.result()[:32768]
         if not task.background:
             self._tasks.pop(task.id, None)
+            self._dispose(task)
             return
         self._finished[task.id] = None
         self.notices.add(task.id, task.round, task.status, task.result or task.error)
         while len(self._finished) > MAX_RETAINED:
             old = next(iter(self._finished))
             del self._finished[old]
-            self._tasks.pop(old, None)
+            self._dispose(self._tasks.pop(old))
             self.notices.discard(old)
+
+    @staticmethod
+    def _dispose(task: TaskRun) -> None:
+        if task.cleanup is not None:
+            task.cleanup()
+            task.cleanup = None
 
     async def wait(self, task: TaskRun) -> None:
         await asyncio.gather(asyncio.shield(task.job), return_exceptions=True)
@@ -176,10 +187,10 @@ class TaskManager:
         return tuple(task for task in self._tasks.values() if task.background)
 
     def stop(self, task_id: str) -> bool:
-        return self._cancel(self.get(task_id))
+        return self.cancel(self.get(task_id))
 
     @staticmethod
-    def _cancel(task: TaskRun) -> bool:
+    def cancel(task: TaskRun) -> bool:
         if task.status != "running" or task.job.done():
             return False
         if not task.cancel.is_set():
@@ -212,12 +223,14 @@ class TaskManager:
     async def cancel_where(self, predicate: Callable[[TaskRun], bool]) -> None:
         targets = [task for task in self._tasks.values() if predicate(task)]
         for task in targets:
-            self._cancel(task)
+            self.cancel(task)
         await asyncio.gather(*(self.wait(task) for task in targets))
 
     async def close(self) -> None:
         self.closed = True
         await self.cancel_where(lambda task: True)
+        for task in self._tasks.values():
+            self._dispose(task)
         self._tasks.clear()
         self._finished.clear()
         self.notices = TaskNoticeQueue()

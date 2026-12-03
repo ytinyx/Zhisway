@@ -1,0 +1,246 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
+from typing import TYPE_CHECKING
+
+from ..agent.event import ApprovalRequest, Event
+from ..llm import Message, ToolCall, mask_credentials
+from ..permission import Mode, Outcome
+from ..skills.executor import endpoint
+from ..tool import Result, parse_arguments
+from ..tool.agent_tool import HandoffResult
+from ..tool.task_tools import task_result
+from .definition import Role
+from .fork import fork_messages
+from .runner import ChildRunner, effective_mode
+from .tasks import AUTO_BACKGROUND_SECONDS, TaskRun
+
+if TYPE_CHECKING:
+    from ..agent.agent import Agent
+    from ..config import ProviderConfig
+
+
+async def dispatch_task_call(
+    agent: Agent,
+    call: ToolCall,
+    messages: list[Message],
+    owner: str,
+    mode: Mode,
+    cancel: asyncio.Event | None,
+) -> AsyncGenerator[Event | Result, None]:
+    runtime, catalog = agent._runtime, agent._catalog
+    assert runtime is not None and catalog is not None
+    manager = runtime.tasks
+    try:
+        args = parse_arguments(call.input)
+        if call.name == "task_list":
+            yield task_result([task.summary() for task in manager.list()])
+            return
+        if call.name == "task_get":
+            yield task_result(manager.get(args["task_id"]).detail())
+            return
+        if call.name == "task_stop":
+            task = manager.get(args["task_id"])
+            requested = manager.stop(task.id)
+            yield task_result(
+                {
+                    "task_id": task.id,
+                    "status": "cancellation_requested" if requested else task.status,
+                }
+            )
+            return
+        if call.name == "send_message":
+            task = manager.resumable(args["name"])
+            runner = task.worker
+            if not isinstance(runner, ChildRunner):
+                raise ValueError("当前任务上下文不可续派")
+            if approval := _endpoint_approval(agent, runner.model, task.label):
+                yield Event(approval=approval)
+                if not await _approved(approval, cancel):
+                    raise ValueError("本次续派未获准使用该模型服务")
+            mode = effective_mode(mode, runner.role)
+            manager.resume(task, args["message"], owner=owner)
+            runner.parent = agent
+            runner.mode = mode
+            task.readonly = mode is Mode.PLAN
+            yield task_result({"task_id": task.id, "status": "async_launched"})
+            return
+
+        name = args.get("subagent_type", "").strip()
+        if name:
+            role = catalog.find(name)
+            if role is None:
+                yield Result(
+                    json.dumps(
+                        {"error": "unknown_subagent_type", "subagent_type": name},
+                        ensure_ascii=False,
+                    ),
+                    is_error=True,
+                )
+                return
+        else:
+            if not manager.enabled:
+                raise ValueError("后台关闭，无法 Fork")
+            role = Role("fork", "当前对话的独立任务", "", "builtin")
+        background = manager.enabled and (
+            not name or role.background or args.get("run_in_background", False)
+        )
+        model = _resolve_model(agent, args.get("model"), role.model)
+        if approval := _endpoint_approval(agent, model, args["description"]):
+            yield Event(approval=approval)
+            if not await _approved(approval, cancel):
+                raise ValueError("未获准使用该模型服务")
+        if cancel is not None and cancel.is_set():
+            yield Result("已取消子任务", is_error=True)
+            return
+        runner = ChildRunner(
+            agent,
+            role,
+            mode,
+            messages=fork_messages(messages) if not name else None,
+            fork=not name,
+            model=model,
+            approve=lambda task, request: _publish_approval(agent, task, request),
+        )
+        task = manager.start(
+            args["description"],
+            runner,
+            args["prompt"],
+            name=args.get("name", "").strip(),
+            owner=owner,
+            background=background,
+            readonly=runner.mode is Mode.PLAN,
+            cleanup=runner.close,
+        )
+        if background:
+            yield task_result({"task_id": task.id, "status": "async_launched"})
+            return
+        yield Event(foreground_task=task)
+        async with aclosing(_foreground(agent, task, cancel)) as updates:
+            async for update in updates:
+                yield update
+    except (KeyError, TypeError, ValueError) as error:
+        yield Result(mask_credentials(str(error), agent._secrets), is_error=True)
+
+
+def _resolve_model(
+    agent: Agent, override: str | None, fallback: str
+) -> ProviderConfig | None:
+    wanted = fallback if override is None else override
+    if wanted == "inherit":
+        return None
+    profiles = agent._fork_profiles
+    if profiles is None:
+        raise ValueError("子 Agent 模型需要匹配本机配置")
+    chosen = profiles.resolve(wanted)
+    return None if chosen is profiles.selected else chosen
+
+
+def _endpoint_approval(
+    agent: Agent, model: ProviderConfig | None, label: str
+) -> ApprovalRequest | None:
+    profiles = agent._fork_profiles
+    if (
+        model is None
+        or profiles is None
+        or endpoint(model) == endpoint(profiles.selected)
+    ):
+        return None
+    scheme, host, port, path = endpoint(model)
+    return ApprovalRequest(
+        "agent",
+        mask_credentials(label, agent._secrets),
+        "子 Agent 将使用另一个模型服务",
+        asyncio.get_running_loop().create_future(),
+        f"目标 {scheme}://{host}:{port}{path}，会收到任务指令和该角色可用的对话背景。",
+        allow_forever=False,
+    )
+
+
+async def _approved(request: ApprovalRequest, cancel: asyncio.Event | None) -> bool:
+    if cancel is None:
+        return await request.respond is Outcome.ALLOW_ONCE
+    stopping = asyncio.create_task(cancel.wait())
+    try:
+        await asyncio.wait(
+            (request.respond, stopping), return_when=asyncio.FIRST_COMPLETED
+        )
+        return not cancel.is_set() and request.respond.result() is Outcome.ALLOW_ONCE
+    finally:
+        stopping.cancel()
+        if not request.respond.done():
+            request.respond.cancel()
+        await asyncio.gather(stopping, return_exceptions=True)
+
+
+def _publish_approval(agent: Agent, task: TaskRun, request: ApprovalRequest) -> None:
+    request.respond.add_done_callback(lambda _: task.activity.set())
+    task.activity.set()
+    if agent._task_approval is not None:
+        agent._task_approval(task, request)
+    elif task.background:
+        request.respond.set_result(Outcome.DENY_ONCE)
+
+
+async def _foreground(
+    agent: Agent, task: TaskRun, cancel: asyncio.Event | None
+) -> AsyncGenerator[Event | Result, None]:
+    assert agent._runtime is not None
+    manager = agent._runtime.tasks
+    shown = None
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + AUTO_BACKGROUND_SECONDS
+    stopping = asyncio.create_task(cancel.wait()) if cancel else None
+    try:
+        while not task.job.done() and not task.handoff.done():
+            if cancel is not None and cancel.is_set():
+                manager.cancel(task)
+                break
+            task.activity.clear()
+            approval = task.approval
+            pending = approval is not None and not approval.respond.done()
+            if pending and approval is not shown and agent._task_approval is None:
+                shown = approval
+                yield Event(approval=approval)
+                continue
+            timeout = (
+                max(0, deadline - loop.time())
+                if manager.enabled and not pending
+                else None
+            )
+            if timeout == 0 and manager.move(task, "timed_out_to_background"):
+                break
+            activity = asyncio.create_task(task.activity.wait())
+            try:
+                waits = (task.job, task.handoff, activity)
+                if stopping is not None:
+                    waits += (stopping,)
+                await asyncio.wait(
+                    waits, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+                )
+            finally:
+                activity.cancel()
+                await asyncio.gather(activity, return_exceptions=True)
+        if task.handoff.done():
+            status = task.handoff.result()
+            result = task_result({"task_id": task.id, "status": status})
+            if status == "moved_to_background":
+                yield HandoffResult(result.content, task_id=task.id)
+            else:
+                yield result
+        else:
+            await manager.wait(task)
+            yield Result(
+                task.result or task.error or "子任务已取消",
+                is_error=task.status != "completed",
+            )
+    finally:
+        if stopping is not None:
+            stopping.cancel()
+            await asyncio.gather(stopping, return_exceptions=True)
+        if not task.background and not task.job.done():
+            manager.cancel(task)
+            await manager.wait(task)

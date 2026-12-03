@@ -6,6 +6,7 @@ from ..compact.compact import CompactEvent
 from ..llm import Usage
 from ..permission import Outcome
 from ..session import Outcome as TurnOutcome
+from ..subagent.tasks import TaskRun
 from ..tool import Result
 
 
@@ -45,3 +46,4 @@ class Event:
     approval: ApprovalRequest | None = None
     compact: CompactEvent | None = None
     outcome: TurnOutcome | None = None
+    foreground_task: TaskRun | None = None

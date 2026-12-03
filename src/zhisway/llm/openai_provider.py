@@ -133,6 +133,7 @@ class OpenAIProvider:
                 params["tools"] = _to_openai_tools(request.tools)
                 if self._is_deepseek:
                     params["extra_body"] = {"thinking": {"type": "disabled"}}
+            request.mark_dispatched()
             response = await self._client.chat.completions.create(**params)
             async with response as chunks:
                 async for chunk in chunks:

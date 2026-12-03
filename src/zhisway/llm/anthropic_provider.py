@@ -175,6 +175,7 @@ class AnthropicProvider:
                 params["thinking"] = {"type": "enabled", "budget_tokens": 2048}
             if call is not None:
                 call.prepared(request_messages)
+            request.mark_dispatched()
             async with self._client.messages.stream(**params) as response:
                 async for event in response:
                     if event.type == "message_stop":
