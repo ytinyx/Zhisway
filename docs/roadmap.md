@@ -1,6 +1,6 @@
 # Zhisway 路线图
 
-Zhisway 当前聚焦终端编程助手，后续将扩展为桌面通用助手。[安装与启动](../README.md#配置与启动)
+Zhisway 已提供终端编程助手，正在设计复用同一 Python 核心的桌面版。[终端安装与启动](../README.md#配置与启动)
 
 ## 功能与验收进度
 
@@ -22,7 +22,8 @@ Zhisway 当前聚焦终端编程助手，后续将扩展为桌面通用助手。
 | 12 子 Agent | 支持定义式和 Fork 任务、前后台移交、审批、取消、续派及完成提醒。 | [设计](superpowers/sprint-12-子Agent/设计.md) · [实施计划](superpowers/sprint-12-子Agent/实施计划.md) | 阶段已验收。Windows ConPTY 两入口验证 Esc 移交与 Ctrl+C 取消，两种 DeepSeek 协议实测同 ID 回执。真实缓存命中及图形终端交互待验证 · [验收记录](superpowers/sprint-12-子Agent/验收记录.md) |
 | 13 Worktree | 管理 Git 工作树、恢复会话的操作目录并隔离前后台子 Agent 的变更。 | [设计](superpowers/sprint-13-工作树隔离/设计.md) · [实施计划](superpowers/sprint-13-工作树隔离/实施计划.md) | 22 项验收覆盖创建、移交、续派、变更保护与清理。主目录 638 项回归通过，两个 Windows ConPTY 入口已实测，真实端点及图形终端待验 · [验收记录](superpowers/sprint-13-工作树隔离/验收记录.md) |
 | 14 Agent Teams | 在进程内协作，支持队员续写、共享任务、同队邮箱、Lead 唤醒、Plan 审批和工作树收敛。 | [设计](superpowers/sprint-14-团队协作/设计.md) · [实施计划](superpowers/sprint-14-团队协作/实施计划.md) | 进程内主线已验收。主目录 654 项回归通过，两个 Windows ConPTY 入口覆盖续写、审批、集成与清理。分窗实机与真实模型端点待验 · [验收记录](superpowers/sprint-14-团队协作/验收记录.md) |
+| 15 桌面版基础 | Windows Electron 源码入口，原生工作区选择、流式对话、审阅审批、停止和 JSONL 恢复。 | [设计](superpowers/sprint-15-桌面版基础/设计.md) · [实施计划](superpowers/sprint-15-桌面版基础/实施计划.md) | 18 项逐项记录。真实 Electron 配本机模拟端点通过核心闭环，两个终端入口通过 ConPTY。真实端点和部分人工交互待验 · [验收记录](superpowers/sprint-15-桌面版基础/验收记录.md) |
 
 第一阶段的基础对话通过两套 SDK 的联调和 DeepSeek 的真实对话验收。Windows Terminal 的组合键、退出清理、缩放、滚轮和退出后的原生回滚由用户完成实机复验。
 
-模型调用日志通过两种协议的模拟测试，以及 DeepSeek Chat Completions 的两轮成功和一次失败实测。第二阶段工具联调已取得 DeepSeek Anthropic Messages 兼容端点的真实用量。Windows Terminal 图形窗口的工具回滚待复验。桌面版的范围和界面另行设计。[日志验收](superpowers/sprint-01-终端流式对话/验收记录.md#模型调用日志验收)
+模型调用日志通过两种协议的模拟测试，以及 DeepSeek Chat Completions 的两轮成功和一次失败实测。第二阶段工具联调已取得 DeepSeek Anthropic Messages 兼容端点的真实用量。Windows Terminal 图形窗口的工具回滚待复验。[日志验收](superpowers/sprint-01-终端流式对话/验收记录.md#模型调用日志验收)

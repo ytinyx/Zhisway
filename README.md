@@ -1,8 +1,20 @@
 # Zhisway
 
-Zhisway 是一个 Python 终端编程助手，在 Windows PowerShell 等终端中启动交互界面。它可以流式对话、查找和修改项目文件、运行测试、连接 MCP 服务，在长对话中自动压缩上下文，并能在重启后续聊或从笔记召回项目约定。
+Zhisway 是一个 Python 编程助手，可在 Windows 桌面窗口或终端中使用。它可以流式对话、查找和修改项目文件、运行测试、连接 MCP 服务，在长对话中自动压缩上下文，并能在重启后续聊或从笔记召回项目约定。
 
 [配置与启动](#配置与启动) · [对话与命令](#对话与命令) · [内置工具](#内置工具) · [工具权限](#工具权限) · [MCP](#接入-mcp-工具) · [上下文管理](#上下文管理) · [会话与记忆](#会话与记忆) · [模型日志](#查看模型调用日志)
+
+## Windows 桌面版
+
+在源码根目录运行以下命令。窗口打开后点工作区栏的“＋”选择目录。该目录里的 `.zhisway/config.yaml` 提供模型配置，会话写入同一工作区的 `.zhisway/sessions/`。文件改动可以在右侧审阅后批准或拒绝。
+
+```powershell
+uv sync --locked --extra desktop
+npm --prefix frontend ci
+npm --prefix frontend run desktop:dev
+```
+
+[桌面版设计](docs/superpowers/sprint-15-桌面版基础/设计.md) · [验收记录](docs/superpowers/sprint-15-桌面版基础/验收记录.md)
 
 ## 配置与启动
 

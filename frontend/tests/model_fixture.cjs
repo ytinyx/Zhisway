@@ -1,0 +1,84 @@
+const { createServer } = require('node:http')
+const { once } = require('node:events')
+
+async function modelFixture() {
+  const requests = []
+  const server = createServer(async (req, res) => {
+    let source = ''
+    for await (const chunk of req) source += chunk
+    const body = JSON.parse(source)
+    requests.push(body)
+    const messages = body.messages
+    const userIndex = messages.findLastIndex(message => message.role === 'user')
+    const question = messages[userIndex]?.content ?? ''
+    const results = messages.slice(userIndex + 1).filter(message => message.role === 'tool')
+    const reads = [
+      ['read-' + requests.length, 'read_file', { path: 'README.md' }],
+      ['other-' + requests.length, 'read_file', { path: 'other.txt' }],
+    ]
+    const edit = ['edit-' + requests.length, 'edit_file', {
+      path: 'README.md', old_string: '# 青禾工具',
+      new_string: question.includes('长差异') ? Array.from({ length: 42 }, (_, index) => '# 行 ' + index).join('\n') : '# 青禾项目',
+    }]
+    if (question.includes('首请求失败') || (question.includes('续答失败') && results.length === 3)) {
+      res.writeHead(500, { 'Content-Type': 'application/json' })
+      res.end('{"error":{"message":"fixture failure"}}')
+      return
+    }
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' })
+    const send = (delta, finish_reason = null) => res.write('data: ' + JSON.stringify({
+      id: 'fixture', model: body.model, created: 1, object: 'chat.completion.chunk',
+      choices: [{ index: 0, delta, finish_reason }],
+    }) + '\n\n')
+    const finish = reason => {
+      send({}, reason)
+      res.end('data: [DONE]\n\n')
+    }
+    const tools = (items) => {
+      send({ tool_calls: items.map(([id, name, args], index) => ({
+        id, index, type: 'function', function: { name, arguments: JSON.stringify(args) },
+      })) })
+      finish('tool_calls')
+    }
+    send({ role: 'assistant' })
+    if (question.includes('慢速')) {
+      send({ content: '正在逐字输出' })
+      const delayed = setTimeout(() => { send({ content: '这句不应保存' }); finish('stop') }, 18000)
+      res.on('close', () => clearTimeout(delayed))
+    } else if (question.includes('替换')) {
+      if (!results.length) tools(reads)
+      else if (results.length < 3) { send({ content: '这次只替换第一行标题。' }); tools([edit]) }
+      else {
+        const last = results.at(-1).content
+        send({ content: last.includes('拒绝') ? '已保留原文件。' : '已处理 README.md。' })
+        finish('stop')
+      }
+    } else if (question.includes('标题') && !results.length) {
+      tools(reads)
+    } else if (question.includes('长内容')) {
+      send({ content: '```text\n' + ('宽字符'.repeat(110) + '\n').repeat(85) + '```' })
+      finish('stop')
+    } else if (question.includes('空答')) {
+      finish('stop')
+    } else if (question.includes('截断')) {
+      send({ content: '这是一段未完成的回复' })
+      finish('length')
+    } else if (question.includes('敏感')) {
+      send({ content: '占位值 fixture-token-' })
+      send({ content: 'secret <img src=x onerror=alert(1)> 字符。' })
+      finish('stop')
+    } else {
+      send({ content: results.length ? '当前标题是' : '收到。' })
+      setTimeout(() => {
+        if (res.destroyed) return
+        send({ content: results.length ? '「' + (results[0].content.includes('青禾项目') ? '青禾项目' : '青禾工具') + '」。' : ' 可以继续。' })
+        finish('stop')
+      }, 700)
+    }
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  return { requests, port: server.address().port, close: () => server.close() }
+}
+
+module.exports = { modelFixture }

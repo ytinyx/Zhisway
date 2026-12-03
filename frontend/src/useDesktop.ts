@@ -1,0 +1,312 @@
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { applyEvent, type Active, type Decision, type Delivery, type Run, type SendRequest,
+  type SessionDetail, type SessionRow, type Workspace } from './protocol'
+
+const bridge = window.zhisway
+const freshKey = () => crypto.randomUUID()
+
+export function useDesktop() {
+  const workspaces = ref<Workspace[]>([])
+  const rows = ref<Record<string, SessionRow[]>>({})
+  const wid = ref('')
+  const sid = ref('')
+  const detail = ref<SessionDetail | null>(null)
+  const run = ref<Run | null>(null)
+  const active = ref<Active | null>(null)
+  const ready = ref(false)
+  const connecting = ref(true)
+  const reconnecting = ref(false)
+  const error = ref('')
+  const submitBusy = ref(false)
+  const archiveUnsaved = ref(false)
+  const modelFor = ref<Record<string, number>>({})
+  const drafts = ref<Record<string, string>>({})
+  const viewRevision = ref(0)
+  const keyFor = new Map<string, string>()
+  const requestFor = new Map<string, SendRequest>()
+  const emptySessions = new Map<string, string>()
+  let subscription = ''
+  let reconnectTimer: ReturnType<typeof setTimeout> | undefined
+  let removeListener: (() => void) | undefined
+  let instance = ''
+  let retryText = ''
+  let runtimePoll: ReturnType<typeof setInterval> | undefined
+  const workspace = computed(() => workspaces.value.find(item => item.id === wid.value))
+  const viewKey = computed(() => wid.value + '/' + (sid.value || 'new'))
+  const draft = computed({
+    get: () => drafts.value[viewKey.value] ?? '',
+    set: text => { drafts.value[viewKey.value] = text },
+  })
+  const model = computed({
+    get: () => modelFor.value[wid.value] ?? (workspace.value?.models.length === 1 ? workspace.value.models[0].id : -1),
+    set: id => { modelFor.value[wid.value] = id },
+  })
+  const runningHere = computed(() => !!run.value && run.value.status !== 'finished')
+  const runningElsewhere = computed(() => !!active.value
+    && (active.value.workspace_id !== wid.value || active.value.session_id !== sid.value))
+
+  async function readRows(id: string) {
+    const response = await bridge.listSessions(id)
+    if (response.ok) rows.value[id] = response.value
+  }
+
+  async function refreshRuntime() {
+    const response = await bridge.runtime()
+    if (response.ok) {
+      active.value = response.value.active
+      archiveUnsaved.value = response.value.unsaved
+      remember()
+    }
+  }
+
+  function remember() {
+    if (workspace.value) localStorage.setItem('zhisway.selection', JSON.stringify({
+      path: workspace.value.path, sid: sid.value, instance,
+      pending: active.value?.workspace_id === wid.value && active.value?.session_id === sid.value,
+    }))
+  }
+
+  function cancelReconnect() {
+    clearTimeout(reconnectTimer)
+    reconnecting.value = false
+  }
+
+  async function openSession(id: string, sessionId = '') {
+    const target = ++viewRevision.value
+    cancelReconnect()
+    subscription = ''
+    void bridge.unsubscribe()
+    wid.value = id
+    sid.value = sessionId
+    detail.value = null
+    run.value = null
+    error.value = ''
+    retryText = ''
+    remember()
+    void refreshRuntime()
+    if (!sessionId) return
+    const response = await bridge.getSession(id, sessionId)
+    if (target !== viewRevision.value) return
+    if (!response.ok) {
+      error.value = response.message
+      return
+    }
+    detail.value = response.value
+    const byArchive = workspace.value?.models.find(item => item.model === response.value.model)
+    if (byArchive && modelFor.value[id] === undefined) model.value = byArchive.id
+    attach(response.value.run)
+    if (response.value.run?.status === 'finished') await finished(response.value.run)
+  }
+
+  function attach(value: Run | null) {
+    run.value = value
+    if (value && value.status !== 'finished') {
+      active.value = {
+        workspace_id: value.workspace_id, session_id: value.session_id, run_id: value.id, pending: !!value.pending.length,
+      }
+      subscription = freshKey()
+      remember()
+      void bridge.subscribe(value.workspace_id, value.session_id, value.id, value.last_seq, subscription)
+    }
+  }
+
+  async function bootstrap() {
+    if (!bridge) { error.value = '请从桌面入口启动知隧。'; connecting.value = false; return }
+    connecting.value = true
+    error.value = ''
+    const response = await bridge.bootstrap()
+    connecting.value = false
+    ready.value = response.ok
+    if (!response.ok) { error.value = response.message; return }
+    workspaces.value = response.value.workspaces
+    active.value = response.value.runtime.active
+    archiveUnsaved.value = response.value.runtime.unsaved
+    instance = response.value.runtime.id
+    await Promise.all(workspaces.value.map(item => readRows(item.id)))
+    if (active.value) {
+      await openSession(active.value.workspace_id, active.value.session_id)
+      return
+    }
+    try {
+      const saved = JSON.parse(localStorage.getItem('zhisway.selection') ?? 'null')
+      const item = saved && workspaces.value.find(item => item.path === saved.path)
+      if (item) {
+        const exists = rows.value[item.id]?.some(row => row.session_id === saved.sid)
+        await openSession(item.id, exists ? saved.sid : '')
+        if (saved.instance !== instance && saved.pending) error.value = '上次运行已中断，请核对已保存的历史。'
+      }
+    } catch { /* The saved selection is advisory. */ }
+  }
+
+  async function pick() {
+    const response = await bridge.pickWorkspace()
+    if (!response.ok) { error.value = response.message; return }
+    if (!response.value) return
+    const selected = response.value
+    workspaces.value = [selected, ...workspaces.value.filter(item => item.id !== selected.id)]
+    await openSession(selected.id)
+    await readRows(selected.id)
+  }
+
+  async function reload() {
+    const response = await bridge.reloadWorkspace(wid.value)
+    if (response.ok) {
+      const previous = workspace.value?.models.find(item => item.id === model.value)
+      const selected = response.value.models.find(item => item.model === previous?.model && item.name === previous?.name)
+      model.value = selected?.id ?? (response.value.models.length === 1 ? response.value.models[0].id : -1)
+      workspaces.value = workspaces.value.map(item => item.id === response.value.id ? response.value : item)
+      await readRows(response.value.id)
+      error.value = ''
+    } else error.value = response.message
+  }
+
+  async function send(options: { use_original?: boolean; discard_unsaved?: boolean } = {}) {
+    const env = workspace.value
+    const text = draft.value
+    if (!env || !text.trim() || model.value < 0 || submitBusy.value || runningHere.value || runningElsewhere.value) return
+    const previousKey = viewKey.value
+    const target = viewRevision.value
+    submitBusy.value = true
+    error.value = ''
+    try {
+      let id = sid.value || emptySessions.get(previousKey)
+      if (!id) {
+        const key = keyFor.get(previousKey) ?? freshKey()
+        keyFor.set(previousKey, key)
+        const created = await bridge.createSession(env.id, key)
+        if (!created.ok) { error.value = created.message; return }
+        id = created.value.id
+        emptySessions.set(previousKey, id)
+      }
+      const key = env.id + '/' + id
+      let request = requestFor.get(key)
+      if (!request || request.text !== text || request.model_id !== model.value
+          || !!request.use_original !== !!options.use_original || !!request.discard_unsaved !== !!options.discard_unsaved) {
+        request = { request_id: freshKey(), text, model_id: model.value, ...options }
+        requestFor.set(key, request)
+      }
+      const response = await bridge.startRun(env.id, id, request)
+      if (!response.ok) {
+        error.value = response.message
+        if (response.code === 'unsaved') archiveUnsaved.value = true
+        return
+      }
+      requestFor.delete(key)
+      emptySessions.delete(previousKey)
+      keyFor.delete(previousKey)
+      drafts.value[previousKey] = ''
+      if (viewRevision.value === target) {
+        sid.value = id
+        if (detail.value?.id !== id) detail.value = null
+        retryText = text
+        remember()
+      }
+      const snapshot = await bridge.getSession(env.id, id)
+      if (snapshot.ok && viewRevision.value === target) {
+        detail.value = snapshot.value
+        attach(snapshot.value.run)
+        if (snapshot.value.run?.status === 'finished') await finished(snapshot.value.run)
+      }
+      await Promise.all([refreshRuntime(), readRows(env.id)])
+    } finally {
+      submitBusy.value = false
+    }
+  }
+
+  async function resubscribe(expired = false) {
+    const current = run.value
+    if (!current) return
+    const target = viewRevision.value
+    if (expired) {
+      await openSession(current.workspace_id, current.session_id)
+      return
+    }
+    const snapshot = await bridge.getRun(current.workspace_id, current.session_id, current.id)
+    if (target !== viewRevision.value || current.id !== run.value?.id) return
+    if (snapshot.ok) {
+      cancelReconnect()
+      attach(snapshot.value)
+      if (snapshot.value.status === 'finished') await finished(snapshot.value)
+    } else if (snapshot.code === 'expired') {
+      await openSession(current.workspace_id, current.session_id)
+    } else {
+      reconnecting.value = true
+      reconnectTimer = setTimeout(() => void resubscribe(), 500)
+    }
+  }
+
+  async function finished(current: Run) {
+    if (['blocked', 'binding_unavailable'].includes(current.outcome ?? '')) {
+      draft.value = retryText || current.timeline.find(item => item.type === 'user.message')?.text || ''
+    }
+    active.value = null
+    await Promise.all([refreshRuntime(), readRows(current.workspace_id)])
+  }
+
+  function delivered(data: Delivery) {
+    if (data.backendLost) {
+      ready.value = false
+      error.value = '本机服务已中断，重新连接后可核对已保存的会话。'
+      cancelReconnect()
+      return
+    }
+    if (subscription !== data.subscription || !run.value) return
+    if (data.reset) { void resubscribe(data.expired); return }
+    if (data.disconnected) {
+      reconnecting.value = true
+      reconnectTimer = setTimeout(() => void resubscribe(), 350)
+      return
+    }
+    const event = data.event
+    if (!event || event.run_id !== run.value.id || event.seq <= run.value.last_seq) return
+    if (event.seq !== run.value.last_seq + 1) { void resubscribe(); return }
+    applyEvent(run.value, event)
+    if (event.type === 'approval.requested' || event.type === 'approval.settled') {
+      if (active.value) active.value.pending = !!run.value.pending.length
+    }
+    if (run.value.status === 'finished') void finished(run.value)
+  }
+
+  async function approve(id: string, decision: Decision) {
+    const current = run.value
+    if (!current || !current.pending.some(item => item.id === id)) return
+    const response = await bridge.approve(current.workspace_id, current.session_id, current.id, id, decision)
+    if (!response.ok) error.value = response.message
+  }
+
+  async function stop() {
+    const current = run.value
+    if (!current || current.status === 'finished') return
+    const response = await bridge.stop(current.workspace_id, current.session_id, current.id)
+    if (!response.ok) error.value = response.message
+    else if (run.value?.id === current.id && response.value.last_seq >= run.value.last_seq) {
+      run.value = response.value
+      if (run.value.status === 'finished') await finished(run.value)
+    }
+  }
+
+  function retryDraft() {
+    if (!run.value) return
+    draft.value = run.value.effects_possible ? '' : retryText || run.value.timeline.find(item => item.type === 'user.message')?.text || ''
+  }
+
+  onMounted(() => {
+    if (bridge) {
+      removeListener = bridge.onEvent(delivered)
+      runtimePoll = setInterval(() => {
+        if (ready.value && active.value && !runningHere.value) {
+          const owner = active.value.workspace_id
+          void refreshRuntime().then(() => { if (!active.value) void readRows(owner) })
+        }
+      }, 850)
+    }
+    void bootstrap()
+  })
+  onBeforeUnmount(() => { removeListener?.(); clearInterval(runtimePoll); cancelReconnect(); void bridge?.unsubscribe() })
+
+  return {
+    workspaces, rows, wid, sid, detail, run, active, ready, connecting, reconnecting, error,
+    submitBusy, archiveUnsaved, workspace, draft, model, viewKey, runningHere, runningElsewhere,
+    bootstrap, pick, reload, send, openSession, approve, stop, retryDraft,
+  }
+}

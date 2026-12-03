@@ -1,0 +1,21 @@
+<script setup lang="ts">
+defineProps<{ name: string }>()
+const shapes: Record<string, string> = {
+  sidebar: 'M3 5h18v14H3zM9 5v14', plus: 'M12 5v14M5 12h14',
+  folder: 'M3 7h7l2 3h9v9H3z', compose: 'M11 5H5v14h14v-6M10 14l1-4 7-7 3 3-7 7z',
+  doc: 'M5 3h9l5 5v13H5zM14 3v6h5M8 13h8m-8 4h6',
+  checked: 'm4.5 12 4.5 4.5L19 6.5', search: 'M20 20l-4-4m2-5a7 7 0 1 1-14 0 7 7 0 0 1 14 0z',
+  down: 'm7 10 5 5 5-5', right: 'm9 6 6 6-6 6',
+  send: 'M12 19V5m-6.5 6.5L12 5l6.5 6.5', close: 'm6 6 12 12M18 6 6 18',
+  shield: 'm12 3 8 3v5c0 4.5-3 7.7-8 10-5-2.3-8-5.5-8-10V6zM8.5 12l2.2 2.3 4.7-5',
+  code: 'm9 7-5 5 5 5m6-10 5 5-5 5m-4 4 2-18',
+}
+</script>
+
+<template>
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65"
+       stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <rect v-if="name === 'stop'" x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none" />
+    <path v-else :d="shapes[name]" />
+  </svg>
+</template>

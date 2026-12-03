@@ -1,0 +1,257 @@
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import MarkdownIt from 'markdown-it'
+import Icon from './Icon.vue'
+import ReviewPane from './ReviewPane.vue'
+import { useDesktop } from './useDesktop'
+import { pathname, replacement, timeline } from './timeline'
+import mark from '../../docs/superpowers/sprint-15-桌面版基础/品牌素材/银色标志.png'
+import wordmark from '../../docs/superpowers/sprint-15-桌面版基础/品牌素材/手写字标.png'
+
+const {
+  workspaces, rows, wid, sid, detail, run, active, ready, connecting, reconnecting,
+  error, submitBusy, archiveUnsaved, workspace, draft, model, viewKey, runningHere,
+  runningElsewhere, bootstrap, pick, reload, send, openSession, approve, stop, retryDraft,
+} = useDesktop()
+const md = new MarkdownIt({ html: false, linkify: false, typographer: false })
+md.disable(['image', 'link', 'autolink'])
+const query = ref('')
+const width = ref(innerWidth)
+const sidebar = ref(innerWidth > 760)
+const chat = ref<HTMLElement>()
+const input = ref<HTMLTextAreaElement>()
+const sidebarButton = ref<HTMLButtonElement>()
+const follow = ref(true)
+const reviewId = ref('')
+let reviewTrigger: HTMLElement | null = null
+const scrollPositions = new Map<string, number>()
+let pendingScroll: string | null = null
+const items = computed(() => timeline(detail.value?.history ?? [], run.value))
+const visibleItems = computed(() => items.value.filter(item => item.type !== 'notice' || item.text !== run.value?.message))
+const review = computed(() => {
+  const item = items.value.find(item => item.type === 'approval' && item.key === reviewId.value)
+  return item?.type === 'approval' ? item : null
+})
+const narrow = computed(() => width.value <= 760)
+const overlay = computed(() => width.value - (sidebar.value && !narrow.value ? 220 : 0) < 840)
+const title = computed(() => detail.value?.title ?? (run.value?.timeline.find(item => item.type === 'user.message')?.text?.slice(0, 50) || '新会话'))
+const prompts = [
+  { name: '读一份文件', icon: 'doc', text: '请读取 README.md，告诉我当前标题。' },
+  { name: '梳理项目结构', icon: 'folder', text: '请梳理当前工作区的目录结构。' },
+  { name: '解释一段代码', icon: 'code', text: '请解释这段代码的作用：' },
+]
+const outcomes: Record<string, string> = {
+  cancelled: '已停止', truncated: '输出已截断', empty: '模型未返回正文', limit: '已达本轮限额',
+  error: '本轮未完成', blocked: '提交被拦截', binding_unavailable: '工作树不可用', handed_off: '已移交',
+}
+
+function resize() {
+  const wasNarrow = narrow.value
+  width.value = innerWidth
+  if (wasNarrow !== narrow.value) sidebar.value = !narrow.value
+}
+function list(id: string) {
+  return (rows.value[id] ?? []).filter(row => row.title.toLowerCase().includes(query.value.trim().toLowerCase()))
+}
+function sessionLabel(row: { model: string | null; size_bytes: number; modified_at: number }) {
+  return [row.model, row.modified_at ? new Date(row.modified_at * 1000).toLocaleString() : '', row.size_bytes + ' B'].filter(Boolean).join(' · ')
+}
+async function select(id: string, session = '') {
+  if (narrow.value) sidebar.value = false
+  await openSession(id, session)
+}
+async function showReview(id: string, event: MouseEvent) {
+  reviewTrigger = event.currentTarget as HTMLElement
+  reviewId.value = id
+  if (narrow.value) sidebar.value = false
+  await nextTick()
+  document.querySelector<HTMLElement>('.review-close')?.focus()
+}
+async function closeReview() {
+  reviewId.value = ''
+  await nextTick()
+  reviewTrigger?.focus()
+  reviewTrigger = null
+}
+function keyboard(event: KeyboardEvent) {
+  const modal = review.value && overlay.value ? document.querySelector('.review')
+    : narrow.value && sidebar.value ? document.querySelector('.workspace-sidebar') : null
+  if (event.key === 'Escape') {
+    if (review.value) { event.preventDefault(); void closeReview() }
+    else if (narrow.value && sidebar.value) { sidebar.value = false; sidebarButton.value?.focus() }
+  }
+  if (event.key !== 'Tab' || !modal) return
+  const targets = [...modal.querySelectorAll<HTMLElement>('button,input,summary,[tabindex="0"]')]
+    .filter(element => element.offsetParent !== null && !element.hasAttribute('disabled'))
+  if (!targets.length) return
+  const first = targets[0], last = targets[targets.length - 1]
+  if (event.shiftKey ? document.activeElement === first || !modal.contains(document.activeElement)
+                     : document.activeElement === last || !modal.contains(document.activeElement)) {
+    event.preventDefault()
+    ;(event.shiftKey ? last : first).focus()
+  }
+}
+async function keyInput(event: KeyboardEvent) {
+  if (event.key !== 'Enter' || event.shiftKey || event.isComposing || event.keyCode === 229) return
+  event.preventDefault()
+  if (!runningHere.value) await sendMessage()
+}
+async function sendMessage(options: { use_original?: boolean; discard_unsaved?: boolean } = {}) {
+  await send(options)
+}
+function scrollChanged() {
+  if (!chat.value || pendingScroll === viewKey.value) return
+  const { scrollHeight, clientHeight, scrollTop } = chat.value
+  follow.value = scrollHeight - clientHeight - scrollTop < 40
+  scrollPositions.set(viewKey.value, scrollTop)
+}
+function latest() {
+  if (chat.value) chat.value.scrollTop = chat.value.scrollHeight
+  follow.value = true
+}
+watch(viewKey, (next, previous) => {
+  if (chat.value && previous) scrollPositions.set(previous, chat.value.scrollTop)
+  pendingScroll = next
+  reviewId.value = ''
+  reviewTrigger = null
+}, { flush: 'sync' })
+watch(items, async () => {
+  await nextTick()
+  if (!chat.value || !items.value.length) return
+  const key = viewKey.value
+  if (pendingScroll === key) {
+    pendingScroll = null
+    if (scrollPositions.has(key)) {
+      chat.value.scrollTop = scrollPositions.get(key) ?? 0
+      scrollChanged()
+      return
+    }
+    follow.value = true
+  }
+  if (follow.value) latest()
+})
+function focusDraft(text: string) { draft.value = text; input.value?.focus() }
+function busyLink() { if (active.value) void select(active.value.workspace_id, active.value.session_id) }
+async function toggleSidebar() {
+  sidebar.value = !sidebar.value
+  if (sidebar.value && narrow.value) {
+    await nextTick()
+    document.querySelector<HTMLElement>('.workspace-sidebar button')?.focus()
+  }
+}
+onMounted(() => {
+  addEventListener('resize', resize)
+  addEventListener('keydown', keyboard)
+})
+onBeforeUnmount(() => {
+  removeEventListener('resize', resize)
+  removeEventListener('keydown', keyboard)
+})
+</script>
+
+<template>
+  <div class="shell">
+    <header class="topbar">
+      <button ref="sidebarButton" type="button" class="icon-button" :aria-label="sidebar ? '收起工作区侧栏' : '展开工作区侧栏'" :aria-expanded="sidebar" @click="toggleSidebar"><Icon name="sidebar" /></button>
+      <div class="brand"><img :src="mark" alt=""><strong>知隧</strong></div>
+      <div class="active-heading" v-if="workspace" :title="detail?.operation_path || workspace.operation_path">{{ workspace.name }} <span>/</span> {{ title }}</div>
+      <div class="connection"><i :class="{ connected: ready }" />{{ connecting ? '正在连接' : !ready ? '服务未连接' : reconnecting ? '正在重连' : '本机服务已连接' }}</div>
+    </header>
+
+    <div class="layout">
+      <button v-if="narrow && sidebar" class="scrim" aria-label="关闭工作区抽屉" @click="sidebar = false; sidebarButton?.focus()" />
+      <aside v-if="sidebar" class="workspace-sidebar" :class="{ drawer: narrow }" aria-label="工作区"
+             :role="narrow ? 'dialog' : undefined" :aria-modal="narrow || undefined">
+        <header><span>工作区</span><button class="icon-button" type="button" aria-label="打开工作区" title="打开工作区" :disabled="!ready" @click="pick"><Icon name="plus" /></button></header>
+        <div class="search"><Icon name="search" /><input v-model="query" type="search" placeholder="搜索会话" aria-label="搜索会话"></div>
+        <section v-for="item in workspaces" :key="item.id">
+          <div class="workspace-row" :class="{ selected: item.id === wid }">
+            <button type="button" class="project" :title="item.path" @click="select(item.id)"><Icon name="folder" /><span>{{ item.name }}</span></button>
+            <button type="button" class="icon-button" :aria-label="'在' + item.name + '新建会话'" title="新建会话" @click="select(item.id)"><Icon name="compose" /></button>
+          </div>
+          <ul>
+            <li v-for="row in list(item.id)" :key="row.session_id">
+              <button type="button" class="session-row" :class="{ selected: item.id === wid && row.session_id === sid }" :title="sessionLabel(row)" @click="select(item.id, row.session_id)">
+                <span>{{ row.title }}</span><small v-if="active?.workspace_id === item.id && active.session_id === row.session_id"><i class="amber-dot" />{{ active.pending ? '待审批' : '运行中' }}</small>
+              </button>
+            </li>
+            <li v-if="active?.workspace_id === item.id && !rows[item.id]?.some(row => row.session_id === active?.session_id) && !query">
+              <button type="button" class="session-row" @click="busyLink"><span>新会话</span><small><i class="amber-dot" />{{ active.pending ? '待审批' : '运行中' }}</small></button>
+            </li>
+          </ul>
+        </section>
+      </aside>
+
+      <main class="chat-main">
+        <section v-if="!workspace" class="welcome">
+          <img class="hero-mark" :src="mark" alt="知隧">
+          <div v-if="ready" class="empty-action"><button type="button" class="flat" @click="pick">打开工作区</button></div>
+          <div v-else-if="!connecting" class="empty-action"><button type="button" class="flat" @click="bootstrap">重新连接</button></div>
+          <p v-if="error" class="notice" role="alert">{{ error }}</p>
+        </section>
+        <template v-else>
+          <section v-if="!items.length" class="welcome">
+            <img class="hero-mark" :src="mark" alt="知隧">
+            <h1><img :src="wordmark" alt="知你所想 隧你所托"></h1>
+            <div class="eyebrow">ZHISWAY</div>
+            <div class="suggestions">
+              <button v-for="prompt in prompts" :key="prompt.name" type="button" @click="focusDraft(prompt.text)"><Icon :name="prompt.icon" /><span>{{ prompt.name }}</span><Icon name="right" /></button>
+            </div>
+          </section>
+          <div v-else ref="chat" class="chat-scroll" @scroll.passive="scrollChanged">
+            <div class="messages">
+              <template v-for="item in visibleItems" :key="item.key">
+                <article v-if="item.type === 'user'" class="user"><div>{{ item.text }}</div></article>
+                <article v-else-if="item.type === 'assistant'" class="assistant" v-html="md.render(item.text)" />
+                <p v-else-if="item.type === 'notice'" class="notice">{{ item.text }}</p>
+                <details v-else-if="item.type === 'tool'" class="tool" :data-call-id="item.key">
+                  <summary><Icon :name="item.result && !item.result.is_error ? 'checked' : 'doc'" /><code>{{ item.name }}</code><span>{{ item.args }}</span><span>· {{ item.result ? (item.result.is_error ? '未执行或失败' : item.name === 'read_file' ? '已读取' : '已完成') : '运行中' }}</span></summary>
+                  <pre v-if="item.result">{{ item.result.text }}</pre>
+                </details>
+                <article v-else-if="item.type === 'approval'" class="change-card">
+                  <header><span class="file-icon"><Icon name="doc" /></span><strong>{{ item.decision ? (item.decision === 'deny' ? '已拒绝请求' : item.decision === 'cancelled' ? '请求已停止' : '请求已结算') : replacement(item.approval) ? '待确认修改 1 个文件' : '待确认工具请求' }}</strong>
+                    <button type="button" @click="showReview(item.key, $event)">{{ replacement(item.approval) ? '查看变更' : '查看请求' }}</button>
+                  </header>
+                  <div class="file-row"><Icon name="doc" /><span>{{ pathname(item.approval) || item.approval.name }}</span><code>{{ item.approval.name }}</code></div>
+                </article>
+              </template>
+            </div>
+          </div>
+          <div class="composer-area">
+            <button v-if="!follow && items.length" type="button" class="flat latest" @click="latest">回到最新</button>
+            <div v-if="workspace.config_error" class="notice controls"><span>{{ workspace.config_error }}</span><button type="button" class="flat" @click="reload">重新读取</button></div>
+            <div v-if="!ready" class="notice controls"><button type="button" class="flat" @click="bootstrap">重新连接</button></div>
+            <div v-if="error" class="notice controls" role="alert">{{ error }}
+              <button v-if="archiveUnsaved && draft.trim() && !runningHere" type="button" class="flat" @click="sendMessage({ discard_unsaved: true })">放弃未保存部分并发送</button>
+            </div>
+            <div v-if="run?.outcome && outcomes[run.outcome]" class="notice controls" role="status">
+              <span>{{ outcomes[run.outcome] }}{{ run.outcome !== 'cancelled' && run.message && !run.message.includes(outcomes[run.outcome]) ? ' · ' + run.message : '' }}</span>
+              <button v-if="run.outcome === 'error'" type="button" class="flat" @click="retryDraft(); input?.focus()">{{ run.effects_possible ? '继续询问' : '编辑后重发' }}</button>
+              <button v-if="run.outcome === 'binding_unavailable'" type="button" class="flat" @click="sendMessage({ use_original: true })">回到原工作区并发送</button>
+            </div>
+            <div v-if="run?.status === 'stopping'" class="notice controls" role="status">正在停止</div>
+            <div v-if="runningElsewhere" class="notice controls"><button type="button" class="flat" @click="busyLink">查看正在运行的会话</button></div>
+            <form class="composer" aria-label="输入区" @submit.prevent="runningHere ? stop() : sendMessage()">
+              <textarea ref="input" v-model="draft" rows="1" aria-label="输入消息" :placeholder="runningHere ? '可以先写下后续问题…' : '发送消息'" @keydown="keyInput" />
+              <div class="composer-bottom">
+                <span class="permission"><Icon name="shield" />默认权限</span>
+                <span v-if="archiveUnsaved && (run?.saved === false || detail?.saved === false)" class="unsaved">仅本次窗口，尚未保存</span>
+                <select v-model="model" aria-label="选择模型" :disabled="runningHere || !workspace.models.length">
+                  <option :value="-1" disabled>{{ workspace.models.length ? '选择模型' : '无可用模型' }}</option>
+                  <option v-for="option in workspace.models" :key="option.id" :value="option.id">{{ option.name }}</option>
+                </select>
+                <button class="send" type="submit" :aria-label="runningHere ? '停止本轮' : '发送消息'" :title="runningHere ? '停止本轮' : '发送消息'"
+                        :disabled="runningHere ? run?.status === 'stopping' : !draft.trim() || model < 0 || submitBusy || runningElsewhere || !ready"><Icon :name="runningHere ? 'stop' : 'send'" /></button>
+              </div>
+              <small v-if="detail?.model && workspace.models.find(item => item.id === model)?.model !== detail.model" class="archived-model">存档模型 {{ detail.model }} · 续写使用当前所选模型</small>
+            </form>
+          </div>
+        </template>
+      </main>
+
+      <button v-if="review && overlay" class="scrim review-scrim" type="button" aria-label="关闭审阅覆盖层" tabindex="-1" @click="closeReview" />
+      <ReviewPane v-if="review" :approval="review.approval" :decision="review.decision" :overlay="overlay"
+                  @close="closeReview" @decide="approve(review.key, $event)" />
+    </div>
+  </div>
+</template>
