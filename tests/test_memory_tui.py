@@ -332,6 +332,60 @@ def test_empty_exit_never_lists_archive(fixture_app):
     asyncio.run(check())
 
 
+def test_exit_after_explicit_extraction_timeout_closes_provider_once(fixture_app):
+    _, model, app = fixture_app
+
+    async def check():
+        model.pause = "extract"
+        async with asyncio.timeout(15):
+            with patch.object(model, "aclose", wraps=model.aclose) as close:
+                async with app.run_test() as pilot:
+                    await command(app, pilot, "remember this")
+                    await asyncio.wait_for(model.entered.wait(), 2)
+                    await command(app, pilot, "/exit")
+                close.assert_awaited_once()
+        assert model.closed and not load_session(app._session).processed_turn_ids
+        writer = SessionWriter.open(app._session, existing_only=True)
+        assert writer
+        await writer.aclose()
+
+    asyncio.run(check())
+
+
+def test_resume_keeps_committed_ui_when_previous_writer_close_fails(
+    fixture_app, monkeypatch
+):
+    project, model, app = fixture_app
+
+    async def check():
+        target = await archived(project, "target", damaged=True)
+        async with app.run_test() as pilot:
+            await command(app, pilot, "原会话")
+            await idle(app)
+            previous = app._runtime.writer
+            release = previous._release
+
+            def closing_error():
+                release()
+                raise OSError("fixture")
+
+            monkeypatch.setattr(previous, "_release", closing_error)
+            await command(app, pilot, "/resume")
+            await pilot.press("t", "enter")
+            await idle(app)
+            screen = visible(app)
+            assert app._session == target and app._scheduler.active == app._runtime
+            assert "已恢复会话" in screen and "旧答复" in screen and "已修复" in screen
+            assert "原会话" in screen and "关闭" in screen and "无法恢复" not in screen
+            await command(app, pilot, "继续")
+            await idle(app)
+            assert model.requests[-1].messages[0].content == "target"
+            assert load_session(target).messages[-2].content == "继续"
+            await command(app, pilot, "/exit")
+
+    asyncio.run(check())
+
+
 def _contending_terminal(project, home, first, other, ready):
     os.chdir(project)
     model = Model()
@@ -481,30 +535,52 @@ def test_picker_scan_owns_state_and_cannot_reopen_after_escape(
     fixture_app, monkeypatch
 ):
     project, model, app = fixture_app
-    started, release = Event(), Event()
+    started = [Event(), Event()]
+    release = [Event(), Event()]
+    finished = [Event(), Event()]
+    scans = iter(range(2))
 
     def scan(directory):
-        started.set()
-        assert release.wait(4)
-        return list_sessions(directory)
+        number = next(scans)
+        started[number].set()
+        assert release[number].wait(5)
+        sessions = list_sessions(directory)
+        finished[number].set()
+        return sessions
 
     monkeypatch.setattr(tui_app, "list_sessions", scan)
 
     async def check():
         await archived(project, "target")
         async with app.run_test() as pilot:
-            typing = asyncio.create_task(command(app, pilot, "/resume"))
             try:
-                assert await asyncio.to_thread(started.wait, 2)
+                await command(app, pilot, "/resume")
+                assert await asyncio.to_thread(started[0].wait, 2)
                 assert app.state.value == "resuming"
                 await app.submit("列表期间的输入")
                 await asyncio.wait_for(pilot.press("escape"), 1)
+                assert app.state is SessionState.IDLE and not model.requests
+                assert "已取消恢复" in visible(app)
+                await command(app, pilot, "取消扫描后立刻提问")
+                await idle(app)
+                assert model.requests[-1].messages[-1].content == "取消扫描后立刻提问"
+                await command(app, pilot, "/resume")
+                assert await asyncio.to_thread(started[1].wait, 2)
+                release[0].set()
+                assert await asyncio.to_thread(finished[0].wait, 2)
+                await pilot.pause()
+                assert app.state.value == "resuming"
+                assert not app.query_one("#resume-options").is_on_screen
+                await pilot.press("escape")
+                assert app.state is SessionState.IDLE
             finally:
-                release.set()
-                await typing
-            await idle(app)
+                for gate in release:
+                    gate.set()
+            assert await asyncio.to_thread(finished[1].wait, 2)
+            await pilot.pause()
             assert (
-                not model.requests and not app.query_one("#resume-options").is_on_screen
+                app.state is SessionState.IDLE
+                and not app.query_one("#resume-options").is_on_screen
             )
             await command(app, pilot, "/exit")
 

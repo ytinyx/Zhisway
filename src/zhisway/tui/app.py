@@ -190,9 +190,11 @@ class ZhiswayApp(App[None]):
         self._instructions = instructions
         self._memory = memory
         self._scheduler = ExtractionScheduler()
+        self._scan_task: asyncio.Task[None] | None = None
         self._resume_task: asyncio.Task[None] | None = None
         self._resume_cancel: asyncio.Event | None = None
         self._cleanup_task: asyncio.Task[int] | None = None
+        self._closing_task: asyncio.Task[None] | None = None
         self.mode = (
             permission_engine.start_mode
             if permission_engine is not None
@@ -320,22 +322,16 @@ class ZhiswayApp(App[None]):
             self._append_log(Text("暂无可恢复的会话。", style="dim"))
             return
         self.state = SessionState.RESUMING
-        self._resume_cancel = asyncio.Event()
-        self._resume_task = asyncio.create_task(
-            self._scan_sessions(self._session.work_dir, self._resume_cancel)
+        self._scan_task = asyncio.create_task(
+            self._scan_sessions(self._session.work_dir)
         )
 
-    async def _scan_sessions(self, work_dir: Path, cancel: asyncio.Event) -> None:
+    async def _scan_sessions(self, work_dir: Path) -> None:
         try:
             sessions = await asyncio.to_thread(list_sessions, work_dir)
-            if cancel.is_set() or not sessions:
+            if not sessions:
                 self._end_picker()
-                self._append_log(
-                    Text(
-                        "已取消恢复。" if cancel.is_set() else "暂无可恢复的会话。",
-                        style="dim",
-                    )
-                )
+                self._append_log(Text("暂无可恢复的会话。", style="dim"))
                 return
             self.query_one("#composer").display = False
             self.query_one(ResumePicker).show_items(sessions)
@@ -343,8 +339,15 @@ class ZhiswayApp(App[None]):
             self._end_picker()
             self._append_log(Text("无法读取会话列表。", style="dim"))
         finally:
-            self._resume_task = None
-            self._resume_cancel = None
+            if self._scan_task is asyncio.current_task():
+                self._scan_task = None
+
+    def _cancel_scan(self) -> None:
+        if self._scan_task is not None:
+            # Only the observer is cancelled. The thread finishes its read without
+            # holding a writer or publishing its results into a later picker.
+            self._scan_task.cancel()
+            self._scan_task = None
 
     def _end_picker(self) -> None:
         self.query_one(ResumePicker).display = False
@@ -383,22 +386,28 @@ class ZhiswayApp(App[None]):
                 scheduler=self._scheduler,
                 secrets=self._secrets,
             )
-            self._runtime = candidate.runtime
-            self._session = candidate.runtime.session
-            self.conv = candidate.conversation
-            self._scheduler.activate(candidate.runtime)
-            await previous.close_writer()
-            self._usage = Usage()
-            self._refresh_status()
-            self._replay_history()
-            for notice in candidate.notices:
-                self._append_log(Text(notice, style="dim"))
         except asyncio.CancelledError:
             self._append_log(Text("已取消恢复。", style="dim"))
         except ResumeError as error:
             self._append_log(Text(str(error), style="dim"))
         except (OSError, ValueError, RuntimeError):
             self._append_log(Text("无法恢复会话，请检查存档和目录权限。", style="dim"))
+        else:
+            self._runtime = candidate.runtime
+            self._session = candidate.runtime.session
+            self.conv = candidate.conversation
+            self._scheduler.activate(candidate.runtime)
+            self._usage = Usage()
+            self._refresh_status()
+            self._replay_history()
+            for notice in candidate.notices:
+                self._append_log(Text(notice, style="dim"))
+            try:
+                await previous.close_writer()
+            except (OSError, ValueError, RuntimeError):
+                self._append_log(
+                    Text("关闭原会话存档时出错，当前会话已恢复。", style="dim")
+                )
         finally:
             self._resume_task = None
             self._resume_cancel = None
@@ -514,7 +523,13 @@ class ZhiswayApp(App[None]):
             self.exit()
 
     async def _close_resources(self) -> None:
+        if self._closing_task is None:
+            self._closing_task = asyncio.create_task(self._settle_resources())
+        await asyncio.shield(self._closing_task)
+
+    async def _settle_resources(self) -> None:
         self._stop_timer()
+        self._cancel_scan()
         if self._turn_cancel is not None:
             self._turn_cancel.set()
         if self._resume_cancel is not None:
@@ -546,7 +561,9 @@ class ZhiswayApp(App[None]):
             if self._resume_cancel is not None:
                 self._resume_cancel.set()
             else:
+                self._cancel_scan()
                 self._end_picker()
+                self._append_log(Text("已取消恢复。", style="dim"))
         elif self._turn_cancel is not None:
             self._turn_cancel.set()
 
