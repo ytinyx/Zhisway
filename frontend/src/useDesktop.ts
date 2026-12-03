@@ -160,6 +160,7 @@ export function useDesktop() {
     workspaces.value = [selected, ...workspaces.value.filter(item => item.id !== selected.id)]
     await openSession(selected.id)
     await readRows(selected.id)
+    return selected.id
   }
 
   async function reload() {

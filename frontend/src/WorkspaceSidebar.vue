@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref, shallowRef, type CSSProperties } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, type CSSProperties } from 'vue'
 import Icon from './Icon.vue'
 import type { Active, SessionRow } from './protocol'
 import type { PresentedWorkspace } from './workspacePresentation'
@@ -9,11 +9,13 @@ const props = defineProps<{
   rows: Record<string, SessionRow[]>
   selectedWorkspace: string
   selectedSession: string
+  expandedWorkspace: string
   active: Active | null
   ready: boolean
 }>()
 const emit = defineEmits<{
   pick: []
+  expand: [workspace: string]
   select: [workspace: string, session?: string]
   togglePin: [workspace: PresentedWorkspace]
   rename: [workspace: PresentedWorkspace, label: string]
@@ -26,6 +28,10 @@ type SidebarOverlay = {
   session?: SessionRow
 }
 const query = ref('')
+const search = computed(() => query.value.trim().toLowerCase())
+const listedWorkspaces = computed(() => search.value
+  ? props.workspaces.filter(item => visibleSessions(item.id).length > 0)
+  : props.workspaces)
 const overlay = shallowRef<SidebarOverlay | null>(null)
 const flyout = ref<HTMLDivElement>()
 const position = ref<CSSProperties>({ left: '0px', top: '0px', visibility: 'hidden' })
@@ -38,14 +44,14 @@ let previewTimer: ReturnType<typeof setTimeout> | undefined
 let editTrigger: HTMLElement | undefined
 
 function visibleSessions(id: string) {
-  const search = query.value.trim().toLowerCase()
-  return (props.rows[id] ?? []).filter(session => session.title.toLowerCase().includes(search))
+  const sessions = props.rows[id] ?? []
+  return search.value ? sessions.filter(session => session.title.toLowerCase().includes(search.value)) : sessions
 }
 
 function showActivePlaceholder(id: string) {
   return props.active?.workspace_id === id
     && !props.rows[id]?.some(row => row.session_id === props.active?.session_id)
-    && !query.value.trim()
+    && !search.value
 }
 
 const relativeTime = new Intl.RelativeTimeFormat('zh-CN', { numeric: 'auto' })
@@ -159,6 +165,11 @@ function select(workspace: string, session?: string) {
   emit('select', workspace, session)
 }
 
+function toggleWorkspace(id: string) {
+  dismiss()
+  emit('expand', props.expandedWorkspace === id ? '' : id)
+}
+
 function pin(workspace: PresentedWorkspace) {
   emit('togglePin', workspace)
   dismiss(true)
@@ -214,13 +225,16 @@ onBeforeUnmount(() => {
     <header><span>工作区</span><button class="icon-button" type="button" aria-label="打开工作区" title="打开工作区" :disabled="!ready" @click="emit('pick')"><Icon name="plus" /></button></header>
     <div class="search"><Icon name="search" /><input v-model="query" type="search" placeholder="搜索会话" aria-label="搜索会话" @input="dismiss()"></div>
     <p v-if="error" class="sidebar-error" role="alert">{{ error }}</p>
-    <section v-for="item in workspaces" :key="item.id">
-      <div class="workspace-row" :class="{ selected: item.id === selectedWorkspace, 'menu-open': overlay?.kind === 'menu' && overlay.workspace.id === item.id }">
-        <button type="button" class="project" :aria-current="item.id === selectedWorkspace ? 'true' : undefined"
-                :aria-describedby="describedBy(item)" @click="select(item.id)"
+    <p v-if="search && !listedWorkspaces.length" class="workspace-search-label" role="status">未找到匹配会话</p>
+    <section v-for="item in listedWorkspaces" :key="item.id">
+      <div v-if="!search" class="workspace-row"
+           :class="{ selected: !!selectedSession && item.id === selectedWorkspace, 'menu-open': overlay?.kind === 'menu' && overlay.workspace.id === item.id }">
+        <button type="button" class="project" :aria-current="selectedSession && item.id === selectedWorkspace ? 'true' : undefined"
+                :aria-expanded="expandedWorkspace === item.id" :aria-controls="'workspace-sessions-' + item.id"
+                :aria-describedby="describedBy(item)" @click="toggleWorkspace(item.id)"
                 @pointerenter="preview($event, item)" @pointerleave="clearPreview" @focus="preview($event, item)" @blur="clearPreview"
                 @keydown.esc="closePreviewOnEscape">
-          <Icon :name="item.id === selectedWorkspace ? 'workspace-folder-open' : 'workspace-folder'" class="workspace-folder" />
+          <Icon :name="expandedWorkspace === item.id ? 'workspace-folder-open' : 'workspace-folder'" class="workspace-folder" />
           <span>{{ item.label }}</span><Icon v-if="item.pinned" class="workspace-pin" name="pin" />
         </button>
         <div class="workspace-actions">
@@ -230,7 +244,8 @@ onBeforeUnmount(() => {
           <button type="button" class="icon-button" :aria-label="'在' + item.label + '新建会话'" title="新建会话" @click="select(item.id)"><Icon name="compose" /></button>
         </div>
       </div>
-      <ul>
+      <p v-else class="workspace-search-label" :title="item.path">{{ item.label }}</p>
+      <ul v-show="search || expandedWorkspace === item.id" :id="'workspace-sessions-' + item.id">
         <li v-for="row in visibleSessions(item.id)" :key="row.session_id">
           <button type="button" class="session-row" :class="{ selected: item.id === selectedWorkspace && row.session_id === selectedSession }"
                   :aria-describedby="describedBy(item, row)" @click="select(item.id, row.session_id)"

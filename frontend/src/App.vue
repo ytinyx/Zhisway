@@ -26,6 +26,7 @@ const md = new MarkdownIt({ html: false, linkify: false, typographer: false })
 md.disable(['image', 'link', 'autolink'])
 const width = ref(innerWidth)
 const sidebar = ref(innerWidth > 760)
+const expandedWorkspace = ref<string | null>(null)
 const chat = ref<HTMLElement>()
 const composer = ref<HTMLElement>()
 const composerHeight = ref(0)
@@ -39,6 +40,11 @@ const { size: reviewWidth, save: saveReviewWidth, reset: resetReviewWidth } = us
 const { size: chatWidth, save: saveChatWidth, reset: resetChatWidth } = usePaneSize('chat-content-width')
 const workspacePresentation = useWorkspacePresentation()
 const presentedWorkspaces = computed(() => workspacePresentation.present(workspaces.value))
+const displayedExpansion = computed(() => {
+  if (expandedWorkspace.value === '') return ''
+  const expanded = workspaces.value.find(item => item.id === expandedWorkspace.value)
+  return expanded?.id ?? workspace.value?.id ?? presentedWorkspaces.value[0]?.id ?? ''
+})
 const fittedReviewWidth = ref<number>()
 const paneWidths = computed(() => resolvePaneWidths({
   viewport: width.value,
@@ -116,8 +122,13 @@ function restoreReviewWidth() {
   resetReviewWidth()
 }
 async function select(id: string, session = '') {
+  expandedWorkspace.value = id
   if (narrow.value) sidebar.value = false
   await openSession(id, session)
+}
+async function pickWorkspace() {
+  const id = await pick()
+  if (id && id === wid.value) expandedWorkspace.value = id
 }
 async function openReview(tab: 'request' | 'changes', event: MouseEvent) {
   reviewTrigger = event.currentTarget as HTMLElement
@@ -282,7 +293,9 @@ onBeforeUnmount(() => {
              :role="narrow ? 'dialog' : undefined" :aria-modal="narrow || undefined">
         <WorkspaceSidebar :workspaces="presentedWorkspaces" :rows="rows" :selected-workspace="wid"
                           :selected-session="sid" :active="active" :ready="ready"
-                          @pick="pick" @select="select" @toggle-pin="workspacePresentation.togglePin"
+                          :expanded-workspace="displayedExpansion"
+                          @expand="expandedWorkspace = $event" @pick="pickWorkspace" @select="select"
+                          @toggle-pin="workspacePresentation.togglePin"
                           @rename="workspacePresentation.rename" />
         <PaneResizeHandle class="sidebar-divider" label="调整工作区侧栏宽度" orientation="vertical"
                           controls="workspace-sidebar" :value="paneWidths.sidebar.width"
@@ -296,7 +309,7 @@ onBeforeUnmount(() => {
       }">
         <section v-if="!workspace" class="welcome">
           <img class="hero-mark" :src="mark" alt="知隧">
-          <div v-if="ready" class="empty-action"><button type="button" class="flat" @click="pick">打开工作区</button></div>
+          <div v-if="ready" class="empty-action"><button type="button" class="flat" @click="pickWorkspace">打开工作区</button></div>
           <div v-else-if="!connecting" class="empty-action"><button type="button" class="flat" @click="bootstrap">重新连接</button></div>
           <p v-if="error" class="notice" role="alert">{{ error }}</p>
         </section>
