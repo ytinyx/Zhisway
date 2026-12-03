@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import Icon from './Icon.vue'
 import type { DesktopModelProvider, ModelProviderCatalog, ModelProviderInput } from './protocol'
 
 const props = defineProps<{ ready: boolean }>()
@@ -13,6 +12,7 @@ type ProviderDraft = {
   protocol: ModelProviderInput['protocol']
   baseUrl: string
   apiKey: string
+  manualModel: string
   models: ModelDraft[]
 }
 type Mutation = 'save' | 'remove' | 'default'
@@ -32,8 +32,9 @@ const notice = ref('')
 const defaultProviderId = ref('')
 const defaultModel = ref('')
 const addButton = ref<HTMLButtonElement>()
-const form = ref<HTMLFormElement>()
-const nameInput = ref<HTMLInputElement>()
+const editorHeading = ref<HTMLHeadingElement>()
+const modelInput = ref<HTMLInputElement>()
+const expandedModel = ref<number>()
 const cancelRemoval = ref<HTMLButtonElement>()
 const actionError = ref<HTMLElement>()
 let returnFocus: HTMLButtonElement | null = null
@@ -155,10 +156,11 @@ async function openEditor(event: MouseEvent, provider?: DesktopModelProvider) {
     protocol: provider?.protocol ?? 'openai',
     baseUrl: provider?.base_url ?? '',
     apiKey: '',
-    models: provider?.models.length ? provider.models.map(modelDraft) : [modelDraft()],
+    manualModel: '',
+    models: provider?.models.map(modelDraft) ?? [],
   }
   await nextTick()
-  nameInput.value?.focus()
+  editorHeading.value?.focus()
 }
 
 async function closeEditor(removed = false) {
@@ -166,6 +168,7 @@ async function closeEditor(removed = false) {
   returnFocus = null
   if (editor.value) editor.value.apiKey = ''
   editor.value = undefined
+  expandedModel.value = undefined
   removal.value = undefined
   error.value = ''
   await nextTick()
@@ -173,27 +176,46 @@ async function closeEditor(removed = false) {
   else addButton.value?.focus()
 }
 
-async function addModel() {
+function addModel() {
   const draft = editor.value
-  if (!draft) return
-  const row = modelDraft()
-  draft.models.push(row)
-  await nextTick()
-  form.value?.querySelector<HTMLInputElement>('#provider-model-' + row.id)?.focus()
+  const model = draft?.manualModel.trim()
+  if (!draft || !model) return false
+  if (draft.models.some(row => row.model === model)) {
+    error.value = '该模型已添加。'
+    modelInput.value?.focus()
+    return false
+  }
+  draft.models.push({ ...modelDraft(), model })
+  draft.manualModel = ''
+  error.value = ''
+  modelInput.value?.focus()
+  return true
+}
+
+function addModelOnEnter(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229) return
+  event.preventDefault()
+  addModel()
 }
 
 async function removeModel(index: number) {
   const models = editor.value?.models
-  if (!models || models.length < 2) return
+  if (!models) return
+  if (expandedModel.value === models[index].id) expandedModel.value = undefined
   models.splice(index, 1)
-  const next = models[Math.min(index, models.length - 1)]
   await nextTick()
-  form.value?.querySelector<HTMLInputElement>('#provider-model-' + next.id)?.focus()
+  modelInput.value?.focus()
 }
 
 async function saveProvider() {
   const draft = editor.value
   if (!draft) return
+  if (draft.manualModel.trim() && !addModel()) return
+  if (!draft.models.length) {
+    error.value = '请添加至少一个模型。'
+    modelInput.value?.focus()
+    return
+  }
   const apiKey = draft.apiKey.trim()
   const input: ModelProviderInput = {
     name: draft.name.trim(),
@@ -259,76 +281,15 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="model-provider-settings" :aria-busy="busy" @keydown.esc="onEscape">
-    <p class="feedback" role="status">{{ loading ? '正在读取模型供应商…' : mutation ? savingText[mutation] : notice }}</p>
+    <p v-if="!editor" class="feedback" role="status">{{ loading ? '正在读取模型供应商…' : mutation ? savingText[mutation] : notice }}</p>
     <p v-if="!ready" class="feedback error" role="alert">本机服务未连接。</p>
     <div v-else-if="error && !editing" class="feedback-row">
       <p ref="actionError" class="feedback error" role="alert" tabindex="-1">{{ error }}</p>
       <button v-if="!catalog" type="button" class="action" :disabled="busy" @click="loadCatalog">重新加载</button>
     </div>
 
-    <form v-if="editor" ref="form" class="provider-editor" aria-labelledby="provider-editor-title" @submit.prevent="saveProvider">
-      <h2 id="provider-editor-title">{{ editor.original ? '编辑供应商' : '添加供应商' }}</h2>
-      <fieldset :disabled="!available">
-        <div class="provider-fields">
-          <label>
-            <span>供应商名称</span>
-            <input ref="nameInput" v-model="editor.name" required maxlength="128" type="text" autocomplete="off" />
-          </label>
-          <label>
-            <span>协议</span>
-            <select v-model="editor.protocol" aria-label="协议">
-              <option value="openai">OpenAI 兼容</option>
-              <option value="anthropic">Anthropic 兼容</option>
-            </select>
-          </label>
-          <label>
-            <span>接口地址</span>
-            <input v-model="editor.baseUrl" type="url" maxlength="2048" placeholder="留空使用协议默认地址" autocomplete="off" spellcheck="false" />
-          </label>
-          <label>
-            <span>API 密钥</span>
-            <input v-model="editor.apiKey" type="password" maxlength="4096" autocomplete="new-password"
-                   :required="!retainsKey && !loopback" aria-describedby="provider-key-hint" />
-          </label>
-        </div>
-        <p id="provider-key-hint" class="hint">{{ keyHint }}</p>
-        <h3>模型</h3>
-        <div v-for="(row, index) in editor.models" :key="row.id" class="model-fields"
-             role="group" :aria-label="'模型 ' + (index + 1)">
-          <div class="model-grid">
-            <label>
-              <span>模型 ID</span>
-              <input :id="'provider-model-' + row.id" v-model="row.model" required maxlength="512" type="text" autocomplete="off" spellcheck="false" />
-            </label>
-            <label>
-              <span>显示名称</span>
-              <input v-model="row.name" placeholder="可选" maxlength="128" type="text" autocomplete="off" />
-            </label>
-            <label>
-              <span>上下文（tokens）</span>
-              <input v-model.number="row.contextWindow" placeholder="可选" type="number" min="0" max="100000000" step="1" />
-            </label>
-            <button v-if="editor.models.length > 1" class="icon-button remove-model" type="button"
-                    :aria-label="'移除模型 ' + (index + 1)" title="移除模型" @click="removeModel(index)">
-              <Icon name="close" />
-            </button>
-          </div>
-          <label v-if="reasoningSupported" class="reasoning-toggle">
-            <input v-model="row.reasoning" type="checkbox" />
-            <span>支持推理等级（reasoning_effort）</span>
-          </label>
-        </div>
-        <button type="button" class="action add-model" @click="addModel"><span class="add-sign" aria-hidden="true">+</span>添加模型</button>
-      </fieldset>
-      <p v-if="error" ref="actionError" class="feedback error" role="alert" tabindex="-1">{{ error }}</p>
-      <div class="actions editor-actions">
-        <button type="button" class="action quiet" :disabled="busy" @click="closeEditor()">取消</button>
-        <button type="submit" class="action primary" :disabled="!available">保存</button>
-      </div>
-    </form>
-
     <template v-if="catalog">
-      <ul v-if="providers.length" class="provider-list">
+      <ul v-if="providers.length" class="provider-list" aria-label="已添加的供应商">
         <li v-for="provider in providers" :key="provider.id" class="provider-card">
           <div class="provider-row">
             <div class="provider-info">
@@ -364,26 +325,93 @@ onBeforeUnmount(() => {
         </li>
       </ul>
       <p v-else-if="!editor" class="empty">还没有模型供应商。</p>
-      <button ref="addButton" type="button" class="add-provider" :disabled="!available || editing" @click="openEditor($event)">
+
+      <form v-if="editor" class="provider-editor" aria-labelledby="provider-editor-title" @submit.prevent="saveProvider">
+        <h2 id="provider-editor-title" ref="editorHeading" tabindex="-1">{{ editor.original ? '编辑 ' + editor.original.name : '添加供应商' }}</h2>
+        <p v-if="mutation" class="feedback" role="status">{{ savingText[mutation] }}</p>
+        <p v-if="error" ref="actionError" class="feedback error" role="alert" tabindex="-1">{{ error }}</p>
+        <fieldset :disabled="!available">
+          <div class="field">
+            <label for="provider-name">供应商名称</label>
+            <input id="provider-name" v-model="editor.name" required maxlength="128" autocomplete="off" />
+          </div>
+          <div class="field">
+            <label for="provider-protocol">协议</label>
+            <select id="provider-protocol" v-model="editor.protocol">
+              <option value="openai">OpenAI 兼容</option>
+              <option value="anthropic">Anthropic 兼容</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="provider-url">API Base URL</label>
+            <input id="provider-url" v-model="editor.baseUrl" type="url" maxlength="2048"
+                   placeholder="留空使用协议默认地址" autocomplete="off" spellcheck="false" />
+          </div>
+          <div class="field">
+            <label for="provider-key">API 密钥</label>
+            <input id="provider-key" v-model="editor.apiKey" type="password" maxlength="4096" autocomplete="new-password"
+                   :required="!retainsKey && !loopback" aria-describedby="provider-key-hint" />
+            <p id="provider-key-hint" class="hint">{{ keyHint }}</p>
+          </div>
+
+          <div class="field model-section">
+            <h3>模型</h3>
+            <ul v-if="editor.models.length" class="model-list" aria-label="已添加的模型">
+              <li v-for="(row, index) in editor.models" :key="row.id" class="model-entry">
+                <span>{{ row.model }}</span>
+                <button type="button" class="action quiet" :aria-expanded="expandedModel === row.id"
+                        @click="expandedModel = expandedModel === row.id ? undefined : row.id">选项</button>
+                <button type="button" class="action quiet" :aria-label="'移除模型 ' + row.model" @click="removeModel(index)">移除</button>
+                <div v-if="expandedModel === row.id" class="model-options">
+                  <div class="field">
+                    <label :for="'model-name-' + row.id">显示名称</label>
+                    <input :id="'model-name-' + row.id" v-model="row.name" placeholder="可选" maxlength="128" autocomplete="off" />
+                  </div>
+                  <div class="field">
+                    <label :for="'model-context-' + row.id">上下文（tokens）</label>
+                    <input :id="'model-context-' + row.id" v-model.number="row.contextWindow" placeholder="可选" type="number" min="0" max="100000000" step="1" />
+                  </div>
+                  <label v-if="reasoningSupported" class="reasoning-toggle">
+                    <input v-model="row.reasoning" type="checkbox" />
+                    <span>支持推理等级（reasoning_effort）</span>
+                  </label>
+                </div>
+              </li>
+            </ul>
+            <label for="manual-model">模型 ID</label>
+            <div class="model-input-row">
+              <input id="manual-model" ref="modelInput" v-model="editor.manualModel" maxlength="512"
+                     :required="!editor.models.length" autocomplete="off" spellcheck="false" @keydown.enter="addModelOnEnter" />
+              <button type="button" class="action" :disabled="!editor.manualModel.trim()" @click="addModel">添加模型</button>
+            </div>
+          </div>
+          <div class="actions editor-actions">
+            <button type="button" class="action" @click="closeEditor()">取消</button>
+            <button type="submit" class="action primary">保存供应商</button>
+          </div>
+        </fieldset>
+      </form>
+
+      <button v-else ref="addButton" type="button" class="action add-provider" :disabled="!available || editing" @click="openEditor($event)">
         <span class="add-sign" aria-hidden="true">+</span>添加供应商
       </button>
 
-      <form v-if="providers.length" class="default-picker" aria-labelledby="default-model-title" @submit.prevent="saveDefault">
+      <form v-if="!editor && providers.length" class="default-picker" aria-labelledby="default-model-title" @submit.prevent="saveDefault">
         <h2 id="default-model-title">默认模型</h2>
         <p class="default-summary">{{ activeProvider && activeModel ? activeProvider.name + ' · ' + activeModel.name : '尚未设置' }}</p>
         <fieldset class="default-fields" :disabled="!available || editing">
-          <label>
-            <span>供应商</span>
-            <select v-model="defaultProviderId" aria-label="供应商" @change="defaultModel = selectedProvider?.models[0]?.model ?? ''">
+          <div class="field">
+            <label for="default-provider">供应商</label>
+            <select id="default-provider" v-model="defaultProviderId" @change="defaultModel = selectedProvider?.models[0]?.model ?? ''">
               <option v-for="provider in providers" :key="provider.id" :value="provider.id">{{ provider.name }}</option>
             </select>
-          </label>
-          <label>
-            <span>模型</span>
-            <select v-model="defaultModel" aria-label="模型">
+          </div>
+          <div class="field">
+            <label for="default-model">模型</label>
+            <select id="default-model" v-model="defaultModel">
               <option v-for="model in selectedProvider?.models ?? []" :key="model.model" :value="model.model">{{ model.name }}</option>
             </select>
-          </label>
+          </div>
           <button type="submit" class="action primary" :disabled="!hasDefaultChange">设为默认</button>
         </fieldset>
       </form>
@@ -392,71 +420,75 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.model-provider-settings { --card-border: #3d3f44; --secondary-text: #b6bdc8; font-size: 13px; }
-.feedback, .empty, .endpoint, .hint, .default-summary { margin: 0; color: var(--secondary-text); line-height: 1.5; overflow-wrap: anywhere; }
-.feedback, .empty { margin-bottom: 12px; }
-.feedback:empty { margin: 0; }
+.model-provider-settings { font-size: 13px; }
+.feedback, .empty, .default-summary { margin: 8px 0 14px; color: #b5bdcb; line-height: 1.55; overflow-wrap: anywhere; }
+.feedback:empty { display: none; }
 .feedback:focus { outline: none; }
-.feedback.error { color: #f6b3ac; }
+.feedback.error { color: #efbfa3; }
 .feedback-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
-.provider-list { display: grid; gap: 8px; list-style: none; margin: 0 0 10px; padding: 0; }
-.provider-card, .provider-editor { border: 1px solid var(--card-border); border-radius: 10px; }
-.provider-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px; }
-.provider-info { min-width: 0; }
-.provider-title { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; color: var(--secondary-text); font-size: 12px; }
-.provider-title h2 { margin: 0; color: #edf0f5; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
-.endpoint {
-  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
-  overflow: hidden; margin-top: 4px; font-size: 12px;
+.provider-list, .model-list { margin: 0; padding: 0; list-style: none; }
+.provider-card { padding: 10px 12px; border: 1px solid #ffffff24; border-radius: 11px; }
+.provider-card + .provider-card { margin-top: 8px; }
+.provider-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; }
+.provider-info { flex: 1 1 225px; min-width: 0; }
+.provider-title, .actions, .model-input-row { display: flex; align-items: center; gap: 8px; }
+.provider-title, .actions { flex-wrap: wrap; }
+.provider-title { overflow-wrap: anywhere; }
+h2 { margin: 0; font-size: 16px; font-weight: 600; }
+h3 { margin: 0; font-size: 14px; font-weight: 600; }
+.provider-title span, .endpoint, .hint { color: #a7afbd; font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
+.endpoint { margin: 4px 0 0; }
+.key-status { display: inline-flex; align-items: center; gap: 5px; }
+.key-status::before { content: ''; flex: 0 0 6px; height: 6px; border-radius: 50%; background: #868686; }
+.key-status.has-key::before { background: #69c697; }
+.action {
+  min-height: 34px; padding: 6px 11px; border: 1px solid #555; border-radius: 8px;
+  background: #ffffff08; color: #edf0f5; font-size: 13px; white-space: nowrap;
 }
-.key-status { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
-.key-status.has-key::before { content: ''; width: 5px; height: 5px; border-radius: 50%; background: #72bd90; }
-.actions { display: flex; align-items: center; gap: 6px; }
-.action, .add-provider {
-  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
-  min-height: 33px; padding: 4px 10px; border: 1px solid #494c53; border-radius: 7px;
-  background: #303237; white-space: nowrap;
+.action.primary { border-color: #ddd; background: #ddd; color: #222; }
+.action.danger, .action.destructive { border-color: transparent; background: transparent; color: #eea7a0; }
+.action.quiet { min-height: 28px; padding: 3px 6px; border-color: transparent; background: transparent; color: #b5bdcb; }
+.action:not(:disabled):hover { filter: brightness(1.15); }
+.action:disabled { opacity: .5; }
+.add-provider {
+  display: flex; align-items: center; justify-content: center; gap: 7px;
+  width: 100%; min-height: 43px; margin-top: 10px; border: 1px dashed #666;
+  border-radius: 12px; background: transparent; color: #d9dce3;
 }
-.action:is(.quiet, .danger) { border-color: transparent; background: transparent; }
-.action.danger { color: #ffb6b2; }
-.action.primary { color: #1d222b; background: #edf0f5; border-color: #edf0f5; font-weight: 600; }
-.action.primary:not(:disabled):hover { background: #cddcf0; border-color: #cddcf0; }
-.action.destructive { color: #ffd4d1; background: #522e30; border-color: #703c40; }
-.action.destructive:not(:disabled):hover { background: #673639; }
-.add-provider { min-height: 39px; width: 100%; border-style: dashed; background: transparent; }
-.add-sign { font-size: 17px; font-weight: 400; line-height: 1; }
-.default-picker { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--card-border); }
-.default-picker h2, .provider-editor h2 { font-size: 15px; margin: 0 0 6px; font-weight: 600; }
-.default-fields, .provider-fields, .model-grid { display: grid; align-items: end; gap: 10px; }
-.default-fields { grid-template-columns: repeat(2, minmax(0, 1fr)) auto; margin-top: 12px; }
-fieldset { padding: 0; border: 0; min-width: 0; margin-inline: 0; margin-bottom: 0; }
-.provider-fields { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
-.provider-editor { margin-bottom: 12px; padding: 13px; background: #242528; }
-.provider-editor h2 { margin-bottom: 12px; }
-.provider-editor h3, .provider-removal h3 { margin: 0; font-size: 13px; font-weight: 600; }
-.provider-editor h3 { margin-top: 15px; }
-.provider-removal { padding: 12px; border-top: 1px solid var(--card-border); background: #282326; border-radius: 0 0 9px 9px; }
-.hint { margin-top: 6px; font-size: 12px; }
-.provider-removal .feedback, .provider-editor .feedback { margin-top: 10px; }
-.model-fields { margin-top: 8px; padding: 9px; border: 1px solid var(--card-border); border-radius: 7px; }
-.model-grid { grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr) minmax(0, .9fr) auto; }
-label { display: grid; gap: 5px; min-width: 0; }
-label:not(.reasoning-toggle) :is(input, select) {
-  width: 100%; min-height: 33px; padding: 4px 8px; border: 1px solid #494c53; border-radius: 7px; background: #202124;
+.add-sign { font-size: 17px; line-height: 1; }
+.default-picker { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line); }
+.provider-editor { margin-top: 12px; padding: 14px; border: 1px solid var(--line); border-radius: 11px; background: #303030; }
+.provider-editor h2 { scroll-margin-top: 12px; }
+.provider-editor h2:focus { outline: none; }
+.provider-removal { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+.provider-removal h3 { color: #efbfa3; }
+.hint { margin: 6px 0 0; }
+fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+.field { min-width: 0; margin-top: 11px; }
+.field label { display: block; margin: 0 0 6px; font-size: 13px; }
+.field input:not([type='checkbox']), .field select {
+  width: 100%; min-width: 0; min-height: 38px; padding: 7px 10px;
+  border: 1px solid #585858; border-radius: 8px; background: #202020; color: inherit; font-size: 13px;
 }
-.reasoning-toggle { display: flex; align-items: center; gap: 6px; width: fit-content; margin-top: 8px; font-size: 12px; color: var(--secondary-text); }
+.field input:focus-visible, .field select:focus-visible { outline: 2px solid #bfcce2; outline-offset: 2px; }
+.model-section h3 { margin-bottom: 8px; }
+.model-list { margin: 8px 0 12px; border: 1px solid var(--line); border-radius: 8px; }
+.model-entry { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 6px 8px; padding: 5px 9px; }
+.model-entry + .model-entry { border-top: 1px solid var(--line); }
+.model-entry > span { overflow-wrap: anywhere; }
+.model-options { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; padding-bottom: 6px; }
+.model-options .field { margin-top: 0; }
+.model-options .reasoning-toggle { grid-column: 1 / -1; display: flex; align-items: center; gap: 5px; margin: 0; color: #b5bdcb; }
 .reasoning-toggle input { margin: 0; }
-.remove-model { align-self: end; margin-bottom: 2px; }
-.add-model { margin-top: 8px; }
-.editor-actions { margin-top: 12px; justify-content: end; }
-@media (max-width: 680px) {
-  .model-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
-  .remove-model { justify-self: end; }
-}
-@media (max-width: 430px) {
-  .provider-row { align-items: start; }
-  .provider-row .actions { flex-direction: column; }
-  .default-fields, .provider-fields { grid-template-columns: minmax(0, 1fr); }
-  .default-fields button { justify-self: start; }
+.model-input-row { margin-bottom: 10px; }
+.model-input-row input { flex: 1; }
+.editor-actions { margin-top: 18px; justify-content: flex-end; }
+.default-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; align-items: end; gap: 8px; }
+.default-fields .field { margin-top: 0; }
+.default-fields .action { min-height: 38px; }
+@media (max-width: 600px) {
+  .provider-editor { padding: 11px; }
+  .default-fields { grid-template-columns: minmax(0, 1fr); }
+  .default-fields .action { justify-self: end; }
 }
 </style>

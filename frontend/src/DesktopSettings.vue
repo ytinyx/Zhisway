@@ -144,8 +144,10 @@ onMounted(() => {
 <template>
   <dialog ref="dialog" class="desktop-settings" aria-labelledby="settings-label"
           @cancel.prevent="close" @keydown.stop>
+    <button type="button" class="settings-close" aria-label="关闭设置" title="关闭设置"
+            :disabled="busy" @click="close"><Icon name="close" /></button>
     <aside class="settings-rail">
-      <p id="settings-label">设置</p>
+      <p id="settings-label" class="settings-caption">设置</p>
       <nav aria-label="设置分类">
         <button type="button" :aria-current="section === 'models' ? 'page' : undefined" class="settings-category"
                 :disabled="busy" @click="chooseSection('models')">
@@ -159,13 +161,9 @@ onMounted(() => {
     </aside>
     <section class="settings-content" aria-labelledby="settings-page-title">
       <header class="settings-header">
-        <div>
-          <h1 id="settings-page-title" ref="heading" tabindex="-1">{{ section === 'models' ? '模型' : '已归档会话' }}</h1>
-          <p v-if="section === 'models'">管理模型供应商，并选择默认用于聊天的模型。</p>
-          <p v-else>恢复后，会话将回到所属工作区。</p>
-        </div>
-        <button type="button" class="icon-button" aria-label="关闭设置" title="关闭设置"
-                :disabled="busy" @click="close"><Icon name="close" /></button>
+        <h1 id="settings-page-title" ref="heading" tabindex="-1">{{ section === 'models' ? '模型' : '已归档会话' }}</h1>
+        <p v-if="section === 'models'">管理模型供应商，并选择默认用于聊天的模型。</p>
+        <p v-else>恢复后，会话将回到所属工作区。</p>
       </header>
       <div v-if="section === 'models'" class="settings-body">
         <ModelProviderSettings :ready="ready" @busy-change="savingModels = $event" @changed="emit('models-changed')" />
@@ -212,26 +210,73 @@ onMounted(() => {
 
 <style scoped>
 .desktop-settings {
-  width: min(810px, calc(100vw - 44px)); height: min(590px, calc(100dvh - 44px)); max-width: none; max-height: none;
-  padding: 0; overflow: hidden; border: 1px solid #383a3e; border-radius: 18px; background: #252628;
-  color: #edf0f5; box-shadow: 0 22px 65px #0009;
+  position: fixed;
+  inset: 0;
+  width: min(810px, calc(100vw - 44px));
+  max-width: none;
+  height: min(590px, calc(100dvh - 44px));
+  max-height: none;
+  margin: auto;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid #ffffff19;
+  border-radius: 22px;
+  background: #292929;
+  color: #edf0f5;
+  box-shadow: 0 22px 65px #0009;
 }
 .desktop-settings::backdrop { background: #0009; }
 .desktop-settings[open] { display: grid; grid-template-columns: 170px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
-.settings-rail { padding: 20px 12px; background: #202123; border-right: 1px solid #37383c; }
-.settings-rail p { margin: 0 10px 18px; font-size: 16px; font-weight: 600; }
-.settings-rail nav { display: flex; flex-direction: column; gap: 4px; }
-.settings-category {
-  display: flex; align-items: center; gap: 9px; width: 100%; padding: 9px 10px; border: 0; border-radius: 8px;
-  background: transparent; text-align: left; font-size: 13px; white-space: nowrap;
+.settings-close {
+  position: absolute;
+  z-index: 1;
+  top: 15px;
+  right: 15px;
+  display: grid;
+  width: 32px;
+  height: 32px;
+  place-items: center;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: #c0c7d2;
 }
-.settings-category[aria-current], .settings-category:not(:disabled):hover { background: #37393e; }
+.settings-close:not(:disabled):hover { background: #ffffff0a; color: #fff; }
+.settings-rail { padding: 20px 12px; }
+.settings-caption { margin: 0 10px 19px; font-size: 17px; font-weight: 600; }
+.settings-rail nav { display: grid; gap: 5px; }
+.settings-category {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: #edf0f5;
+  font-size: 13px;
+  text-align: left;
+  white-space: nowrap;
+}
+.settings-category[aria-current='page'] { background: #414143; }
+.settings-category:not(:disabled):not([aria-current]):hover { background: #ffffff09; }
+.settings-category svg { stroke-width: 1.7; }
 .settings-content { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
-.settings-header { display: flex; justify-content: space-between; align-items: start; gap: 12px; padding: 20px 24px 14px; }
-.settings-header h1 { margin: 0; font-size: 22px; font-weight: 600; }
+.settings-header { flex: 0 0 auto; padding: 20px 26px 14px; }
+.settings-header h1 { margin: 0 36px 0 0; font-size: 22px; font-weight: 600; }
 .settings-header h1:focus, .archive-note[tabindex]:focus { outline: none; }
-.settings-header p { margin: 6px 0 0; color: #b6bdc8; font-size: 13px; }
-.settings-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0 24px 24px; scrollbar-width: thin; }
+.settings-header p { margin: 6px 32px 0 0; color: #b5bdcb; font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
+.settings-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 0 26px 24px;
+  scrollbar-width: thin;
+  scrollbar-color: #5d5d5d transparent;
+}
 .archive-note, .archive-path { margin: 0 0 12px; color: #b6bdc8; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
 .archive-note:empty { margin: 0; }
 .archive-error { color: #efbfa3; }
@@ -253,13 +298,26 @@ onMounted(() => {
 .archive-action { flex: none; min-height: 30px; padding: 4px 9px; border: 1px solid #494c53; background: #303237; font-size: 12px; white-space: nowrap; }
 .archive-remove { border-color: transparent; background: transparent; color: #ffb6b2; }
 @media (max-width: 600px) {
-  .desktop-settings { width: calc(100vw - 20px); height: min(590px, calc(100dvh - 20px)); border-radius: 12px; }
+  .desktop-settings { width: calc(100vw - 20px); height: min(590px, calc(100dvh - 20px)); border-radius: 13px; }
   .desktop-settings[open] { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
-  .settings-rail { display: flex; align-items: center; gap: 12px; padding: 8px 14px; border-right: 0; border-bottom: 1px solid #37383c; }
-  .settings-rail p { margin: 0; }
-  .settings-rail nav { flex-direction: row; }
-  .settings-category { padding: 7px 10px; }
+  .settings-close { top: 12px; right: 12px; }
+  .settings-rail {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    min-height: 58px;
+    padding: 10px 52px 10px 16px;
+    border-bottom: 1px solid var(--line);
+  }
+  .settings-caption { margin: 0; }
+  .settings-rail nav { display: flex; flex-wrap: wrap; min-width: 0; }
+  .settings-category { width: auto; padding: 7px 11px; }
   .settings-header { padding: 16px 14px 12px; }
-  .settings-body { padding: 0 14px 16px; }
+  .settings-header p { margin-right: 0; }
+  .settings-body { padding: 0 14px 18px; }
+}
+@media (max-width: 420px) {
+  .settings-caption { display: none; }
+  .settings-category { gap: 5px; padding: 7px 8px; }
 }
 </style>
