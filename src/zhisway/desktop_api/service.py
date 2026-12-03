@@ -1,8 +1,9 @@
 import asyncio
 import json
-from collections import deque
+from collections import Counter, deque
 from contextlib import aclosing
 from dataclasses import asdict, dataclass, replace
+from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
@@ -17,6 +18,7 @@ from ..application.session import (
 )
 from ..application.workspace import Workspace
 from ..compact.state import SessionContext
+from ..config import Config, ProviderConfig
 from ..llm import Message, ProviderError, mask_credentials
 from ..permission import Mode, Outcome
 from ..session import list_sessions, load_session
@@ -25,6 +27,7 @@ from ..session.manage import SessionBusy, cleanup_deleted, remove_session
 from ..session.presentation import SessionPresentation, presentation_lock
 from ..worktree.models import WorktreeError
 from ..worktree.session import Selection
+from .model_providers import ModelProviders
 from .run_changes import ObservedWrite
 from .runs import Approval, Run, TextRedactor
 
@@ -34,6 +37,14 @@ class RequestError(Exception):
     status: int
     code: str
     message: str
+
+
+@dataclass(frozen=True)
+class ModelOption:
+    key: str
+    provider: str
+    config: ProviderConfig
+    reasoning: bool = False
 
 
 def public(value, secrets: tuple[str, ...]):
@@ -51,8 +62,9 @@ def history_items(messages: list[Message], secrets: tuple[str, ...]) -> list[dic
 
 
 class DesktopService:
-    def __init__(self) -> None:
+    def __init__(self, *, catalog: ModelProviders | None = None) -> None:
         self.id = uuid4().hex
+        self.catalog = catalog if catalog is not None else ModelProviders()
         self.workspaces: dict[str, Workspace] = {}
         self.paths: dict[Path, str] = {}
         self.drafts: dict[tuple[str, str], tuple[SessionContext, Workspace]] = {}
@@ -66,7 +78,7 @@ class DesktopService:
         self.redactions: dict[str, set[str]] = {}
 
     def secrets(self, workspace_id: str) -> tuple[str, ...]:
-        return tuple(self.redactions.get(workspace_id, ()))
+        return tuple(self.catalog.secrets.union(self.redactions.get(workspace_id, ())))
 
     def workspace(self, workspace_id: str) -> Workspace:
         try:
@@ -74,24 +86,77 @@ class DesktopService:
         except KeyError:
             raise RequestError(404, "workspace", "工作区不存在。") from None
 
+    def model_options(
+        self, workspace: Workspace
+    ) -> tuple[list[ModelOption], int | None]:
+        counts: Counter[str] = Counter()
+        options = []
+        for provider in workspace.providers:
+            identity = json.dumps(
+                (provider.protocol, provider.base_url, provider.model, provider.name)
+            )
+            identity = sha256(identity.encode()).hexdigest()
+            counts[identity] += 1
+            options.append(
+                ModelOption(
+                    f"workspace:{identity}:{counts[identity]}", provider.name, provider
+                )
+            )
+
+        if self.catalog.error:
+            return options, None
+        default_index = None
+        default = self.catalog.data.default_model
+        for provider in self.catalog.data.providers:
+            for model in provider.models:
+                if (
+                    default
+                    and default.provider_id == provider.id
+                    and default.model == model.model
+                ):
+                    default_index = len(options)
+                options.append(
+                    ModelOption(
+                        f"desktop:{provider.id}:{sha256(model.model.encode()).hexdigest()}",
+                        provider.name,
+                        provider.config_for(model),
+                        model.reasoning,
+                    )
+                )
+        return options, default_index
+
     def workspace_info(self, workspace_id: str) -> dict:
         workspace = self.workspace(workspace_id)
-        return public(
+        options, default_index = self.model_options(workspace)
+        config_error = workspace.config_error
+        if options and config_error.startswith("配置文件不存在 "):
+            config_error = ""
+        secrets = self.secrets(workspace_id)
+        info = public(
             {
-                "id": workspace_id,
                 "path": str(workspace.root),
                 "name": workspace.root.name or str(workspace.root),
                 "selected_path": str(workspace.path),
                 "operation_path": workspace.binding or str(workspace.root),
-                "config_error": workspace.config_error,
+                "config_error": config_error,
                 "mode": str(Mode.DEFAULT),
-                "models": [
-                    {"id": index, "name": model.name, "model": model.model}
-                    for index, model in enumerate(workspace.providers)
-                ],
             },
-            self.secrets(workspace_id),
+            secrets,
         )
+        info["id"] = workspace_id
+        info["models"] = [
+            {
+                "id": index,
+                "key": option.key,
+                "provider": mask_credentials(option.provider, secrets),
+                "name": mask_credentials(option.config.name, secrets),
+                "model": mask_credentials(option.config.model, secrets),
+                "reasoning": option.reasoning,
+            }
+            for index, option in enumerate(options)
+        ]
+        info["default_model_id"] = default_index
+        return info
 
     async def _resolve_workspace(self, path: str) -> Workspace:
         try:
@@ -379,7 +444,8 @@ class DesktopService:
         key = wid, sid, request.request_id
         parameters = (
             request.text,
-            request.model_id,
+            request.model_key or request.model_id,
+            request.reasoning_effort,
             request.use_original,
             request.discard_unsaved,
         )
@@ -392,8 +458,22 @@ class DesktopService:
             return {"run_id": run_id}
         self.context(wid, sid)
         workspace = self.workspace(wid)
-        if not 0 <= request.model_id < len(workspace.providers):
+        options, _ = self.model_options(workspace)
+        index = request.model_id
+        if request.model_key:
+            index = next(
+                (
+                    index
+                    for index, option in enumerate(options)
+                    if option.key == request.model_key
+                ),
+                -1,
+            )
+        if not 0 <= index < len(options):
             raise RequestError(400, "model", "请先选择可用模型。")
+        option = options[index]
+        if request.reasoning_effort and not option.reasoning:
+            raise RequestError(400, "model_reasoning", "所选模型未启用推理等级。")
         if self.active or self.closing or self.deleting:
             raise RequestError(409, "busy", "已有回合正在运行。")
         if (
@@ -409,13 +489,24 @@ class DesktopService:
         detail = self.session(wid, sid)
         if detail["archived"]:
             raise RequestError(409, "archived", "请先恢复已归档的会话。")
+        providers = [option.config for option in options]
+        if request.reasoning_effort:
+            providers[index] = replace(
+                option.config, reasoning_effort=request.reasoning_effort
+            )
+        config = (
+            replace(workspace.config, providers=providers)
+            if workspace.config
+            else Config(providers)
+        )
+        effective_workspace = replace(workspace, config=config)
         secrets = self.secrets(wid)
         run = Run(
             wid,
             sid,
             uuid4().hex,
             mask_credentials(request.text, secrets),
-            request.model_id,
+            index,
         )
         if detail["run"] and self.current and self.current[0] == (wid, sid):
             run.history = history_items(
@@ -430,15 +521,13 @@ class DesktopService:
         else:
             run.history = detail["history"]
         run.saved = detail["saved"]
-        run.model_name = mask_credentials(
-            workspace.providers[request.model_id].name, secrets
-        )
+        run.model_name = mask_credentials(option.config.name, secrets)
         self.runs[run.id] = self.active = run
         self.requests[key] = parameters, run.id
         run.emit("run.started")
         run.emit("user.message", text=run.question)
         run.task = asyncio.create_task(
-            self.drive(run, workspace, request.text, request.use_original)
+            self.drive(run, effective_workspace, request.text, request.use_original)
         )
         return {"run_id": run.id}
 

@@ -1,6 +1,7 @@
 const { contextBridge, ipcRenderer } = require('electron')
 
 const operations = ['bootstrap', 'pickWorkspace', 'reloadWorkspace', 'removeWorkspace', 'openWorkspaceFolder',
+  'listModelProviders', 'addModelProvider', 'updateModelProvider', 'removeModelProvider', 'setDefaultModel', 'getWorkspace',
   'pickWorkspaceDirectory', 'replaceWorkspaceDirectory', 'listSessions', 'createSession',
   'getSession', 'renameSession', 'setSessionArchived', 'deleteSession', 'startRun', 'getRun',
   'subscribe', 'unsubscribe', 'approve', 'stop', 'runtime']

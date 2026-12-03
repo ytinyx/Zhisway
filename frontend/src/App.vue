@@ -7,7 +7,8 @@ import ApprovalCard from './ApprovalCard.vue'
 import ToolReceipt from './ToolReceipt.vue'
 import PaneResizeHandle from './PaneResizeHandle.vue'
 import WorkspaceSidebar from './WorkspaceSidebar.vue'
-import ArchiveSettings from './ArchiveSettings.vue'
+import DesktopSettings from './DesktopSettings.vue'
+import ComposerModelPicker from './ComposerModelPicker.vue'
 import { useWorkspacePresentation } from './workspacePresentation'
 import { usePaneSize } from './paneSizePreference'
 import { resolvePaneWidths } from './paneWidths'
@@ -20,8 +21,8 @@ import wordmark from '../../docs/superpowers/sprint-15-桌面版基础/品牌素
 
 const {
   workspaces, rows, wid, sid, detail, run, activity, submittingApproval, active, ready, connecting, reconnecting,
-  error, submitBusy, archiveUnsaved, workspace, draft, model, viewKey, runningHere,
-  runningElsewhere, bootstrap, pick, reload, send, openSession, removeWorkspace, replaceWorkspaceDirectory, changeSession, approve, stop, retryDraft,
+  error, submitBusy, archiveUnsaved, workspace, draft, model, reasoning, viewKey, runningHere,
+  runningElsewhere, bootstrap, pick, reload, refreshModels, send, openSession, removeWorkspace, replaceWorkspaceDirectory, changeSession, approve, stop, retryDraft,
 } = useDesktop()
 const md = new MarkdownIt({ html: false, linkify: false, typographer: false })
 md.disable(['image', 'link', 'autolink'])
@@ -35,6 +36,7 @@ const input = ref<HTMLTextAreaElement>()
 const sidebarButton = ref<HTMLButtonElement>()
 const settingsTrigger = ref<HTMLButtonElement>()
 const settingsOpen = ref(false)
+let settingsOpener: HTMLButtonElement | undefined
 const follow = ref(true)
 const reviewId = ref('')
 const reviewTab = ref<'request' | 'changes' | null>(null)
@@ -270,11 +272,16 @@ watch(items, async () => {
 })
 function focusDraft(text: string) { draft.value = text; input.value?.focus() }
 function busyLink() { if (active.value) void select(active.value.workspace_id, active.value.session_id) }
+function openSettings(trigger?: HTMLButtonElement) {
+  settingsOpener = trigger ?? settingsTrigger.value
+  settingsOpen.value = true
+}
 async function closeSettings() {
   settingsOpen.value = false
   await nextTick()
-  const trigger = settingsTrigger.value?.disabled ? sidebarButton.value : settingsTrigger.value ?? sidebarButton.value
+  const trigger = settingsOpener?.isConnected && !settingsOpener.disabled ? settingsOpener : sidebarButton.value
   trigger?.focus()
+  settingsOpener = undefined
 }
 async function toggleSidebar() {
   sidebar.value = !sidebar.value
@@ -316,7 +323,7 @@ onBeforeUnmount(() => {
                           @expand="expandedWorkspace = $event" @pick="pickWorkspace" @select="select"
                           @toggle-pin="workspacePresentation.togglePin" />
         <button ref="settingsTrigger" type="button" class="sidebar-settings-button" aria-haspopup="dialog"
-                :aria-expanded="settingsOpen" :disabled="!ready" @click="settingsOpen = true">
+                :aria-expanded="settingsOpen" :disabled="!ready" @click="openSettings()">
           <Icon name="settings" />设置
         </button>
         <PaneResizeHandle class="sidebar-divider" label="调整工作区侧栏宽度" orientation="vertical"
@@ -393,10 +400,8 @@ onBeforeUnmount(() => {
               <div class="composer-bottom">
                 <span class="permission"><Icon name="shield" />默认权限</span>
                 <span v-if="archiveUnsaved && (run?.saved === false || detail?.saved === false)" class="unsaved">仅本次窗口，尚未保存</span>
-                <select v-model="model" aria-label="选择模型" :disabled="runningHere || !workspace.models.length">
-                  <option :value="-1" disabled>{{ workspace.models.length ? '选择模型' : '无可用模型' }}</option>
-                  <option v-for="option in workspace.models" :key="option.id" :value="option.id">{{ option.name }}</option>
-                </select>
+                <ComposerModelPicker v-model:model="model" v-model:reasoning="reasoning" :models="workspace.models"
+                                     :disabled="runningHere || !ready" @configure="openSettings" />
                 <button class="send" type="submit" :aria-label="runningHere ? '停止本轮' : '发送消息'" :title="runningHere ? '停止本轮' : '发送消息'"
                         :disabled="runningHere ? run?.status === 'stopping' : !draft.trim() || model < 0 || submitBusy || runningElsewhere || !ready"><Icon :name="runningHere ? 'stop' : 'send'" /></button>
               </div>
@@ -415,7 +420,7 @@ onBeforeUnmount(() => {
                   @return-approval="returnApproval" @always="activeApproval && decide(activeApproval.id, 'always')"
                   @resize="applyReviewWidth" @save-width="saveReviewWidth" @reset-width="restoreReviewWidth" />
     </div>
-    <ArchiveSettings v-if="settingsOpen" :ready="ready" :workspaces="presentedWorkspaces"
-                     :change-session="changeSession" @close="closeSettings" />
+    <DesktopSettings v-if="settingsOpen" :ready="ready" :workspaces="presentedWorkspaces"
+                     :change-session="changeSession" @close="closeSettings" @models-changed="refreshModels" />
   </div>
 </template>

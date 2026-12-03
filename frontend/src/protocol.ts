@@ -6,8 +6,50 @@ export interface Workspace {
   operation_path: string
   config_error: string
   mode: string
-  models: { id: number; name: string; model: string }[]
+  models: WorkspaceModel[]
+  default_model_id: number | null
 }
+
+export interface WorkspaceModel {
+  id: number
+  key: string
+  name: string
+  model: string
+  provider: string
+  reasoning: boolean
+}
+
+export interface CatalogModel {
+  model: string
+  name: string
+  context_window: number
+  context_window_override?: number
+  reasoning: boolean
+}
+
+export interface DesktopModelProvider {
+  id: string
+  name: string
+  protocol: 'openai' | 'anthropic'
+  base_url: string | null
+  has_api_key: boolean
+  models: CatalogModel[]
+}
+
+export interface ModelProviderInput {
+  name: string
+  protocol: DesktopModelProvider['protocol']
+  base_url: string | null
+  api_key?: string
+  models: { model: string; name?: string; context_window?: number; reasoning?: boolean }[]
+}
+
+export interface ModelProviderCatalog {
+  providers: DesktopModelProvider[]
+  default_model: { provider_id: string; model: string } | null
+}
+
+export type ReasoningEffort = 'low' | 'medium' | 'high'
 
 export interface SessionRow {
   session_id: string
@@ -130,6 +172,8 @@ export type Decision = 'allow' | 'deny' | 'always'
 export interface SendRequest {
   request_id: string
   model_id: number
+  model_key?: string
+  reasoning_effort?: ReasoningEffort
   text: string
   use_original?: boolean
   discard_unsaved?: boolean
@@ -147,6 +191,12 @@ export interface Delivery {
 type Runtime = { id: string; active: Active | null; unsaved: boolean }
 interface Bridge {
   bootstrap(): Response<{ workspaces: Workspace[]; runtime: Runtime }>
+  listModelProviders(): Response<ModelProviderCatalog>
+  addModelProvider(input: ModelProviderInput): Response<ModelProviderCatalog>
+  updateModelProvider(id: string, input: ModelProviderInput): Response<ModelProviderCatalog>
+  removeModelProvider(id: string): Response<ModelProviderCatalog>
+  setDefaultModel(providerId: string, model: string): Response<ModelProviderCatalog>
+  getWorkspace(wid: string): Response<Workspace>
   pickWorkspace(): Response<Workspace | null>
   pickWorkspaceDirectory(wid: string): Response<WorkspaceDirectoryChoice | null>
   replaceWorkspaceDirectory(wid: string, token: string): Response<Workspace>

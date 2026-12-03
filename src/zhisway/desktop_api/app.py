@@ -2,6 +2,7 @@ import asyncio
 import json
 import secrets
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
@@ -17,6 +18,7 @@ from pydantic import (
 )
 
 from ..session.presentation import validate_title
+from .model_providers import CatalogError, DefaultModel, ModelProviders, ProviderInput
 from .service import DesktopService, RequestError
 
 
@@ -35,6 +37,8 @@ class KeyedRequest(BaseModel):
 class StartRequest(KeyedRequest):
     text: str = Field(min_length=1, max_length=500_000)
     model_id: int = Field(ge=0)
+    model_key: str | None = Field(default=None, min_length=1, max_length=768)
+    reasoning_effort: Literal["low", "medium", "high"] | None = None
     use_original: bool = False
     discard_unsaved: bool = False
 
@@ -65,10 +69,11 @@ class ArchiveSessionRequest(BaseModel):
     archived: StrictBool
 
 
-def create_app(token: str) -> FastAPI:
+def create_app(token: str, *, profile_dir: Path | None = None) -> FastAPI:
     if not token:
         raise ValueError("需要本机服务凭据")
-    service = DesktopService()
+    catalog = ModelProviders(profile_dir)
+    service = DesktopService(catalog=catalog)
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -91,7 +96,8 @@ def create_app(token: str) -> FastAPI:
     )
 
     @app.exception_handler(RequestError)
-    async def request_error(_request, error: RequestError):
+    @app.exception_handler(CatalogError)
+    async def request_error(_request, error: RequestError | CatalogError):
         return JSONResponse(
             {"code": error.code, "message": error.message}, error.status
         )
@@ -103,6 +109,7 @@ def create_app(token: str) -> FastAPI:
     workspace = "/v1/workspaces/{wid}"
     session = workspace + "/sessions/{sid}"
     run = session + "/runs/{rid}"
+    providers = "/v1/model-providers"
 
     @app.get("/v1/health")
     async def health():
@@ -112,6 +119,26 @@ def create_app(token: str) -> FastAPI:
     async def runtime():
         return service.runtime()
 
+    @app.get(providers)
+    async def model_providers():
+        return catalog.info()
+
+    @app.post(providers)
+    async def add_provider(body: ProviderInput):
+        return catalog.put(body)
+
+    @app.put(providers + "/default")
+    async def default_model(body: DefaultModel):
+        return catalog.set_default(body)
+
+    @app.patch(providers + "/{provider_id}")
+    async def update_provider(provider_id: str, body: ProviderInput):
+        return catalog.put(body, provider_id)
+
+    @app.delete(providers + "/{provider_id}")
+    async def remove_provider(provider_id: str):
+        return catalog.delete(provider_id)
+
     @app.post("/v1/workspaces")
     async def register(body: RegisterWorkspaceRequest):
         return await service.register(body.path, expected_root=body.expected_root)
@@ -119,6 +146,10 @@ def create_app(token: str) -> FastAPI:
     @app.post("/v1/workspaces/preview")
     async def preview_workspace(body: WorkspaceRequest):
         return await service.preview_workspace(body.path)
+
+    @app.get(workspace)
+    async def read_workspace(wid: str):
+        return service.workspace_info(wid)
 
     @app.get(workspace + "/sessions")
     async def sessions(wid: str, archived: bool = False):

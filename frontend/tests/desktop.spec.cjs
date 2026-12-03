@@ -66,6 +66,11 @@ async function send(page, text) {
   await page.getByRole('textbox', { name: '输入消息' }).press('Enter')
 }
 
+async function openModelChooser(page) {
+  await button(page, '模型设置').click()
+  return page.getByRole('combobox', { name: '选择模型', exact: true })
+}
+
 async function dragSeparator(page, separator, dx, dy) {
   const bounds = await separator.boundingBox()
   assert.ok(bounds, 'the separator is visible before dragging')
@@ -100,6 +105,109 @@ async function state(page) {
   })
 }
 
+test('Windows Electron configures and uses custom model providers', {
+  timeout: 65000, skip: process.platform !== 'win32',
+}, async () => {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'zhisway-provider-'))
+  const profile = path.join(temp, 'profile')
+  const desktopWorkspace = path.join(temp, '桌面模型项目')
+  const yamlWorkspace = path.join(temp, '配置文件项目')
+  const providerName = '自定义测试供应商'
+  const apiKey = 'desktop-model-fixture-key'
+  const screenshots = process.env.ZHISWAY_DESKTOP_SCREENSHOTS
+  const fixture = await modelFixture()
+  let app, page
+  try {
+    await fixtureWorkspace(desktopWorkspace, fixture.port, 0)
+    await fixtureWorkspace(yamlWorkspace, fixture.port)
+    ;({ app, page } = await pilot(profile))
+    await button(page, '设置').click()
+    let settings = page.getByRole('dialog', { name: '设置', exact: true })
+    await settings.waitFor()
+    assert.equal(await button(settings, '模型').count(), 1, 'settings exposes model provider management')
+    await button(settings, '添加供应商').click()
+    await settings.getByLabel('供应商名称', { exact: true }).fill(providerName)
+    await settings.getByRole('combobox', { name: '协议', exact: true }).selectOption('openai')
+    await settings.getByLabel('接口地址', { exact: true }).fill('http://127.0.0.1:' + fixture.port + '/v1')
+    await settings.getByLabel('API 密钥', { exact: true }).fill(apiKey)
+    const identifiers = settings.getByLabel('模型 ID', { exact: true })
+    await identifiers.nth(0).fill('desktop-light')
+    await button(settings, '添加模型').click()
+    await identifiers.nth(1).fill('desktop-deep')
+    await settings.getByRole('checkbox', { name: '支持推理等级（reasoning_effort）', exact: true }).nth(1).check()
+    await button(settings, '保存').click()
+    await wait(settings, '已添加供应商。')
+    await wait(settings, '密钥已保存')
+    const providerCatalog = await page.evaluate(() => window.zhisway.listModelProviders())
+    assert.equal(providerCatalog.ok, true)
+    assert.equal(JSON.stringify(providerCatalog).includes(apiKey), false, 'renderer does not receive saved keys')
+
+    await settings.getByRole('combobox', { name: '供应商', exact: true }).selectOption({ label: providerName })
+    await settings.getByRole('combobox', { name: '模型', exact: true }).selectOption({ label: 'desktop-deep' })
+    await button(settings, '设为默认').click()
+    await wait(settings, '已更新默认模型。')
+    if (screenshots) await page.screenshot({ path: path.join(screenshots, '模型供应商设置.png') })
+
+    const closed = app.waitForEvent('close')
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close())
+    await closed
+    ;({ app, page } = await pilot(profile))
+    await button(page, '设置').click()
+    settings = page.getByRole('dialog', { name: '设置', exact: true })
+    await wait(settings, providerName + ' · desktop-deep')
+    const edit = button(settings, '编辑 ' + providerName)
+    await edit.click()
+    assert.equal(await settings.getByLabel('API 密钥', { exact: true }).inputValue(), '')
+    assert.deepEqual(await settings.getByLabel('模型 ID', { exact: true }).evaluateAll(inputs => inputs.map(input => input.value)),
+      ['desktop-light', 'desktop-deep'])
+    await settings.getByLabel('供应商名称', { exact: true }).fill('改名后' + providerName)
+    await button(settings, '保存').click()
+    await wait(settings, '已更新供应商。')
+    await button(settings, '关闭设置').click()
+
+    await pick(app, page, desktopWorkspace)
+    await assert.rejects(fs.stat(path.join(desktopWorkspace, '.zhisway', 'config.yaml')), { code: 'ENOENT' })
+    const desktopModels = await openModelChooser(page)
+    assert.match(await desktopModels.evaluate(select => select.selectedOptions[0].textContent), /desktop-deep/)
+    await page.getByRole('combobox', { name: '推理等级', exact: true }).selectOption('high')
+    if (screenshots) await page.screenshot({ path: path.join(screenshots, '聊天模型设置.png') })
+    await button(page, '模型设置').click()
+    await send(page, '验证新工作区的默认模型')
+    await page.locator('.assistant').getByText('收到。 可以继续。', { exact: true }).waitFor()
+    await button(page, '发送消息').waitFor()
+    assert.equal(fixture.requests.at(-1).model, 'desktop-deep')
+    assert.equal(fixture.requests.at(-1).reasoning_effort, 'high')
+    assert.equal(fixture.authorization.at(-1), 'Bearer ' + apiKey)
+
+    await pick(app, page, yamlWorkspace)
+    const configured = await openModelChooser(page)
+    const yamlOption = await configured.getByRole('option', { name: /青禾模型/ }).getAttribute('value')
+    await configured.selectOption(yamlOption)
+    assert.equal(await page.getByRole('combobox', { name: '推理等级', exact: true }).count(), 0)
+    await button(page, '模型设置').click()
+    await send(page, '验证项目配置的模型仍能使用')
+    await page.locator('.assistant').getByText('收到。 可以继续。', { exact: true }).waitFor()
+    await button(page, '发送消息').waitFor()
+    assert.equal(fixture.requests.at(-1).model, 'fixture-0')
+    assert.equal(fixture.authorization.at(-1), 'Bearer fixture-token-secret')
+
+    await button(page, '设置').click()
+    const remove = button(settings, '删除 改名后' + providerName)
+    await remove.click()
+    await wait(settings, '删除「改名后' + providerName + '」？')
+    await button(settings, '取消').click()
+    assert.equal(await remove.count(), 1)
+    await remove.click()
+    await button(settings, '删除供应商').click()
+    await wait(settings, '已删除供应商。')
+    assert.equal(await remove.count(), 0)
+  } finally {
+    if (app) await app.evaluate(({ app }) => app.exit(0)).catch(() => {})
+    fixture.close()
+    await fs.rm(temp, { recursive: true, force: true, maxRetries: 4, retryDelay: 250 })
+  }
+})
+
 test('Windows Electron selects, streams, audits, approves, stops, and resumes the same JSONL', {
   timeout: 110000, skip: process.platform !== 'win32',
 }, async () => {
@@ -126,7 +234,8 @@ test('Windows Electron selects, streams, audits, approves, stops, and resumes th
 
     const typed = page.getByRole('textbox', { name: '输入消息' })
     await button(page, '读一份文件').click()
-    await page.getByRole('combobox', { name: '选择模型' }).selectOption('1')
+    await (await openModelChooser(page)).selectOption('1')
+    await button(page, '模型设置').click()
     await typed.dispatchEvent('keydown', { key: 'Enter', isComposing: true, keyCode: 229 })
     await typed.press('Shift+Enter')
     assert.match(await typed.inputValue(), /\n/)
@@ -148,7 +257,8 @@ test('Windows Electron selects, streams, audits, approves, stops, and resumes th
     await fixtureWorkspace(missingConfig, model.port)
     await button(page, '重新读取').click()
     await button(page, '重新读取').waitFor({ state: 'hidden' })
-    assert.equal(await page.getByRole('combobox', { name: '选择模型' }).inputValue(), '0')
+    assert.equal(await (await openModelChooser(page)).inputValue(), '0')
+    await button(page, '模型设置').click()
     await send(page, 'B 会话验证')
     await page.locator('.assistant').getByText('收到。 可以继续。', { exact: true }).waitFor()
     const projectToggle = async directory => {
@@ -1203,6 +1313,7 @@ test('Windows Electron manages saved conversations from hover-only sidebar actio
     await menu.getByRole('menuitem', { name: '归档', exact: true }).click()
     await conversation(otherTitle).waitFor({ state: 'hidden' })
     await settings.click()
+    await button(archived, '已归档会话').click()
     await secondRestore.waitFor()
     const remove = button(secondGroup, `移除会话：${otherTitle}`)
     assert.equal(await remove.count(), 1, 'an archived conversation has a separate removal action')

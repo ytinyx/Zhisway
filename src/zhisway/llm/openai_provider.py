@@ -91,6 +91,7 @@ class OpenAIProvider:
     ) -> None:
         self.name = cfg.name
         self.model = cfg.model
+        self._reasoning_effort = cfg.reasoning_effort
         self._call_log = call_log
         endpoint = cfg.base_url or "https://api.openai.com/v1"
         self._is_deepseek = urlsplit(endpoint).hostname == "api.deepseek.com"
@@ -129,6 +130,8 @@ class OpenAIProvider:
             }
             if request.max_output_tokens is not None:
                 params["max_tokens"] = request.max_output_tokens
+            if self._reasoning_effort is not None and not self._is_deepseek:
+                params["reasoning_effort"] = self._reasoning_effort
             if request.tools:
                 params["tools"] = _to_openai_tools(request.tools)
                 if self._is_deepseek:

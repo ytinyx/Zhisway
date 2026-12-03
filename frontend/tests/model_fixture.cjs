@@ -3,11 +3,13 @@ const { once } = require('node:events')
 
 async function modelFixture() {
   const requests = []
+  const authorization = []
   const server = createServer(async (req, res) => {
     let source = ''
     for await (const chunk of req) source += chunk
     const body = JSON.parse(source)
     requests.push(body)
+    authorization.push(req.headers.authorization)
     const messages = body.messages
     const userIndex = messages.findLastIndex(message => message.role === 'user')
     const question = messages[userIndex]?.content ?? ''
@@ -91,7 +93,7 @@ async function modelFixture() {
   })
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
-  return { requests, port: server.address().port, close: () => server.close() }
+  return { requests, authorization, port: server.address().port, close: () => server.close() }
 }
 
 module.exports = { modelFixture }

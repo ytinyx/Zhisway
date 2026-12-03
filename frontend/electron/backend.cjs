@@ -6,9 +6,10 @@ const readline = require('node:readline')
 const { setTimeout: delay } = require('node:timers/promises')
 
 class LocalBackend {
-  constructor(root, onExit) {
+  constructor(root, onExit, profileDirectory) {
     this.root = root
     this.onExit = onExit
+    this.profileDirectory = profileDirectory
   }
 
   async start() {
@@ -27,6 +28,7 @@ class LocalBackend {
     const token = randomBytes(32).toString('base64url')
     const child = spawn(python, ['-u', path.join(this.root, 'backend', 'serve.py')], {
       cwd: this.root, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
+      env: { ...process.env, ZHISWAY_DESKTOP_PROFILE_DIR: this.profileDirectory },
     })
     this.child = child
     child.stdin.on('error', () => {})

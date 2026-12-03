@@ -260,10 +260,8 @@ pre { margin: 0; }
 .composer textarea { display: block; width: 100%; min-height: 24px; max-height: min(145px, 26dvh); resize: none; field-sizing: content; border: none; outline: none; background: transparent; padding: 2px 3px; margin-bottom: 5px; font-size: 14px; }
 .composer textarea::placeholder { color: #a2a4a9; }
 .composer-bottom { min-height: 30px; display: flex; align-items: center; gap: 10px; }
-.permission, .composer select { font-size: 12px; color: #c3c6cb; }
-.permission { display: flex; gap: 6px; align-items: center; }
+.permission { display: flex; gap: 6px; align-items: center; font-size: 12px; color: #c3c6cb; }
 .permission svg { color: #a8adb7; }
-.composer select { margin-left: auto; max-width: 45%; background: #282b31; min-height: 28px; }
 .send { border: 0; border-radius: 50%; background: #f1f1f1; color: #282829; width: 31px; height: 31px; display: grid; place-items: center; flex: 0 0 31px; }
 .send:not(:disabled):hover { background: white; }
 .send:disabled { background: #49494b; color: #aaa; opacity: 1; }
@@ -350,7 +348,6 @@ pre { margin: 0; }
 .verdict .primary { color: #18243b; background: #bed0f5; border-color: #bed0f5; font-weight: 650; }
 .verdict .primary:not(:disabled):hover { background: #dbe6ff; }
 .approval-card + .composer { border-radius: 10px; background: rgb(38 40 44 / .94); color: #e2e5eb; }
-.approval-card + .composer select { background: #26282c; }
 .change-split, .selected-diff { display: flex; flex: 1; flex-direction: column; min-height: 0; }
 .change-viewport { display: flex; flex: none; flex-direction: column; min-height: 0; overflow: hidden; }
 .change-list { display: flex; flex: 1; flex-direction: column; min-height: 0; background: #1d2027; }

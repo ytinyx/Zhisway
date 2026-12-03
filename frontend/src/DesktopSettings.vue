@@ -1,12 +1,15 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import Icon from './Icon.vue'
+import ModelProviderSettings from './ModelProviderSettings.vue'
 import SessionManagementDialog from './SessionManagementDialog.vue'
 import type { ChangeSession, SessionRow } from './protocol'
 import type { PresentedWorkspace } from './workspacePresentation'
 
 const props = defineProps<{ ready: boolean; workspaces: PresentedWorkspace[]; changeSession: ChangeSession }>()
-const emit = defineEmits<{ close: [] }>()
+const emit = defineEmits<{ close: []; 'models-changed': [] }>()
+const section = ref<'models' | 'archived'>('models')
+const savingModels = ref(false)
 const dialog = ref<HTMLDialogElement>()
 const heading = ref<HTMLHeadingElement>()
 const status = ref<HTMLElement>()
@@ -23,6 +26,7 @@ let loadRevision = 0
 let removalTrigger: HTMLButtonElement | null = null
 
 const search = computed(() => query.value.trim().toLowerCase())
+const busy = computed(() => savingModels.value || !!restoring.value || !!removal.value)
 const hasArchives = computed(() => Object.values(archives.value).some(rows => rows.length > 0))
 const groups = computed(() => props.workspaces.flatMap(workspace => {
   const rows = archives.value[workspace.id] ?? []
@@ -106,9 +110,16 @@ async function closeRemoval() {
 }
 
 function close() {
-  if (restoring.value || removal.value) return
+  if (busy.value) return
   dialog.value?.close()
   emit('close')
+}
+
+async function chooseSection(value: typeof section.value) {
+  if (busy.value) return
+  section.value = value
+  await nextTick()
+  heading.value?.focus()
 }
 
 function clearSearchOnEscape(event: KeyboardEvent) {
@@ -117,8 +128,8 @@ function clearSearchOnEscape(event: KeyboardEvent) {
   query.value = ''
 }
 
-watch([() => props.ready, () => props.workspaces.map(item => item.id).join(',')], ([ready]) => {
-  if (ready) void loadArchived()
+watch([() => props.ready, () => props.workspaces.map(item => item.id).join(','), section], ([ready, , current]) => {
+  if (ready && current === 'archived') void loadArchived()
   else {
     ++loadRevision
     loading.value = false
@@ -131,26 +142,35 @@ onMounted(() => {
 </script>
 
 <template>
-  <dialog ref="dialog" class="archive-settings" aria-labelledby="archive-settings-label"
+  <dialog ref="dialog" class="desktop-settings" aria-labelledby="settings-label"
           @cancel.prevent="close" @keydown.stop>
     <aside class="settings-rail">
-      <p id="archive-settings-label">设置</p>
+      <p id="settings-label">设置</p>
       <nav aria-label="设置分类">
-        <button type="button" aria-current="page" class="archive-category" @click="heading?.focus()">
+        <button type="button" :aria-current="section === 'models' ? 'page' : undefined" class="settings-category"
+                :disabled="busy" @click="chooseSection('models')">
+          <Icon name="database" />模型
+        </button>
+        <button type="button" :aria-current="section === 'archived' ? 'page' : undefined" class="settings-category"
+                :disabled="busy" @click="chooseSection('archived')">
           <Icon name="archive" />已归档会话
         </button>
       </nav>
     </aside>
-    <section class="settings-content" aria-labelledby="archive-page-title">
+    <section class="settings-content" aria-labelledby="settings-page-title">
       <header class="settings-header">
         <div>
-          <h1 id="archive-page-title" ref="heading" tabindex="-1">已归档会话</h1>
-          <p>恢复后，会话将回到所属工作区。</p>
+          <h1 id="settings-page-title" ref="heading" tabindex="-1">{{ section === 'models' ? '模型' : '已归档会话' }}</h1>
+          <p v-if="section === 'models'">管理模型供应商，并选择默认用于聊天的模型。</p>
+          <p v-else>恢复后，会话将回到所属工作区。</p>
         </div>
         <button type="button" class="icon-button" aria-label="关闭设置" title="关闭设置"
-                :disabled="!!restoring" @click="close"><Icon name="close" /></button>
+                :disabled="busy" @click="close"><Icon name="close" /></button>
       </header>
-      <div class="settings-body" :aria-busy="loading">
+      <div v-if="section === 'models'" class="settings-body">
+        <ModelProviderSettings :ready="ready" @busy-change="savingModels = $event" @changed="emit('models-changed')" />
+      </div>
+      <div v-else class="settings-body" :aria-busy="loading">
         <p ref="status" class="archive-note" role="status" tabindex="-1">{{ loading ? '正在读取已归档会话…' : notice }}</p>
         <p v-if="!ready" class="archive-note archive-error" role="alert">本机服务连接已中断，关闭设置后可重新连接。</p>
         <div v-else-if="failed && !loading" class="archive-failure">
@@ -191,19 +211,21 @@ onMounted(() => {
 </template>
 
 <style scoped>
-.archive-settings {
+.desktop-settings {
   width: min(810px, calc(100vw - 44px)); height: min(590px, calc(100dvh - 44px)); max-width: none; max-height: none;
   padding: 0; overflow: hidden; border: 1px solid #383a3e; border-radius: 18px; background: #252628;
   color: #edf0f5; box-shadow: 0 22px 65px #0009;
 }
-.archive-settings::backdrop { background: #0009; }
-.archive-settings[open] { display: grid; grid-template-columns: 170px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+.desktop-settings::backdrop { background: #0009; }
+.desktop-settings[open] { display: grid; grid-template-columns: 170px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
 .settings-rail { padding: 20px 12px; background: #202123; border-right: 1px solid #37383c; }
 .settings-rail p { margin: 0 10px 18px; font-size: 16px; font-weight: 600; }
-.archive-category {
+.settings-rail nav { display: flex; flex-direction: column; gap: 4px; }
+.settings-category {
   display: flex; align-items: center; gap: 9px; width: 100%; padding: 9px 10px; border: 0; border-radius: 8px;
-  background: #37393e; text-align: left; font-size: 13px; white-space: nowrap;
+  background: transparent; text-align: left; font-size: 13px; white-space: nowrap;
 }
+.settings-category[aria-current], .settings-category:not(:disabled):hover { background: #37393e; }
 .settings-content { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
 .settings-header { display: flex; justify-content: space-between; align-items: start; gap: 12px; padding: 20px 24px 14px; }
 .settings-header h1 { margin: 0; font-size: 22px; font-weight: 600; }
@@ -231,11 +253,12 @@ onMounted(() => {
 .archive-action { flex: none; min-height: 30px; padding: 4px 9px; border: 1px solid #494c53; background: #303237; font-size: 12px; white-space: nowrap; }
 .archive-remove { border-color: transparent; background: transparent; color: #ffb6b2; }
 @media (max-width: 600px) {
-  .archive-settings { width: calc(100vw - 20px); height: min(590px, calc(100dvh - 20px)); border-radius: 12px; }
-  .archive-settings[open] { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .desktop-settings { width: calc(100vw - 20px); height: min(590px, calc(100dvh - 20px)); border-radius: 12px; }
+  .desktop-settings[open] { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
   .settings-rail { display: flex; align-items: center; gap: 12px; padding: 8px 14px; border-right: 0; border-bottom: 1px solid #37383c; }
   .settings-rail p { margin: 0; }
-  .archive-category { padding: 7px 10px; }
+  .settings-rail nav { flex-direction: row; }
+  .settings-category { padding: 7px 10px; }
   .settings-header { padding: 16px 14px 12px; }
   .settings-body { padding: 0 14px 16px; }
 }

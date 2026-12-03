@@ -1,5 +1,5 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { applyEvent, newestSnapshot, type Active, type ChangeSession, type Decision, type Delivery, type RemoveWorkspace, type Run, type SendRequest,
+import { applyEvent, newestSnapshot, type Active, type ChangeSession, type Decision, type Delivery, type ReasoningEffort, type RemoveWorkspace, type Run, type SendRequest,
   type SessionDetail, type SessionRow, type Workspace } from './protocol'
 
 const bridge = window.zhisway
@@ -22,7 +22,8 @@ export function useDesktop() {
   const error = ref('')
   const submitBusy = ref(false)
   const archiveUnsaved = ref(false)
-  const modelFor = ref<Record<string, number>>({})
+  const modelFor = ref<Record<string, string>>({})
+  const reasoningFor = ref<Record<string, ReasoningEffort>>({})
   const drafts = ref<Record<string, string>>({})
   const viewRevision = ref(0)
   const keyFor = new Map<string, string>()
@@ -34,6 +35,7 @@ export function useDesktop() {
   let removeListener: (() => void) | undefined
   let instance = ''
   let retryText = ''
+  let modelRefreshRevision = 0
   let runtimePoll: ReturnType<typeof setInterval> | undefined
   const workspace = computed(() => workspaces.value.find(item => item.id === wid.value))
   const viewKey = computed(() => wid.value + '/' + (sid.value || 'new'))
@@ -42,8 +44,29 @@ export function useDesktop() {
     set: text => { drafts.value[viewKey.value] = text },
   })
   const model = computed({
-    get: () => modelFor.value[wid.value] ?? (workspace.value?.models.length === 1 ? workspace.value.models[0].id : -1),
-    set: id => { modelFor.value[wid.value] = id },
+    get: () => {
+      const env = workspace.value
+      if (!env) return -1
+      const selected = env.models.find(item => item.key === modelFor.value[wid.value])
+      const archived = env.models.filter(item => item.model === detail.value?.model)
+      return selected?.id ?? (archived.length === 1 ? archived[0].id : undefined)
+        ?? env.default_model_id ?? (env.models.length === 1 ? env.models[0].id : -1)
+    },
+    set: id => {
+      const selected = workspace.value?.models.find(item => item.id === id)
+      if (selected) modelFor.value[wid.value] = selected.key
+      else delete modelFor.value[wid.value]
+    },
+  })
+  const selectedModel = computed(() => workspace.value?.models.find(item => item.id === model.value))
+  const reasoning = computed<ReasoningEffort | 'default'>({
+    get: () => selectedModel.value?.reasoning ? reasoningFor.value[selectedModel.value.key] ?? 'default' : 'default',
+    set: effort => {
+      const selected = selectedModel.value
+      if (!selected?.reasoning) return
+      if (effort === 'default') delete reasoningFor.value[selected.key]
+      else reasoningFor.value[selected.key] = effort
+    },
   })
   const runningHere = computed(() => !!run.value && run.value.status !== 'finished')
   const runningElsewhere = computed(() => !!active.value
@@ -126,8 +149,6 @@ export function useDesktop() {
       return
     }
     detail.value = response.value
-    const byArchive = workspace.value?.models.find(item => item.model === response.value.model)
-    if (byArchive && modelFor.value[id] === undefined) model.value = byArchive.id
     attach(response.value.run)
     if (response.value.run?.status === 'finished') await finished(response.value.run)
     if (!response.value.run && response.value.activity_run_id) {
@@ -224,19 +245,34 @@ export function useDesktop() {
   async function reload() {
     const response = await bridge.reloadWorkspace(wid.value)
     if (response.ok) {
-      const previous = workspace.value?.models.find(item => item.id === model.value)
-      const selected = response.value.models.find(item => item.model === previous?.model && item.name === previous?.name)
-      model.value = selected?.id ?? (response.value.models.length === 1 ? response.value.models[0].id : -1)
       workspaces.value = workspaces.value.map(item => item.id === response.value.id ? response.value : item)
       await readRows(response.value.id)
       error.value = ''
     } else error.value = response.message
   }
 
+  async function refreshModels() {
+    const revision = ++modelRefreshRevision
+    const results = await Promise.allSettled(workspaces.value.map(({ id }) => bridge.getWorkspace(id)))
+    if (modelRefreshRevision !== revision) return
+    const updated = new Map<string, Workspace>()
+    for (const result of results) {
+      if (result.status === 'fulfilled' && result.value.ok) updated.set(result.value.value.id, result.value.value)
+    }
+    workspaces.value = workspaces.value.map(item => {
+      const current = updated.get(item.id)
+      if (!current || current.path !== item.path) return item
+      const { models, default_model_id, config_error } = current
+      return { ...item, models, default_model_id, config_error }
+    })
+  }
+
   async function send(options: { use_original?: boolean; discard_unsaved?: boolean } = {}) {
     const env = workspace.value
+    const selected = selectedModel.value
+    const effort = reasoning.value === 'default' ? undefined : reasoning.value
     const text = draft.value
-    if (!env || !text.trim() || model.value < 0 || submitBusy.value || runningHere.value || runningElsewhere.value) return
+    if (!env || !selected || !text.trim() || submitBusy.value || runningHere.value || runningElsewhere.value) return
     const previousKey = viewKey.value
     const target = viewRevision.value
     submitBusy.value = true
@@ -253,9 +289,9 @@ export function useDesktop() {
       }
       const key = env.id + '/' + id
       let request = requestFor.get(key)
-      if (!request || request.text !== text || request.model_id !== model.value
+      if (!request || request.text !== text || request.model_key !== selected.key || request.reasoning_effort !== effort
           || !!request.use_original !== !!options.use_original || !!request.discard_unsaved !== !!options.discard_unsaved) {
-        request = { request_id: freshKey(), text, model_id: model.value, ...options }
+        request = { request_id: freshKey(), text, model_id: selected.id, model_key: selected.key, reasoning_effort: effort, ...options }
         requestFor.set(key, request)
       }
       const response = await bridge.startRun(env.id, id, request)
@@ -387,7 +423,7 @@ export function useDesktop() {
 
   return {
     workspaces, rows, wid, sid, detail, run, activity, submittingApproval, active, ready, connecting, reconnecting, error,
-    submitBusy, archiveUnsaved, workspace, draft, model, viewKey, runningHere, runningElsewhere,
-    bootstrap, pick, reload, send, openSession, removeWorkspace, replaceWorkspaceDirectory, changeSession, approve, stop, retryDraft,
+    submitBusy, archiveUnsaved, workspace, draft, model, reasoning, viewKey, runningHere, runningElsewhere,
+    bootstrap, pick, reload, refreshModels, send, openSession, removeWorkspace, replaceWorkspaceDirectory, changeSession, approve, stop, retryDraft,
   }
 }

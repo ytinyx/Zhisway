@@ -253,6 +253,15 @@ function handlers() {
     return selection ? register(selection.path) : { ok: false, message: '工作区未登记。' }
   }))
   handle('removeWorkspace', id => workspaceOperation(() => removeWorkspace(id)))
+  handle('listModelProviders', () => backend.request('/model-providers'))
+  handle('addModelProvider', input => workspaceOperation(() => backend.request('/model-providers', input)))
+  handle('updateModelProvider', (id, input) => workspaceOperation(() =>
+    backend.request('/model-providers/' + identifier(id), input, 'PATCH')))
+  handle('removeModelProvider', id => workspaceOperation(() =>
+    backend.request('/model-providers/' + identifier(id), undefined, 'DELETE')))
+  handle('setDefaultModel', (providerId, model) => workspaceOperation(() =>
+    backend.request('/model-providers/default', { provider_id: identifier(providerId), model }, 'PUT')))
+  handle('getWorkspace', id => backend.request(ws(id)))
   handle('pickWorkspaceDirectory', pickWorkspaceDirectory)
   handle('replaceWorkspaceDirectory', (id, token) => workspaceOperation(() => replaceWorkspaceDirectory(id, token)))
   handle('openWorkspaceFolder', async id => {
@@ -285,6 +294,7 @@ function handlers() {
     return backend.request(session(wid, sid) + '/runs', {
       request_id: identifier(data.request_id), model_id: data.model_id,
       text: data.text, use_original: data.use_original === true, discard_unsaved: data.discard_unsaved === true,
+      model_key: data.model_key, reasoning_effort: data.reasoning_effort,
     })
   }))
   handle('getRun', (wid, sid, rid) => backend.request(run(wid, sid, rid)))
@@ -379,7 +389,7 @@ if (!app.requestSingleInstanceLock()) {
       directoryChoice = null
       unsubscribe()
       publish({ backendLost: true })
-    })
+    }, app.getPath('userData'))
     handlers()
     await createWindow()
   }).catch(() => app.exit(1))

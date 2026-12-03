@@ -20,6 +20,7 @@ class ProviderConfig:
     base_url: str | None = None
     thinking: bool = False
     context_window: int = 0
+    reasoning_effort: Literal["low", "medium", "high"] | None = None
 
 
 def effective_context_window(provider: ProviderConfig) -> int:
