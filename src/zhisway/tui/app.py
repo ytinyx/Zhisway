@@ -326,7 +326,10 @@ class ZhiswayApp(App[None]):
         if event.option_list.id == "approval-options":
             choices = (Outcome.ALLOW_ONCE, Outcome.ALLOW_FOREVER, Outcome.DENY_ONCE)
             if self._approval is not None and not self._approval.respond.done():
-                self._approval.respond.set_result(choices[event.option_index])
+                if event.option_index != 1 or self._approval.allow_forever:
+                    self._approval.respond.set_result(choices[event.option_index])
+                else:
+                    return
                 self._hide_approval()
             return
         if self.state is SessionState.SELECTING:
@@ -617,6 +620,7 @@ class ZhiswayApp(App[None]):
         self.query_one("#approval").display = True
         self.query_one("#approval-detail", VerticalScroll).scroll_home(animate=False)
         options = self.query_one("#approval-options", ApprovalOptions)
+        options.get_option_at_index(1).disabled = not request.allow_forever
         options.highlighted = 0
         options.focus()
 

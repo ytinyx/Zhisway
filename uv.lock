@@ -1147,9 +1147,11 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "anthropic" },
+    { name = "jsonschema" },
     { name = "mcp" },
     { name = "openai" },
     { name = "pyyaml" },
+    { name = "referencing" },
     { name = "rich" },
     { name = "textual" },
 ]
@@ -1163,9 +1165,11 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "anthropic", specifier = ">=0.40" },
+    { name = "jsonschema", specifier = ">=4.18" },
     { name = "mcp", specifier = ">=1.26,<2" },
     { name = "openai", specifier = ">=1.50" },
     { name = "pyyaml", specifier = ">=6" },
+    { name = "referencing", specifier = ">=0.28.4" },
     { name = "rich", specifier = ">=13" },
     { name = "textual", specifier = ">=0.80" },
 ]

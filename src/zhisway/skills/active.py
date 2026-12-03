@@ -23,12 +23,14 @@ class ActiveSkills:
             if valid.get(name) != skill.version and name not in self.running:
                 del self.entries[name]
 
+    def current(self) -> tuple[Skill, ...]:
+        return tuple(self.entries[name][0] for name in self.running)
+
     @property
     def allowed(self) -> frozenset[str] | None:
         scopes = [
             {skill.tool_name(name) for name in skill.allowed_tools}
-            for key in self.running
-            for skill, _ in (self.entries[key],)
+            for skill in self.current()
             if skill.allowed_tools
         ]
         return frozenset(set.intersection(*scopes)) if scopes else None

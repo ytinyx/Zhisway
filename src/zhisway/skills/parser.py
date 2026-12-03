@@ -121,6 +121,8 @@ def _script_path(directory: Path, entry: str) -> Path:
 
 
 def _tools(folder: Path, skill_name: str) -> tuple[bytes, tuple[ToolSpec, ...]]:
+    from ..tool.skill_script import validate_schema
+
     manifest = folder / "tool.json"
     if not manifest.exists() and not manifest.is_symlink():
         return b"", ()
@@ -169,6 +171,7 @@ def _tools(folder: Path, skill_name: str) -> tuple[bytes, tuple[ToolSpec, ...]]:
         ):
             raise SkillError("专属工具入口需要参数数组")
         script = _script_path(folder, command[0])
+        validate_schema(schema)
         digest = hashlib.sha256(_read(script, MAX_SCRIPT)).hexdigest()
         qualified = f"skill__{skill_name}__{name}"
         tools.append(

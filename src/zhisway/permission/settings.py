@@ -88,6 +88,10 @@ def extract_target(
         value = values.get("query")
         if isinstance(value, str) and value.strip():
             return "", False, True
-    elif mcp_server is not None and call.name.startswith(f"mcp__{mcp_server}__"):
+    elif (
+        (mcp_server is not None and call.name.startswith(f"mcp__{mcp_server}__"))
+        or call.name.startswith("skill__")
+        or call.name == "install_skill"
+    ):
         return "", False, True
     return "", is_file, False

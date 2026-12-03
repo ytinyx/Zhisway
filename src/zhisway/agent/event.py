@@ -28,6 +28,7 @@ class ApprovalRequest:
     reason: str
     respond: Future[Outcome]
     details: str = ""
+    allow_forever: bool = True
 
 
 @dataclass

@@ -1,5 +1,6 @@
 import asyncio
 import json
+from collections.abc import Collection, Iterable
 from contextlib import suppress
 from dataclasses import dataclass, field
 from math import isfinite
@@ -82,6 +83,34 @@ class Registry:
 
     def names(self) -> frozenset[str]:
         return frozenset(self._tools)
+
+    def scoped(
+        self,
+        allowed: Collection[str] | None,
+        extra: Iterable[Tool] = (),
+        *,
+        active: Collection[str] = (),
+    ) -> "Registry":
+        from ..mcp.search import ToolSearch
+
+        view = Registry(file_state_cache=self._file_state_cache)
+        for name, tool in self._tools.items():
+            if isinstance(tool, ToolSearch):
+                continue
+            if allowed is None or name in allowed or name == "load_skill":
+                view.register(tool, deferred=name in self._deferred)
+        for tool in extra:
+            if tool.name() not in view._tools and (
+                allowed is None or tool.name() in allowed
+            ):
+                view.register(tool)
+        view._active = view._deferred.intersection(self._active | set(active))
+        if view._deferred and isinstance(self.get("tool_search"), ToolSearch):
+            view.register(ToolSearch(view))
+        return view
+
+    def active_names(self) -> frozenset[str]:
+        return frozenset(self._active)
 
     def definitions(self) -> list[ToolDefinition]:
         return [

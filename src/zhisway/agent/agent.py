@@ -41,6 +41,7 @@ from ..skills.service import SkillService
 from ..tool import Registry, Result, parse_arguments
 from ..tool.file_history import ACTIVE_HISTORY, FileHistory
 from ..tool.registry import execute_tool
+from ..tool.skill_script import SkillScript
 from .event import ApprovalRequest, Event, Phase, ToolEvent
 from .runtime import SessionRuntime
 from .turn import Turn
@@ -72,6 +73,7 @@ class Agent:
         skills: SkillService | None = None,
     ) -> None:
         self._provider = provider
+        self._base_registry = registry
         self._registry = registry
         self._secrets = secrets
         self._version = version
@@ -95,6 +97,7 @@ class Agent:
             aclosing(self._run(conv, question, mode, cancel, origin)) as events,
         ):
             if self._runtime and self._skills:
+                self._registry = self._base_registry
                 active = self._runtime.active_skills
                 active.begin_turn()
                 active.refresh(self._skills.versions())
@@ -156,6 +159,7 @@ class Agent:
 
         for iteration in range(1, MAX_ITERATIONS + 1):
             yield Event(iter=iteration)
+            self._refresh_tool_scope()
             definitions = self._definitions(mode)
             published = {definition.name for definition in definitions}
             standard = self._request_reminder(mode, iteration)
@@ -336,6 +340,8 @@ class Agent:
                                 mask_credentials(reason, self._secrets), is_error=True
                             )
                         elif decision is Decision.ASK:
+                            tool = self._registry.get(call.name)
+                            one_time = getattr(tool, "requires_confirmation", False)
                             respond = asyncio.get_running_loop().create_future()
                             yield Event(
                                 approval=ApprovalRequest(
@@ -344,6 +350,7 @@ class Agent:
                                     mask_credentials(reason, self._secrets),
                                     respond,
                                     self._approval_details(bound or call),
+                                    allow_forever=not one_time,
                                 )
                             )
                             try:
@@ -360,6 +367,7 @@ class Agent:
                                 )
                             elif (
                                 outcome is Outcome.ALLOW_FOREVER
+                                and not one_time
                                 and not await self._persist_allow(bound or call)
                             ):
                                 yield Event(notice="本次已允许，永久规则保存失败。")
@@ -440,6 +448,22 @@ class Agent:
 
         await turn.finish(NOTICE_MAX_ITER, "limit")
         yield Event(notice=NOTICE_MAX_ITER, done=True)
+
+    def _refresh_tool_scope(self) -> None:
+        if self._runtime is None or self._skills is None:
+            return
+        active = self._runtime.active_skills
+        if not active.running:
+            self._registry = self._base_registry
+            return
+        tools = (
+            SkillScript(skill, spec, self._skills.catalog.work_dir)
+            for skill in active.current()
+            for spec in skill.tools
+        )
+        self._registry = self._base_registry.scoped(
+            active.allowed, tools, active=self._registry.active_names()
+        )
 
     def _definitions(self, mode: Mode) -> list[ToolDefinition]:
         if mode is Mode.PLAN:
@@ -633,6 +657,9 @@ class Agent:
     def _check_permission(
         self, mode: Mode, call: ToolCall, *, published: set[str] | None = None
     ) -> tuple[Decision, str]:
+        tool = self._registry.get(call.name)
+        if tool is None and self._registry is not self._base_registry:
+            return Decision.DENY, "当前技能作用域内没有此工具"
         read_only = self._registry.is_read_only(call.name)
         if mode is Mode.PLAN and not read_only:
             return Decision.DENY, "计划模式仅能使用只读工具"
@@ -646,16 +673,25 @@ class Agent:
             and call.name not in published
         ):
             return Decision.DENY, "MCP 工具尚未加载，请先调用 tool_search"
-        if self._permission_engine is None:
+        engine = self._permission_engine
+        one_time = getattr(tool, "requires_confirmation", False)
+        if engine is None and not one_time:
             return Decision.ALLOW, ""
         if invalid := self._registry.argument_error(call.name, call.input):
             return Decision.DENY, invalid.content
-        return self._permission_engine.check(
-            mode,
-            call,
-            read_only,
-            mcp_server=registered_server(self._registry, call.name),
+        decision, reason = (
+            engine.check(
+                mode,
+                call,
+                read_only,
+                mcp_server=registered_server(self._registry, call.name),
+            )
+            if engine is not None
+            else (Decision.ALLOW, "")
         )
+        if one_time and decision is not Decision.DENY:
+            return Decision.ASK, "此调用只允许批准当前来源或脚本版本"
+        return decision, reason
 
     def _bind_call(self, call: ToolCall) -> ToolCall | None:
         if self._permission_engine is None:
@@ -664,6 +700,10 @@ class Agent:
 
     def _approval_details(self, call: ToolCall) -> str:
         values = _mask_arguments(parse_arguments(call.input), self._secrets)
+        tool = self._registry.get(call.name)
+        if isinstance(tool, SkillScript):
+            values["script"] = mask_credentials(str(tool.spec.script), self._secrets)
+            values["sha256"] = tool.spec.digest
         return json.dumps(values, ensure_ascii=False, indent=2)
 
     async def _persist_allow(self, call: ToolCall) -> bool:
