@@ -14,6 +14,8 @@ const shapes: Record<string, string> = {
   pin: 'm14 3 7 7-3 1-3 4v3l-4-4-5 5-1-1 5-5-4-4h3l4-3z',
   edit: 'm14 6 4 4M4 16 16 4a2 2 0 0 1 4 4L8 20H4z',
   'folder-open': 'M3 18V6h6l2 3h9v2M3 18h16l2-7H5z',
+  'workspace-folder': 'M3 8V6a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V8Z',
+  'workspace-folder-open': 'M3 18V6a1 1 0 0 1 1-1h5l2 2h8a1 1 0 0 1 1 1v3M3 19h15a1 1 0 0 0 .95-.68L22 11H6l-3 8Z',
 }
 </script>
 

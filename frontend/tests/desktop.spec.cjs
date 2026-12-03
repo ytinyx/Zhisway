@@ -682,12 +682,19 @@ test('Windows Electron previews sidebar entries and keeps workspace actions sepa
     await session.waitFor()
 
     const project = button(page, '侧栏样例')
-    const activeFolder = { color: 'rgb(120, 180, 245)', outline: 'M3 18V6h6l2 3h9v2M3 18h16l2-7H5z' }
-    const inactiveFolder = { color: 'rgb(161, 169, 181)', outline: 'M3 7h7l2 3h9v9H3z' }
-    const folderStyle = name => button(page, name).locator('svg').first().evaluate(svg => ({
-      color: getComputedStyle(svg).color,
-      outline: svg.querySelector('path').getAttribute('d'),
-    }))
+    const folderSize = { width: '16px', height: '16px', strokeWidth: '1.5px' }
+    const activeFolder = {
+      ...folderSize, color: 'rgb(120, 180, 245)',
+      outline: 'M3 18V6a1 1 0 0 1 1-1h5l2 2h8a1 1 0 0 1 1 1v3M3 19h15a1 1 0 0 0 .95-.68L22 11H6l-3 8Z',
+    }
+    const inactiveFolder = {
+      ...folderSize, color: 'rgb(182, 186, 195)',
+      outline: 'M3 8V6a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V8Z',
+    }
+    const folderStyle = name => button(page, name).locator('svg').first().evaluate(svg => {
+      const { color, width, height, strokeWidth } = getComputedStyle(svg)
+      return { color, width, height, strokeWidth, outline: svg.querySelector('path').getAttribute('d') }
+    })
     assert.deepEqual(await folderStyle('侧栏样例'), activeFolder, 'the selected workspace has a blue open folder')
 
     const preview = page.locator('[data-sidebar-overlay="preview"]')

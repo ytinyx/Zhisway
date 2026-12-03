@@ -220,7 +220,7 @@ onBeforeUnmount(() => {
                 :aria-describedby="describedBy(item)" @click="select(item.id)"
                 @pointerenter="preview($event, item)" @pointerleave="clearPreview" @focus="preview($event, item)" @blur="clearPreview"
                 @keydown.esc="closePreviewOnEscape">
-          <Icon :name="item.id === selectedWorkspace ? 'folder-open' : 'folder'" class="workspace-folder" />
+          <Icon :name="item.id === selectedWorkspace ? 'workspace-folder-open' : 'workspace-folder'" class="workspace-folder" />
           <span>{{ item.label }}</span><Icon v-if="item.pinned" class="workspace-pin" name="pin" />
         </button>
         <div class="workspace-actions">
