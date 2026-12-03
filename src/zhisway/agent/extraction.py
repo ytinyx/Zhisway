@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from ..llm import Provider
 from ..memory import TurnSnapshot
-from ..session import Record, SessionContext, SessionWriter
+from ..session import Record, SessionWriter
 
 if TYPE_CHECKING:
     from .runtime import SessionRuntime
@@ -22,13 +23,13 @@ class _Job:
     runtime: SessionRuntime
     provider: Provider
     turns: tuple[TurnSnapshot, ...]
-    explicit_ids: set[str]
+    explicit: bool
 
 
 class ExtractionScheduler:
     def __init__(self) -> None:
         self.active: SessionRuntime | None = None
-        self._pending: dict[tuple[SessionContext, int], _Job] = {}
+        self._pending: deque[_Job] = deque()
         self._current: _Job | None = None
         self._worker: asyncio.Task | None = None
         self._operation: asyncio.Task | None = None
@@ -38,33 +39,47 @@ class ExtractionScheduler:
 
     @property
     def has_explicit(self) -> bool:
-        return bool(self._current and self._current.explicit_ids) or any(
-            job.explicit_ids for job in self._pending.values()
+        return bool(self._current and self._current.explicit) or any(
+            job.explicit for job in self._pending
         )
 
     def schedule(
         self, runtime: SessionRuntime, provider: Provider, explicit_id: str | None
     ) -> None:
-        key = (runtime.session, id(provider))
-        previous = self._pending.get(key)
-        explicit_ids = set(previous.explicit_ids) if previous else set()
-        if explicit_id:
-            explicit_ids.add(explicit_id)
-        # The calling session owns these immutable turns even after another session opens.
-        turns = tuple(
-            sorted(
-                runtime.pending_turns.values(),
-                key=lambda turn: turn.turn_id not in explicit_ids,
-            )
+        # Queued jobs retain their provider and turns, including during an in-flight
+        # failure. A later trigger may retry after that job has actually finished.
+        jobs = [job for job in self._pending if job.runtime.session == runtime.session]
+        if self._current and self._current.runtime.session == runtime.session:
+            jobs.append(self._current)
+        assigned = {turn.turn_id for job in jobs for turn in job.turns}
+        available = (
+            t for t in runtime.pending_turns.values() if t.turn_id not in assigned
         )
-        self._pending[key] = _Job(runtime, provider, turns, explicit_ids)
+        if explicit_id is not None:
+            # Give this turn the first slot even if the model can accept only one.
+            explicit = runtime.pending_turns[explicit_id]
+            turns = (explicit, *(t for t in available if t.turn_id != explicit_id))
+            self._pending.append(_Job(runtime, provider, turns, explicit=True))
+        else:
+            turns = tuple(available)
+            if not turns:
+                return
+            for job in self._pending:
+                if (
+                    not job.explicit
+                    and job.runtime.session == runtime.session
+                    and job.provider is provider
+                ):
+                    job.turns += turns
+                    break
+            else:
+                self._pending.append(_Job(runtime, provider, turns, explicit=False))
         if self._worker is None or self._worker.done():
             self._worker = asyncio.create_task(self._work())
 
     async def _work(self) -> None:
         while self._pending:
-            key = next(iter(self._pending))
-            job = self._pending.pop(key)
+            job = self._pending.popleft()
             self._current = job
             self._operation = asyncio.create_task(self._run(job))
             try:
@@ -115,8 +130,8 @@ class ExtractionScheduler:
             await asyncio.shield(self._worker)
 
     async def shutdown(self, timeout: float = 8.0) -> None:
-        self._pending = {k: j for k, j in self._pending.items() if j.explicit_ids}
-        if self._operation and self._current and not self._current.explicit_ids:
+        self._pending = deque(job for job in self._pending if job.explicit)
+        if self._operation and self._current and not self._current.explicit:
             self._operation.cancel()
         if self._worker is None:
             return

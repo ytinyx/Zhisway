@@ -521,7 +521,8 @@ def test_recall_budget_skips_whole_oversized_item_and_keeps_one_time_restore(tmp
     asyncio.run(check())
 
 
-def test_queued_extraction_keeps_provider_selected_at_each_trigger(tmp_path):
+@pytest.mark.parametrize("first_ok", [True, False])
+def test_queued_extraction_keeps_provider_selected_at_each_trigger(tmp_path, first_ok):
     async def check():
         started, release = asyncio.Event(), asyncio.Event()
 
@@ -541,7 +542,7 @@ def test_queued_extraction_keeps_provider_selected_at_each_trigger(tmp_path):
                     if self.pause:
                         started.set()
                         await release.wait()
-                    text = "[]"
+                    text = "invalid" if self.pause and not first_ok else "[]"
                 else:
                     text = "done"
                 yield StreamEvent(text=text, done=True, finish_reason="stop")
@@ -554,9 +555,20 @@ def test_queued_extraction_keeps_provider_selected_at_each_trigger(tmp_path):
             await asyncio.wait_for(started.wait(), 2)
             await run(runtime, convo, b, "记住二")
             await run(runtime, convo, c, "记住三")
+            await run(runtime, convo, b, "记住四")
             release.set()
             await runtime.scheduler.drain()
-            assert (a.users, b.users, c.users) == (["记住一"], ["记住二"], ["记住三"])
+            assert (a.users, b.users, c.users) == (
+                ["记住一"],
+                ["记住二", "记住四"],
+                ["记住三"],
+            )
+            if not first_ok:
+                assert [t.user for t in runtime.pending_turns.values()] == ["记住一"]
+                await run(runtime, convo, c, "第五次普通提问")
+                await runtime.scheduler.drain()
+                assert c.users == ["记住三", "记住一", "第五次普通提问"]
+            assert not runtime.pending_turns
         finally:
             release.set()
             await runtime.close_writer()
@@ -577,6 +589,74 @@ def test_resume_and_manual_compact_budget_include_outstanding_restore_reminder(
             assert with_restore - base == 2 + len("七小时之前".encode())
             assert runtime.restore_reminder == "七小时之前"
         finally:
+            await runtime.close_writer()
+
+    asyncio.run(check())
+
+
+def test_small_window_explicit_turns_each_get_a_request_before_shutdown(tmp_path):
+    async def check():
+        first, release, last, finish = (asyncio.Event() for _ in range(4))
+
+        class Provider:
+            name = model = "stub"
+
+            def __init__(self):
+                self.packets = []
+
+            async def stream(self, request):
+                if request.purpose == "extract":
+                    users = [
+                        t["user"].split()[0]
+                        for t in json.loads(request.messages[0].content)["turns"]
+                    ]
+                    self.packets.append(users)
+                    if users == ["记住1"]:
+                        first.set()
+                        await release.wait()
+                    elif users == ["记住3"]:
+                        last.set()
+                        await finish.wait()
+                    text = "[]"
+                else:
+                    text = "回复" * 100
+                yield StreamEvent(text=text, done=True, finish_reason="stop")
+
+        runtime = runtime_for(tmp_path, memory=memory(tmp_path))
+        runtime.context_window = 550
+        provider, convo = Provider(), Conversation()
+        closing = None
+        try:
+            for i in range(1, 4):
+                await run(runtime, convo, provider, f"记住{i} " + "很长" * 100)
+                if i == 1:
+                    await asyncio.wait_for(first.wait(), 2)
+            assert runtime.scheduler.has_explicit
+            closing = asyncio.create_task(runtime.scheduler.shutdown(timeout=4))
+            release.set()
+            waiter = asyncio.create_task(last.wait())
+            try:
+                await asyncio.wait(
+                    (waiter, closing), timeout=2, return_when=asyncio.FIRST_COMPLETED
+                )
+                assert provider.packets == [["记住1"], ["记住2"], ["记住3"]]
+                assert (
+                    last.is_set()
+                    and runtime.scheduler.has_explicit
+                    and not closing.done()
+                )
+            finally:
+                waiter.cancel()
+                await asyncio.gather(waiter, return_exceptions=True)
+            finish.set()
+            await closing
+            assert not runtime.scheduler.has_explicit and not runtime.pending_turns
+            assert len(load_session(runtime.session).processed_turn_ids) == 3
+        finally:
+            release.set()
+            finish.set()
+            if closing is not None:
+                await closing
             await runtime.close_writer()
 
     asyncio.run(check())
