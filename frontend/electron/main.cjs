@@ -310,7 +310,7 @@ function handlers() {
 }
 
 async function createWindow() {
-  let width = 1360, height = 820
+  let width = 1100, height = 780
   try {
     const data = JSON.parse(await fs.readFile(path.join(app.getPath('userData'), 'window.json'), 'utf8'))
     if (Number.isInteger(data.width) && Number.isInteger(data.height)) {
