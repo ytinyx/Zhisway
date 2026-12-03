@@ -109,7 +109,10 @@ def _runner(entry: Path) -> tuple[str, ...]:
         if os.name != "nt":
             return "/bin/sh", str(entry)
         if git := shutil.which("git.exe"):
-            shell = Path(git).resolve().parent.parent / "bin/sh.exe"
+            distribution = Path(git).resolve().parent.parent
+            if distribution.name.casefold() in {"mingw32", "mingw64", "clangarm64"}:
+                distribution = distribution.parent
+            shell = distribution / "bin/sh.exe"
             if shell.is_file():
                 return str(shell), entry.as_posix()
     if suffix == ".ps1" and os.name == "nt":

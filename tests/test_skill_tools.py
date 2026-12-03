@@ -60,9 +60,9 @@ def test_rule_can_deny_a_hyphenated_skill_tool(tmp_path):
 def test_shell_skill_runs_portable_echo(tmp_path):
     if os.name == "nt":
         git = shutil.which("git.exe")
-        if (
-            git is None
-            or not (Path(git).resolve().parent.parent / "bin/sh.exe").is_file()
+        if git is None or not any(
+            (folder / "bin/sh.exe").is_file()
+            for folder in Path(git).resolve().parents[1:3]
         ):
             pytest.skip("requires Git for Windows shell")
     folder = put(tmp_path, "shell-probe", "Use the local shell")
