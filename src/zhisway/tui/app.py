@@ -194,7 +194,7 @@ class ZhiswayApp(App[None]):
         self._resume_task: asyncio.Task[None] | None = None
         self._resume_cancel: asyncio.Event | None = None
         self._cleanup_task: asyncio.Task[int] | None = None
-        self._closing_task: asyncio.Task[None] | None = None
+        self._closing_task: asyncio.Task[str | None] | None = None
         self.mode = (
             permission_engine.start_mode
             if permission_engine is not None
@@ -522,12 +522,12 @@ class ZhiswayApp(App[None]):
         finally:
             self.exit()
 
-    async def _close_resources(self) -> None:
+    async def _close_resources(self) -> str | None:
         if self._closing_task is None:
             self._closing_task = asyncio.create_task(self._settle_resources())
-        await asyncio.shield(self._closing_task)
+        return await asyncio.shield(self._closing_task)
 
-    async def _settle_resources(self) -> None:
+    async def _settle_resources(self) -> str | None:
         self._stop_timer()
         self._cancel_scan()
         if self._turn_cancel is not None:
@@ -540,21 +540,28 @@ class ZhiswayApp(App[None]):
         if self._scheduler.has_explicit:
             self._append_log(Text("正在保存长期记忆…", style="dim"))
         await self._scheduler.shutdown()
+        notice = None
         if self._runtime is not None:
-            await self._runtime.close_writer()
+            try:
+                await self._runtime.close_writer()
+            except OSError:
+                notice = "关闭会话存档时出错，请在下次启动时核对最后一轮记录。"
         if self._cleanup_task is not None:
             await self._cleanup_task
         if self.provider is not None:
             provider, self.provider = self.provider, None
             await provider.aclose()
+        return notice
 
     async def _shutdown(self) -> None:
         # Textual removes every widget before on_unmount. Settle foreground
         # approvals and consume their final events while the chat is still mounted.
         try:
-            await self._close_resources()
+            notice = await self._close_resources()
         finally:
             await super()._shutdown()
+        if notice:
+            self.error_console.print(notice)
 
     def action_cancel_turn(self) -> None:
         if self.state is SessionState.RESUMING:

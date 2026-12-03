@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from ..compact.state import SessionContext
 from ..compact.summary_prompt import SUMMARY_BRIDGE_TEXT, SummaryMessage
 from ..llm import Message, ToolCall, ToolResult
+from ..tool import parse_arguments
 from .writer import OUTCOMES, Record, archive_path
 
 
@@ -29,15 +30,22 @@ class LoadedSession:
     model: str | None = None
 
 
+def _utf8_text(value: object) -> str:
+    if not isinstance(value, str):
+        raise TypeError
+    value.encode("utf-8")
+    return value
+
+
 def _strings(value: object) -> tuple[str, ...]:
-    if not isinstance(value, list) or not all(isinstance(x, str) for x in value):
-        raise ValueError
-    return tuple(value)
+    if not isinstance(value, list):
+        raise TypeError
+    return tuple(_utf8_text(item) for item in value)
 
 
 def _text(data: dict, key: str, *, nonempty: bool = False) -> str:
-    value = data[key]
-    if not isinstance(value, str) or (nonempty and not value.strip()):
+    value = _utf8_text(data[key])
+    if nonempty and not value.strip():
         raise ValueError
     return value
 
@@ -123,6 +131,11 @@ class _ToolBatch:
         if self.pending:
             raise ValueError
         if message.tool_calls:
+            # Messages decodes the raw argument string into the UTF-8 request body.
+            # Check the same object here, preserving the archived spelling for replay.
+            for call in message.tool_calls:
+                arguments = parse_arguments(call.input)
+                json.dumps(arguments, ensure_ascii=False).encode("utf-8")
             ids = [call.id for call in message.tool_calls]
             if len(set(ids)) != len(ids):
                 raise ValueError
@@ -180,7 +193,9 @@ def _decode(data: dict, line: int) -> Record:
         )
     ):
         raise ValueError
-    if batch.pending:
+    if batch.pending or not any(
+        m.role == "user" and m.content.strip() for m in messages
+    ):
         raise ValueError
     bounds = data.get("discard_range")
     if bounds is not None:
@@ -267,7 +282,7 @@ def load_session(session: SessionContext) -> LoadedSession:
                 if turn != pending_turn:
                     raise ValueError
                 complete = batch.accept(m)
-            except ValueError:
+            except (ValueError, TypeError, RecursionError):
                 broken = True
                 continue
             if not complete:

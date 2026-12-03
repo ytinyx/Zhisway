@@ -4,13 +4,25 @@ import os
 import subprocess
 import sys
 import threading
+from contextlib import asynccontextmanager
 
 import pytest
+from test_agent import (
+    _anthropic_provider,
+    _anthropic_stream,
+    _openai_provider,
+    _openai_stream,
+    _run_agent,
+    _ScriptProvider,
+)
 
 from zhisway import session as api
+from zhisway.agent import Agent, Mode
 from zhisway.compact.state import SessionContext
 from zhisway.compact.summary_prompt import SummaryMessage
 from zhisway.llm import Message, ToolCall, ToolResult
+from zhisway.tool import Registry
+from zhisway.tui.resume import prepare_resume
 
 
 def append(ctx, *records, secrets=()):
@@ -25,6 +37,213 @@ def append(ctx, *records, secrets=()):
 
 def msg(role, text, turn="a", **kw):
     return api.Record("message", message=Message(role, text), turn_id=turn, **kw)
+
+
+@asynccontextmanager
+async def resumed_archive(project, provider, registry):
+    (info,) = api.list_sessions(project)
+    candidate = await prepare_resume(
+        project,
+        info,
+        provider,
+        registry,
+        context_window=100_000,
+        mode=Mode.DEFAULT,
+        instructions="",
+        memory=None,
+    )
+    try:
+        yield candidate
+    finally:
+        await candidate.runtime.close_writer()
+
+
+@pytest.mark.parametrize("snapshot", [(), (Message("assistant", "孤立答复"),)])
+def test_resume_ignores_unrecoverable_boundary_and_its_discard_range(
+    tmp_path, snapshot
+):
+    ctx = SessionContext.create(tmp_path)
+    append(
+        ctx,
+        msg("user", "第一问", model="模型"),
+        msg("assistant", "第一答", outcome="success"),
+        api.Record("memory_processed", processed_turn_ids=("a",)),
+        api.Record("resume_boundary", messages=snapshot, discard_range=(2, 2)),
+        msg("user", "第二问", "b"),
+        msg("assistant", "第二答", "b", outcome="success"),
+    )
+
+    async def check():
+        async with resumed_archive(
+            tmp_path, _ScriptProvider([]), Registry()
+        ) as candidate:
+            assert [m.content for m in candidate.conversation.messages()] == [
+                "第一问",
+                "第一答",
+                "第二问",
+                "第二答",
+            ]
+            assert candidate.runtime.success_count == 2
+            assert set(candidate.runtime.pending_turns) == {"b"}
+            (info,) = api.list_sessions(tmp_path)
+            assert (info.title, info.model) == ("第一问", "模型")
+
+    asyncio.run(check())
+
+
+def test_resume_skips_rows_with_unpaired_surrogates_and_preserves_unicode(tmp_path):
+    ctx = SessionContext.create(tmp_path)
+    append(
+        ctx,
+        msg("user", "青禾🌾", model="模型🌾"),
+        msg("assistant", "一答", outcome="success"),
+    )
+    bad = "\ud800"
+    base = {"v": 1, "ts": 1, "type": "message", "role": "user", "content": "坏行"}
+    rows = [
+        dict(base, content=bad),
+        dict(base, model=bad),
+        dict(base, turn_id=bad),
+        {
+            "v": 1,
+            "ts": 2,
+            "type": "compact",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "坏摘要",
+                    "message_type": "summary",
+                    "omitted_user_messages": [bad],
+                    "has_bridge": False,
+                    "summary_end": None,
+                },
+            ],
+        },
+        {"v": 1, "ts": 2, "type": "memory_processed", "processed_turn_ids": ["a", bad]},
+    ]
+    with (ctx.session_dir / "conversation.jsonl").open("a", encoding="utf8") as file:
+        for row in rows:
+            file.write(json.dumps(row, ensure_ascii=True) + "\n")
+    append(
+        ctx, msg("user", "二问", "b"), msg("assistant", "二答", "b", outcome="success")
+    )
+
+    async def check():
+        async with resumed_archive(
+            tmp_path, _ScriptProvider([]), Registry()
+        ) as candidate:
+            assert [m.content for m in candidate.conversation.messages()] == [
+                "青禾🌾",
+                "一答",
+                "二问",
+                "二答",
+            ]
+            assert set(candidate.runtime.pending_turns) == {"a", "b"}
+            assert api.list_sessions(tmp_path)[0].model == "模型🌾"
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+@pytest.mark.parametrize(
+    "bad_input", ["{", r'{"array":[{"key":"\ud800"}]}', "[]", '{"probe":NaN}']
+)
+def test_resume_repairs_unsendable_tool_input_before_sdk_request(
+    tmp_path, monkeypatch, protocol, bad_input
+):
+    ctx = SessionContext.create(tmp_path)
+    raw = '{ "path": "青禾🌾" }'
+    valid = Message(
+        "assistant",
+        tool_calls=[ToolCall("valid", "read", raw), ToolCall("empty", "read", "")],
+    )
+    append(
+        ctx,
+        msg("user", "已有问题"),
+        api.Record("message", valid, "a"),
+        api.Record(
+            "message",
+            Message(
+                "tool",
+                tool_results=[ToolResult("valid", "青禾🌾"), ToolResult("empty", "空")],
+            ),
+            "a",
+        ),
+        msg("assistant", "有效答复", outcome="success"),
+        msg("user", "未完成的问题", "b"),
+        api.Record(
+            "message",
+            Message("assistant", tool_calls=[ToolCall("broken", "read", bad_input)]),
+            "b",
+        ),
+        api.Record(
+            "message",
+            Message("tool", tool_results=[ToolResult("broken", "损坏批次")]),
+            "b",
+        ),
+    )
+    requests = []
+    if protocol == "anthropic":
+        provider = _anthropic_provider(
+            monkeypatch, [_anthropic_stream("续答")], requests
+        )
+    else:
+        provider = _openai_provider(
+            monkeypatch, [_openai_stream(text="续答")], requests
+        )
+
+    async def check():
+        registry = Registry()
+        try:
+            async with resumed_archive(tmp_path, provider, registry) as candidate:
+                events = await _run_agent(
+                    Agent(provider, registry, runtime=candidate.runtime),
+                    candidate.conversation,
+                    "继续",
+                )
+                assert events[-1].done
+        finally:
+            await provider.aclose()
+
+    asyncio.run(check())
+    (request,) = requests
+    if protocol == "anthropic":
+        blocks = [
+            b
+            for m in request["messages"]
+            if isinstance(m["content"], list)
+            for b in m["content"]
+        ]
+        assert [(b["id"], b["input"]) for b in blocks if b["type"] == "tool_use"] == [
+            ("valid", {"path": "青禾🌾"}),
+            ("empty", {}),
+        ]
+        assert [b["tool_use_id"] for b in blocks if b["type"] == "tool_result"] == [
+            "valid",
+            "empty",
+        ]
+    else:
+        calls = [c for m in request["messages"] for c in m.get("tool_calls", [])]
+        assert [(c["id"], c["function"]["arguments"]) for c in calls] == [
+            ("valid", raw),
+            ("empty", "{}"),
+        ]
+        assert [
+            m["tool_call_id"] for m in request["messages"] if m["role"] == "tool"
+        ] == ["valid", "empty"]
+    rows = [
+        json.loads(row)
+        for row in (ctx.session_dir / "conversation.jsonl").read_bytes().splitlines()
+    ]
+    assert [
+        row["discard_range"] for row in rows if row["type"] == "resume_boundary"
+    ] == [[6, 7]]
+    loaded = api.load_session(ctx)
+    assert loaded.discard_range is None and loaded.messages[1] == valid
+    assert loaded.messages[-2:] == [
+        Message("user", "继续"),
+        Message("assistant", "续答"),
+    ]
 
 
 def test_snapshot_preserves_summary_accounting_and_all_tool_ids(tmp_path):

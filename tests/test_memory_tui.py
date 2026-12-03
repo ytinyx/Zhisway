@@ -332,6 +332,37 @@ def test_empty_exit_never_lists_archive(fixture_app):
     asyncio.run(check())
 
 
+def test_exit_after_archive_close_error_reports_and_releases_resources(
+    fixture_app, monkeypatch, capsys
+):
+    project, model, app = fixture_app
+
+    async def check():
+        with patch.object(model, "aclose", wraps=model.aclose) as close:
+            async with app.run_test() as pilot:
+                await command(app, pilot, "已归档的问答")
+                await idle(app)
+                writer = app._runtime.writer
+                release = writer._release
+
+                def fail_after_release():
+                    release()
+                    raise OSError("private-fixture-key")
+
+                monkeypatch.setattr(writer, "_release", fail_after_release)
+                await command(app, pilot, "/exit")
+            close.assert_awaited_once()
+        assert model.closed and app._cleanup_task.done()
+        assert [item.title for item in list_sessions(project)] == ["已归档的问答"]
+        writer = SessionWriter.open(app._session, existing_only=True)
+        assert writer is not None
+        await writer.aclose()
+
+    asyncio.run(check())
+    output = capsys.readouterr().err
+    assert "存档" in output and "关闭" in output and "private-fixture-key" not in output
+
+
 def test_exit_after_explicit_extraction_timeout_closes_provider_once(fixture_app):
     _, model, app = fixture_app
 
