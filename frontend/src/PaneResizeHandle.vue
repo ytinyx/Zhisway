@@ -9,7 +9,8 @@ const props = withDefaults(defineProps<{
   max: number
   controls?: string
   direction?: 1 | -1
-}>(), { direction: 1 })
+  pointerScale?: number
+}>(), { direction: 1, pointerScale: 1 })
 
 const emit = defineEmits<{ resize: [size: number]; commit: []; reset: [] }>()
 const drag = ref<{ pointerId: number; start: number; size: number } | null>(null)
@@ -34,7 +35,7 @@ function start(event: PointerEvent) {
 function move(event: PointerEvent) {
   const current = drag.value
   if (current?.pointerId !== event.pointerId) return
-  update(current.size + (position(event) - current.start) * props.direction)
+  update(current.size + (position(event) - current.start) * props.direction * props.pointerScale)
 }
 
 function finish(event: PointerEvent) {

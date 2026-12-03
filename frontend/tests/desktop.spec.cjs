@@ -461,6 +461,77 @@ test('Windows Electron groups actual changes and resizes workbench panes without
   }
 })
 
+test('Windows Electron resizes centered chat content independently of the workbench panes', {
+  timeout: 35000, skip: process.platform !== 'win32',
+}, async () => {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'zhisway-chat-width-'))
+  const workspace = path.join(temp, 'workspace')
+  const model = await modelFixture()
+  let app
+  try {
+    await fixtureWorkspace(workspace, model.port)
+    const opened = await pilot(path.join(temp, 'profile'))
+    app = opened.app
+    const page = opened.page
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1440, 840))
+    await page.waitForFunction(() => innerWidth === 1440)
+    await pick(app, page, workspace)
+    await send(page, '输出长内容')
+    await page.locator('.messages .assistant pre').waitFor()
+    await button(page, '发送消息').waitFor()
+
+    const left = page.getByRole('separator', { name: '调整聊天内容宽度（左侧）', exact: true })
+    const right = page.getByRole('separator', { name: '调整聊天内容宽度（右侧）', exact: true })
+    assert.equal(await left.count(), 1, 'the transcript has its own left resize handle')
+    assert.equal(await right.count(), 1, 'the transcript has its own right resize handle')
+    const geometry = selector => page.locator(selector).evaluate(node => {
+      const { x, width } = node.getBoundingClientRect()
+      return { x, width }
+    })
+    async function contentWidth() {
+      const { x, width } = await geometry('.messages')
+      const composer = await geometry('.composer-area')
+      assert.ok(Math.abs(width - composer.width) < 2, 'messages and composer share a content width')
+      assert.ok(Math.abs(x - composer.x) < 2, 'messages and composer stay centered together')
+      return width
+    }
+    const initial = await contentWidth()
+    const side = await geometry('.workspace-sidebar')
+    const chat = await geometry('.chat-main')
+    const input = page.getByRole('textbox', { name: '输入消息' })
+    await input.fill('拉伸时保留的草稿')
+
+    await dragSeparator(page, right, 70, 0)
+    const wider = await contentWidth()
+    assert.ok(Math.abs(wider - initial - 140) < 4, 'right drag follows centered width geometry')
+    await dragSeparator(page, left, -35, 0)
+    const widest = await contentWidth()
+    assert.ok(Math.abs(widest - wider - 70) < 4, 'left drag follows centered width geometry')
+    assert.deepEqual(await geometry('.workspace-sidebar'), side)
+    assert.deepEqual(await geometry('.chat-main'), chat)
+    assert.equal(await input.inputValue(), '拉伸时保留的草稿')
+
+    await button(page, '本轮变更').click()
+    const dockedChat = await geometry('.chat-main')
+    assert.ok(await contentWidth() < widest, 'docked review limits the available content width')
+    await button(page, '关闭审阅栏').click()
+    assert.ok(Math.abs(await contentWidth() - widest) < 2, 'closing the review restores the requested width')
+    await page.reload()
+    await page.locator('.messages .assistant pre').waitFor()
+    await page.waitForFunction(expected => Math.abs(document.querySelector('.messages').getBoundingClientRect().width - expected) < 2, widest)
+    assert.ok(Math.abs(await contentWidth() - widest) < 2, 'the dragged width survives reload')
+
+    await right.dblclick()
+    assert.ok(Math.abs(await contentWidth() - initial) < 2, 'double-click restores the default width')
+    assert.ok(dockedChat.width < chat.width)
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+  } finally {
+    if (app) await app.evaluate(({ app }) => app.exit(0)).catch(() => {})
+    model.close()
+    await fs.rm(temp, { recursive: true, force: true, maxRetries: 4, retryDelay: 250 })
+  }
+})
+
 test('startup recovers after unavailable Python and rejects another window', {
   timeout: 50000, skip: process.platform !== 'win32',
 }, async () => {

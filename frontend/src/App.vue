@@ -33,6 +33,7 @@ const reviewId = ref('')
 const reviewTab = ref<'request' | 'changes' | null>(null)
 const { size: sidebarWidth, save: saveSidebarWidth } = usePaneSize('sidebar-width')
 const { size: reviewWidth, save: saveReviewWidth, reset: resetReviewWidth } = usePaneSize('review-width')
+const { size: chatWidth, save: saveChatWidth, reset: resetChatWidth } = usePaneSize('chat-content-width')
 const fittedReviewWidth = ref<number>()
 const paneWidths = computed(() => resolvePaneWidths({
   viewport: width.value,
@@ -64,6 +65,14 @@ const reviewDiff = computed(() => reviewTab.value !== 'request' ? null
   : reviewingActive.value ? pendingDiff.value : proposedDiff(review.value?.approval))
 const narrow = computed(() => paneWidths.value.narrow)
 const overlay = computed(() => paneWidths.value.overlay)
+const chatSizing = computed(() => {
+  const panes = paneWidths.value
+  const side = sidebar.value && !panes.narrow ? panes.sidebar.width : 0
+  const review = reviewTab.value && !panes.overlay ? panes.review.width : 0
+  const max = Math.max(0, Math.floor(width.value - side - review - 48))
+  const min = Math.min(280, max)
+  return { min, max, width: Math.min(max, Math.max(min, chatWidth.value ?? 820)) }
+})
 const title = computed(() => detail.value?.title ?? (run.value?.timeline.find(item => item.type === 'user.message')?.text?.slice(0, 50) || '新会话'))
 const prompts = [
   { name: '读一份文件', icon: 'doc', text: '请读取 README.md，告诉我当前标题。' },
@@ -193,6 +202,16 @@ function latest() {
   if (chat.value) chat.value.scrollTop = chat.value.scrollHeight
   follow.value = true
 }
+function scrollChatGutter(event: WheelEvent) {
+  if (!chat.value || !event.deltaY || event.ctrlKey || event.shiftKey) return
+  event.preventDefault()
+  const unit = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 16
+    : event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? chat.value.clientHeight : 1
+  chat.value.scrollTop += event.deltaY * unit
+}
+watch(() => chatSizing.value.width, () => {
+  if (follow.value) latest()
+}, { flush: 'post' })
 watch(viewKey, (next, previous) => {
   if (chat.value && previous) scrollPositions.set(previous, chat.value.scrollTop)
   pendingScroll = next
@@ -277,7 +296,7 @@ onBeforeUnmount(() => {
                           @resize="applySidebarWidth" @commit="saveSidebarWidth" @reset="restoreSidebarWidth" />
       </aside>
 
-      <main class="chat-main">
+      <main class="chat-main" :style="{ '--chat-content-width': chatSizing.width + 'px' }">
         <section v-if="!workspace" class="welcome">
           <img class="hero-mark" :src="mark" alt="知隧">
           <div v-if="ready" class="empty-action"><button type="button" class="flat" @click="pick">打开工作区</button></div>
@@ -285,27 +304,41 @@ onBeforeUnmount(() => {
           <p v-if="error" class="notice" role="alert">{{ error }}</p>
         </section>
         <template v-else>
-          <section v-if="!items.length" class="welcome">
-            <img class="hero-mark" :src="mark" alt="知隧">
-            <h1><img :src="wordmark" alt="知你所想 隧你所托"></h1>
-            <div class="eyebrow">ZHISWAY</div>
-            <div class="suggestions">
-              <button v-for="prompt in prompts" :key="prompt.name" type="button" @click="focusDraft(prompt.text)"><Icon :name="prompt.icon" /><span>{{ prompt.name }}</span><Icon name="right" /></button>
+          <div id="chat-transcript" class="chat-transcript">
+            <section v-if="!items.length" class="welcome">
+              <img class="hero-mark" :src="mark" alt="知隧">
+              <h1><img :src="wordmark" alt="知你所想 隧你所托"></h1>
+              <div class="eyebrow">ZHISWAY</div>
+              <div class="suggestions">
+                <button v-for="prompt in prompts" :key="prompt.name" type="button" @click="focusDraft(prompt.text)"><Icon :name="prompt.icon" /><span>{{ prompt.name }}</span><Icon name="right" /></button>
+              </div>
+            </section>
+            <div v-else ref="chat" class="chat-scroll" @scroll.passive="scrollChanged">
+              <div class="messages">
+                <template v-for="item in visibleItems" :key="item.key">
+                  <article v-if="item.type === 'user'" class="user"><div>{{ item.text }}</div></article>
+                  <article v-else-if="item.type === 'assistant'" class="assistant" v-html="md.render(item.text)" />
+                  <p v-else-if="item.type === 'notice'" class="notice">{{ item.text }}</p>
+                  <ToolReceipt v-else-if="item.type === 'tool'" :item="item"
+                               :can-locate="!!activeApproval && item.approval?.id === activeApproval.id"
+                               @locate="focusApproval" @review="item.approval && showReview(item.approval.id, $event)" />
+                </template>
+              </div>
             </div>
-          </section>
-          <div v-else ref="chat" class="chat-scroll" @scroll.passive="scrollChanged">
-            <div class="messages">
-              <template v-for="item in visibleItems" :key="item.key">
-                <article v-if="item.type === 'user'" class="user"><div>{{ item.text }}</div></article>
-                <article v-else-if="item.type === 'assistant'" class="assistant" v-html="md.render(item.text)" />
-                <p v-else-if="item.type === 'notice'" class="notice">{{ item.text }}</p>
-                <ToolReceipt v-else-if="item.type === 'tool'" :item="item"
-                             :can-locate="!!activeApproval && item.approval?.id === activeApproval.id"
-                             @locate="focusApproval" @review="item.approval && showReview(item.approval.id, $event)" />
-              </template>
+            <div v-if="chatSizing.min < chatSizing.max" class="chat-width-guides">
+              <PaneResizeHandle class="chat-width-left" label="调整聊天内容宽度（左侧）"
+                                orientation="vertical" :direction="-1" :pointer-scale="2" controls="chat-transcript chat-composer"
+                                :value="chatSizing.width" :min="chatSizing.min" :max="chatSizing.max"
+                                @resize="chatWidth = $event" @commit="saveChatWidth" @reset="resetChatWidth"
+                                @wheel="scrollChatGutter" />
+              <PaneResizeHandle class="chat-width-right" label="调整聊天内容宽度（右侧）"
+                                orientation="vertical" :pointer-scale="2" controls="chat-transcript chat-composer"
+                                :value="chatSizing.width" :min="chatSizing.min" :max="chatSizing.max"
+                                @resize="chatWidth = $event" @commit="saveChatWidth" @reset="resetChatWidth"
+                                @wheel="scrollChatGutter" />
             </div>
           </div>
-          <div class="composer-area">
+          <div id="chat-composer" class="composer-area">
             <button v-if="!follow && items.length" type="button" class="flat latest" @click="latest">回到最新</button>
             <div v-if="workspace.config_error" class="notice controls"><span>{{ workspace.config_error }}</span><button type="button" class="flat" @click="reload">重新读取</button></div>
             <div v-if="!ready" class="notice controls"><button type="button" class="flat" @click="bootstrap">重新连接</button></div>
