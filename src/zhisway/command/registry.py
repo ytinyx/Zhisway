@@ -5,6 +5,10 @@ from .command import Command
 _KEY = re.compile(r"[a-z0-9_][a-z0-9_:-]*|\?")
 
 
+class RegistrationError(ValueError):
+    """A built-in command definition prevents application startup."""
+
+
 class CommandRegistry:
     def __init__(self) -> None:
         self._commands: dict[str, Command] = {}
@@ -15,9 +19,9 @@ class CommandRegistry:
         seen: set[str] = set()
         for key in keys:
             if not _KEY.fullmatch(key):
-                raise ValueError(f"命令名称无效：{key!r}")
+                raise RegistrationError(f"命令名称无效：{key!r}")
             if key in self._keys or key in seen:
-                raise ValueError(f"命令名称或别名冲突：{key}")
+                raise RegistrationError(f"命令名称或别名冲突：{key}")
             seen.add(key)
         self._commands[command.name] = command
         self._keys.update(dict.fromkeys(keys, command))

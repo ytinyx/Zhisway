@@ -25,6 +25,7 @@ from ..llm import Provider, Usage
 from ..memory import MemoryManager
 from ..session import Record, SessionContext, SessionInfo, SessionWriter, load_session
 from ..tool import Registry
+from ..tool.file_history import FileHistory, HistoryError
 
 
 class ResumeError(Exception):
@@ -66,6 +67,12 @@ async def prepare_resume(
     if writer is None:
         raise ResumeError("该会话正被其他终端占用。")
     try:
+        history = FileHistory(session)
+        if history.pending.exists():
+            try:
+                await asyncio.to_thread(history.settle)
+            except HistoryError as error:
+                raise ResumeError(str(error)) from error
         loaded = await asyncio.to_thread(load_session, session)
         _check_cancel(cancel)
         if loaded.title is None:

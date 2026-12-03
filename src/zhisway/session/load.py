@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from ..compact.state import SessionContext
 from ..compact.summary_prompt import SUMMARY_BRIDGE_TEXT, SummaryMessage
@@ -280,11 +280,12 @@ def _effective(records: list[tuple[int, Record]]) -> list[tuple[int, Record]]:
 def _rewind_records(
     records: list[tuple[int, Record]],
     loaded: LoadedSession,
-) -> tuple[list[tuple[int, Record]], int | None, bool]:
+) -> tuple[list[tuple[int, Record]], int | None, bool, int]:
     selected: list[tuple[int, Record]] = []
     known: dict[str, tuple[int, Record]] = {}
     available: dict[str, int] = {}
     activity, rewound = None, False
+    file_boundary = 0
     for line, record in records:
         if record.kind == "checkpoint":
             if record.checkpoint_id not in known:
@@ -312,6 +313,8 @@ def _rewind_records(
                 rewound = True
             loaded.committed_rewinds.add(record.transaction_id)
             activity = record.ts
+            if record.rewind_mode in ("files", "both"):
+                file_boundary = line
         else:
             selected.append((line, record))
     effective = _effective(selected)
@@ -328,10 +331,12 @@ def _rewind_records(
         )
         for identifier, (_, record) in list(known.items())[-100:]
     )
-    return effective, activity, rewound
+    return effective, activity, rewound, file_boundary
 
 
-def load_session(session: SessionContext) -> LoadedSession:
+def load_session(
+    session: SessionContext, *, projected_rewind: Record | None = None
+) -> LoadedSession:
     """Read a stable candidate under its writer lock, or an advisory listing without it."""
     loaded = LoadedSession()
     records = []
@@ -346,6 +351,8 @@ def load_session(session: SessionContext) -> LoadedSession:
             # Reservation survives rollback, discarded tails and compacted-away messages.
             messages = (record.message,) if record.message else record.messages
             loaded.tool_ids.update(c.id for m in messages for c in m.tool_calls)
+    if projected_rewind is not None:
+        records.append((last_line + 1, projected_rewind))
 
     users: dict[str, str] = {}
     answers: dict[str, str] = {}
@@ -355,7 +362,7 @@ def load_session(session: SessionContext) -> LoadedSession:
     pending_turn = None
     broken = False
     original = records
-    records, activity, rewound = _rewind_records(records, loaded)
+    records, activity, rewound, file_boundary = _rewind_records(records, loaded)
     history_start = next(
         (i for i, r in reversed(records) if r.kind in ("compact", "resume_boundary")), 0
     )
@@ -371,6 +378,16 @@ def load_session(session: SessionContext) -> LoadedSession:
         if kind in ("compact", "resume_boundary"):
             if line == history_start:
                 loaded.messages = list(record.messages)
+                if (
+                    line < file_boundary
+                    and loaded.messages
+                    and isinstance(loaded.messages[0], SummaryMessage)
+                ):
+                    summary = loaded.messages[0]
+                    if summary.summary_end is not None:
+                        loaded.messages[0] = replace(
+                            summary, content=summary.content[: summary.summary_end]
+                        )
             batch = _ToolBatch()
             pending_line = None
             broken = False

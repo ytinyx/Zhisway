@@ -18,6 +18,7 @@ from ..session import list_sessions
 from ..session.manage import SessionBusy, remove_session
 from ..session.writer import archive_path
 from .dialogs import ConfirmAction, NoteEditor
+from .rewind import RewindCommands
 
 if TYPE_CHECKING:
     from .app import ZhiswayApp
@@ -77,6 +78,8 @@ class TerminalCommands:
                 await self._permission(args)
             case "mcp":
                 self._mcp()
+            case "rewind":
+                await RewindCommands(app, self.output).run(args)
 
     async def _memory(self, args: str) -> None:
         manager = self.app._memory

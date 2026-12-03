@@ -37,6 +37,7 @@ from ..session import (
     list_sessions,
 )
 from ..tool import Registry, Result
+from ..tool.file_history import FileHistory, HistoryError
 from .commands import TerminalCommands
 from .complete import CompletionMenu
 from .dialogs import ConfirmAction, NoteEditor
@@ -59,6 +60,7 @@ class SessionState(Enum):
     IDLE = "idle"
     STREAMING = "streaming"
     RESUMING = "resuming"
+    MAINTENANCE = "maintenance"
 
 
 class ChatInput(TextArea):
@@ -242,6 +244,7 @@ class ZhiswayApp(App[None]):
         self._scheduler = ExtractionScheduler()
         self._scan_task: asyncio.Task[None] | None = None
         self._resume_task: asyncio.Task[None] | None = None
+        self._maintenance_task: asyncio.Task[None] | None = None
         self._resume_cancel: asyncio.Event | None = None
         self._cleanup_task: asyncio.Task[int] | None = None
         self._closing_task: asyncio.Task[str | None] | None = None
@@ -336,6 +339,17 @@ class ZhiswayApp(App[None]):
                 self._append_log(
                     Text("会话存档不可用，本次对话将继续保存在内存中。", style="dim")
                 )
+            else:
+                try:
+                    history = FileHistory(self._session)
+                    if history.pointer.exists():
+                        await asyncio.to_thread(history.settle)
+                except HistoryError as error:
+                    self._command_ui.output(str(error))
+                except (OSError, RuntimeError, ValueError):
+                    self._command_ui.output(
+                        "存在尚未解决的文件事务，使用 /rewind retry 重试。"
+                    )
         if self.state is SessionState.SELECTING:
             await self.query_one("#providers", OptionList).remove()
         self.state = SessionState.IDLE
@@ -638,6 +652,8 @@ class ZhiswayApp(App[None]):
         for task in (self._stream_task, self._resume_task):
             if task is not None:
                 await task
+        if self._maintenance_task is not None:
+            await asyncio.shield(self._maintenance_task)
         if self._scheduler.has_explicit:
             self._append_log(Text("正在保存长期记忆…", style="dim"))
         await self._scheduler.shutdown()
@@ -687,12 +703,16 @@ class ZhiswayApp(App[None]):
             self.action_cancel_turn()
 
     def action_cycle_mode(self) -> None:
-        if self.state is SessionState.IDLE:
+        if self.state is SessionState.IDLE and not isinstance(
+            self.screen, (ConfirmAction, NoteEditor)
+        ):
             self.mode = Mode((int(self.mode) + 1) % len(Mode))
             self._refresh_status()
 
     async def action_interrupt_or_quit(self) -> None:
-        if self.state in (SessionState.STREAMING, SessionState.RESUMING):
+        if self.state is SessionState.MAINTENANCE:
+            self._command_ui.output("正在结算回退，请等候。")
+        elif self.state in (SessionState.STREAMING, SessionState.RESUMING):
             self.action_cancel_turn()
         else:
             await self.action_quit()

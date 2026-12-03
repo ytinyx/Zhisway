@@ -17,7 +17,7 @@ class Checkpoint:
 
 
 def checkpoint_record(label: str, file_head: str = "") -> Record:
-    label = " ".join(label.split())[:72]
+    label = " ".join(label.split())
     return Record(
         "checkpoint",
         checkpoint_id=uuid4().hex[:12],

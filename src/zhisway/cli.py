@@ -3,6 +3,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
+from .command.registry import RegistrationError
 from .compact.state import SessionContext
 from .config import ConfigError, ProviderConfig, load
 from .instructions import load_instructions
@@ -43,6 +44,9 @@ def main() -> None:
             ).run()
     except KeyboardInterrupt:
         return
+    except RegistrationError as error:
+        print(error, file=sys.stderr)
+        raise SystemExit(1) from None
     except Exception:  # noqa: BLE001
         print("无法启动 Zhisway，请检查终端环境和模型配置。", file=sys.stderr)
         raise SystemExit(1) from None

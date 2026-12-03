@@ -136,3 +136,12 @@ def register_builtins(registry: CommandRegistry) -> None:
             usage="/permission [mode <模式> | rules | add <规则> <allow|deny|ask> | reset]",
         )
     )
+    registry.register(
+        Command(
+            "rewind",
+            "按检查点回退文件或对话",
+            lambda args: Kind.UI if args else Kind.LOCAL,
+            partial(_run, "rewind", accepts_args=True),
+            usage="/rewind [检查点 [files|conversation|both] | retry]",
+        )
+    )

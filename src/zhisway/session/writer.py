@@ -146,7 +146,7 @@ def _encode(record: Record, secrets: tuple[str, ...]) -> bytes:
         data.update(
             checkpoint=record.checkpoint_id,
             file_head=record.file_head,
-            label=mask_credentials(record.label, secrets),
+            label=mask_credentials(record.label, secrets)[:72],
         )
     elif record.kind == "rewind":
         data.update(
