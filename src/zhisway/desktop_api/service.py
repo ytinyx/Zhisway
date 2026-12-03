@@ -1,5 +1,6 @@
 import asyncio
 import json
+from collections import deque
 from contextlib import aclosing
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -21,6 +22,7 @@ from ..permission import Mode, Outcome
 from ..session import list_sessions, load_session
 from ..worktree.models import WorktreeError
 from ..worktree.session import Selection
+from .run_changes import ObservedWrite
 from .runs import Approval, Run, TextRedactor
 
 
@@ -185,6 +187,7 @@ class DesktopService:
             loaded = None
         secrets = self.secrets(wid)
         run = self.latest(wid, sid)
+        activity_run_id = run.id if run else None
         same_session = self.current is not None and self.current[0] == (wid, sid)
         current = self.current[1] if same_session and self.current is not None else None
         if run and run.status == "finished" and run.saved and not current:
@@ -212,6 +215,7 @@ class DesktopService:
                     secrets,
                 ),
                 "run": run.snapshot() if run else None,
+                "activity_run_id": activity_run_id,
             },
             secrets,
         )
@@ -360,6 +364,30 @@ class DesktopService:
         outcome = "error"
         secrets = self.secrets(run.workspace_id)
         redactor = TextRedactor(secrets)
+        observations: deque[ObservedWrite | None] = deque()
+        loop = asyncio.get_running_loop()
+
+        def enqueue(observation: ObservedWrite | None):
+            observations.append(observation)
+            loop.call_soon_threadsafe(drain_observations)
+
+        def observe(call_id, checkout, transaction, change, before, after):
+            enqueue(
+                ObservedWrite.capture(
+                    call_id, checkout, transaction, change, before, after, secrets
+                )
+            )
+
+        def drain_observations():
+            while observations:
+                observation = observations.popleft()
+                run.effects_possible = True
+                if observation is None:
+                    if run.changes.mark_incomplete():
+                        run.emit("file.coverage", incomplete=True)
+                elif delta := run.changes.record(observation, secrets):
+                    run.emit("file.change", **delta)
+
         try:
             session = await self.activate(run, workspace, original)
             run.saved = session.runtime.saved
@@ -375,7 +403,11 @@ class DesktopService:
             elif reason:
                 outcome = "blocked"
             else:
-                events = session.agent(provider).run(
+                events = session.agent(
+                    provider,
+                    observe_write=observe,
+                    note_untracked=lambda: enqueue(None),
+                ).run(
                     session.conversation,
                     text,
                     Mode.DEFAULT,
@@ -385,6 +417,7 @@ class DesktopService:
                 )
                 async with aclosing(events):
                     async for event in events:
+                        drain_observations()
                         if event.text and (delta := redactor.push(event.text)):
                             run.emit("assistant.delta", text=delta)
                         if (
@@ -436,6 +469,7 @@ class DesktopService:
         except Exception:  # noqa: BLE001 — renderer receives data-safe errors only.
             reason = "本轮无法完成，请检查工作区或模型配置。"
         finally:
+            drain_observations()
             if delta := redactor.flush():
                 run.emit("assistant.delta", text=delta)
             if session is not None:
@@ -470,7 +504,13 @@ class DesktopService:
                     "call_id": tool.call_id,
                     "name": tool.name,
                     "args": tool.args_preview,
-                    "result": {"text": result.content, "is_error": result.is_error}
+                    "result": {
+                        "text": result.content,
+                        "is_error": result.is_error,
+                        "status": tool.status
+                        or ("failed" if result.is_error else "succeeded"),
+                        "exit_code": result.exit_code,
+                    }
                     if result
                     else None,
                 },
@@ -488,6 +528,7 @@ class DesktopService:
                 "args": json.loads(request.details or "{}"),
                 "reason": request.reason,
                 "allow_rule": request.allow_rule if request.allow_forever else "",
+                "operation_dir": request.operation_dir,
             },
             secrets,
         )

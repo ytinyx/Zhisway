@@ -5,10 +5,15 @@ import signal
 import sys
 from collections.abc import Callable
 from contextlib import suppress
+from contextvars import ContextVar
 from pathlib import Path
 
 from . import Result, parse_arguments
 from .read_file import TRUNCATION
+
+BASH_STARTED: ContextVar[Callable[[], None] | None] = ContextVar(
+    "bash_started", default=None
+)
 
 MAX_CHARS = 30_000
 _CAPTURE_BYTES = MAX_CHARS * 4
@@ -24,6 +29,10 @@ class BashTool:
 
     def __init__(self, work_dir: Path) -> None:
         self._work_dir = work_dir
+
+    @property
+    def operation_dir(self) -> Path:
+        return self._work_dir
 
     def name(self) -> str:
         return "bash"
@@ -46,6 +55,8 @@ class BashTool:
         if not command.strip():
             return Result("命令不能为空", is_error=True)
         proc, close_group = await _start_command(command, self._work_dir)
+        if on_start := BASH_STARTED.get():
+            on_start()
         assert proc.stdout is not None and proc.stderr is not None
         collected = asyncio.gather(
             _collect(proc.stdout), _collect(proc.stderr), proc.wait()

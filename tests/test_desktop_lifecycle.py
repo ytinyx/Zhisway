@@ -119,6 +119,7 @@ def test_terminal_outcomes_and_error_after_write(tmp_path, model, monkeypatch):
         assert http.post(path, json={"decision": "always"}).status_code == 200
         final = poll(http, run, lambda value: value["status"] == "finished")
         assert final["outcome"] == "error" and final["effects_possible"]
+        assert [change["path"] for change in final["changes"]] == ["created.txt"]
         assert any(
             "保存失败" in event.get("message", "") for event in final["timeline"]
         )
@@ -186,6 +187,12 @@ def test_worktree_selection_and_confirmation_after_removal(repo, model):  # noqa
         poll(http, run, lambda value: value["status"] == "finished")
         assert Path(http.get(session).json()["operation_path"]) == tree.path
         assert (tree.path / "created.txt").exists()
+        assert [
+            change["path"]
+            for change in poll(http, run, lambda value: value["status"] == "finished")[
+                "changes"
+            ]
+        ] == ["created.txt"]
         assert not (repo / "created.txt").exists()
 
     async def remove_tree():

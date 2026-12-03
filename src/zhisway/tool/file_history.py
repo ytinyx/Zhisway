@@ -125,6 +125,8 @@ class FileHistory:
         *,
         tracked: bool = True,
         writer_owned: bool = True,
+        observe_write: Callable[[str, Change, bytes | None, bytes], None] | None = None,
+        note_untracked: Callable[[], None] | None = None,
     ) -> None:
         self.session = session
         self.root = session.operation_root
@@ -141,6 +143,8 @@ class FileHistory:
         self.coverage_gap = False
         self.tracked = tracked
         self.writer_owned = writer_owned
+        self.observe_write = observe_write
+        self.note_untracked = note_untracked
 
     def _local(self, name: str) -> Path:
         return session_path(self.session.work_dir, *self._parts, name)
@@ -274,7 +278,9 @@ class FileHistory:
             "留存外部编辑后恢复上述任一版本，再输入 /rewind retry。"
         )
 
-    def _settle_local(self) -> None:
+    def _settle_local(
+        self, on_commit: Callable[[dict, Change], None] | None = None
+    ) -> None:
         try:
             record = json.loads(self._local("pending.json").read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -288,6 +294,8 @@ class FileHistory:
                 entries = self._entries()
                 if not entries or entries[-1]["id"] != entry["id"]:
                     _json(self._local("files.json"), [*entries, entry])
+                    if on_commit is not None:
+                        on_commit(entry, change)
             elif current != change.before:
                 raise self._conflict(change)
         elif record["kind"] == "rewind":
@@ -340,12 +348,12 @@ class FileHistory:
         with self._locked():
             self._settle_workspace()
             if not self.tracked or not target.is_relative_to(self.root):
-                return write()
+                return self._untracked(write)
             relative = target.relative_to(self.root).as_posix()
             if any(
                 part.casefold() in (".git", ".zhisway") for part in Path(relative).parts
             ):
-                return write()
+                return self._untracked(write)
             target = self._target(relative)
             before = _image(target)
             mode = before.mode if before else (0 if os.name == "nt" else 0o600)
@@ -365,12 +373,37 @@ class FileHistory:
                 asdict(Change(relative, before, after)), id=uuid4().hex, gap=gap
             )
             self._begin({"kind": "write", "entry": entry})
+
+            def observe(committed: dict, change: Change) -> None:
+                if self.observe_write is None or committed["id"] != entry["id"]:
+                    return
+                before_data = None
+                if change.before is None:
+                    before_data = b""
+                elif not committed["gap"] and change.before.size <= 64 * 1024:
+                    try:
+                        before_data = self._data(change.before)
+                    except (OSError, RuntimeError):
+                        pass
+                self.observe_write(committed["id"], change, before_data, data)
+
             try:
                 result = write()
                 self.coverage_gap = gap
                 return result
             finally:
-                self._settle_local()
+                try:
+                    self._settle_local(observe if self.observe_write else None)
+                except (OSError, RuntimeError):
+                    if self.note_untracked:
+                        self.note_untracked()
+                    raise
+
+    def _untracked[T](self, write: Callable[[], T]) -> T:
+        outcome = write()
+        if outcome is not None and self.note_untracked is not None:
+            self.note_untracked()
+        return outcome
 
     def _prefix(self, entries: list[dict], target: str) -> int:
         if not target:

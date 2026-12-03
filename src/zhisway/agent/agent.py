@@ -63,6 +63,7 @@ from ..subagent.tasks import TaskRun
 from ..teams.context import TeamContext
 from ..tool import Registry, Result, parse_arguments
 from ..tool.agent_tool import HandoffResult
+from ..tool.bash import BASH_STARTED, BashTool
 from ..tool.file_history import ACTIVE_HISTORY, FileHistory
 from ..tool.read_file import ReadFileTool
 from ..tool.registry import execute_tool
@@ -113,6 +114,8 @@ class Agent:
         task_approval: ApprovalSink | None = None,
         worktrees: WorktreeManager | None = None,
         team: TeamContext | None = None,
+        observe_write=None,
+        note_untracked=None,
     ) -> None:
         self._provider = provider
         self._team = team
@@ -140,6 +143,8 @@ class Agent:
         self._task_approval = task_approval
         self._worktrees = worktrees
         self._turn_id = ""
+        self._observe_write = observe_write
+        self._note_untracked = note_untracked
 
     def _spawn_child(
         self,
@@ -720,6 +725,7 @@ class Agent:
                             )
                         )
                     refused: dict[int, Result] = {}
+                    denied: set[int] = set()
                     executable: dict[int, ToolCall | None] = {}
                     for index, (name, args) in zip(batch, descriptions, strict=True):
                         if cancel is not None and cancel.is_set():
@@ -747,6 +753,8 @@ class Agent:
                             reason = reason or "无法验证文件路径"
                             decision = Decision.DENY
                         if decision is Decision.DENY:
+                            if bound is not None:
+                                denied.add(index)
                             refused[index] = Result(
                                 mask_credentials(reason, self._secrets), is_error=True
                             )
@@ -777,6 +785,9 @@ class Agent:
                                     allow_rule=self._allow_rule(bound or call)
                                     if not one_time
                                     else "",
+                                    operation_dir=str(tool.operation_dir)
+                                    if isinstance(tool, BashTool)
+                                    else "",
                                 )
                             )
                             try:
@@ -784,6 +795,7 @@ class Agent:
                             except _TurnCancelled:
                                 break
                             if outcome is Outcome.DENY_ONCE:
+                                denied.add(index)
                                 refused[index] = Result(
                                     "用户拒绝了本次工具调用", is_error=True
                                 )
@@ -933,9 +945,18 @@ class Agent:
                                 )
                             except _TurnCancelled:
                                 pass
+                        status = (
+                            "cancelled"
+                            if result is cancelled_result
+                            else "denied"
+                            if index in denied
+                            else "failed"
+                            if result.is_error or result.exit_code not in (None, 0)
+                            else "succeeded"
+                        )
                         yield Event(
                             tool=ToolEvent(
-                                Phase.END, name, args, result, calls[index].id
+                                Phase.END, name, args, result, calls[index].id, status
                             )
                         )
                 if cancel is not None and cancel.is_set():
@@ -1783,6 +1804,21 @@ class Agent:
                         self._file_session or runtime.session,
                         tracked=track,
                         writer_owned=runtime.writer is not None,
+                        observe_write=(
+                            lambda transaction, change, before, after: (
+                                self._observe_write(
+                                    bound.id,
+                                    (self._file_session or runtime.session).checkout_id,
+                                    transaction,
+                                    change,
+                                    before,
+                                    after,
+                                )
+                            )
+                        )
+                        if self._observe_write
+                        else None,
+                        note_untracked=self._note_untracked,
                     )
                     token = ACTIVE_HISTORY.set(history)
                     try:
@@ -1803,6 +1839,12 @@ class Agent:
                     ):
                         result.content += "\n当前会话存档中断，本次写入无持久回退记录。"
                         runtime.rewind_notice_pending = False
+                elif bound.name == "bash" and self._note_untracked is not None:
+                    token = BASH_STARTED.set(self._note_untracked)
+                    try:
+                        result = await self._registry.execute(bound.name, bound.input)
+                    finally:
+                        BASH_STARTED.reset(token)
                 else:
                     result = await self._registry.execute(bound.name, bound.input)
         except Exception:  # noqa: BLE001

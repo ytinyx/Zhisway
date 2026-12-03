@@ -1,6 +1,7 @@
 from asyncio import Future
 from dataclasses import dataclass
 from enum import Enum
+from typing import Literal
 
 from ..compact.compact import CompactEvent
 from ..llm import Usage
@@ -8,6 +9,8 @@ from ..permission import Outcome
 from ..session import Outcome as TurnOutcome
 from ..subagent.tasks import TaskRun
 from ..tool import Result
+
+ToolStatus = Literal["succeeded", "failed", "denied", "cancelled"]
 
 
 class Phase(Enum):
@@ -22,6 +25,7 @@ class ToolEvent:
     args_preview: str
     result: Result | None = None
     call_id: str = ""
+    status: ToolStatus | None = None
 
 
 @dataclass
@@ -35,6 +39,7 @@ class ApprovalRequest:
     task_id: str = ""
     call_id: str = ""
     allow_rule: str = ""
+    operation_dir: str = ""
 
 
 @dataclass

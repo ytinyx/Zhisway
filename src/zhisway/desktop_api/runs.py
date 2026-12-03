@@ -5,6 +5,7 @@ from typing import Any
 
 from ..agent.event import ApprovalRequest
 from ..llm import mask_credentials
+from .run_changes import RunChanges
 
 
 class TextRedactor:
@@ -57,9 +58,11 @@ class Run:
     sequence: int = 0
     effects_possible: bool = False
     events: deque = field(init=False)
+    changes: RunChanges = field(init=False)
 
     def __post_init__(self) -> None:
         self.events = deque(maxlen=self.buffer_size)
+        self.changes = RunChanges(self.id)
 
     def emit(self, kind: str, **payload: Any) -> None:
         self.sequence += 1
@@ -85,7 +88,14 @@ class Run:
         ):
             entry = self.timeline[-1]
             self.timeline[-1] = {**entry, "text": entry["text"] + event["text"]}
-        elif kind not in {"run.started", "run.stopping", "run.finished", "usage"}:
+        elif kind not in {
+            "run.started",
+            "run.stopping",
+            "run.finished",
+            "usage",
+            "file.change",
+            "file.coverage",
+        }:
             self.timeline.append(event)
 
     def expired(self, after: int) -> bool:
@@ -103,6 +113,8 @@ class Run:
             "message": self.message,
             "saved": self.saved,
             "effects_possible": self.effects_possible,
+            "changes": list(self.changes.rows.values()),
+            "changes_incomplete": self.changes.incomplete,
             "timeline": list(self.timeline),
             "pending": [
                 item.display

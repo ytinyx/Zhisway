@@ -50,7 +50,9 @@ class SharedSession:
     tree: Worktree | None = None
     notices: list[str] = field(default_factory=list)
 
-    def agent(self, provider: Provider) -> Agent:
+    def agent(
+        self, provider: Provider, *, observe_write=None, note_untracked=None
+    ) -> Agent:
         return Agent(
             provider,
             self.registry,
@@ -59,6 +61,8 @@ class SharedSession:
             secrets=self.secrets,
             permission_engine=self.permissions,
             hooks=self.hooks,
+            observe_write=observe_write,
+            note_untracked=note_untracked,
         )
 
     def provider(self, config: ProviderConfig, secrets: tuple[str, ...]) -> Provider:
