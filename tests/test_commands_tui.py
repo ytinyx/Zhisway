@@ -45,7 +45,7 @@ def test_keyboard_completion_fills_then_submits(tmp_path, monkeypatch):
     async def scenario():
         async with app.run_test(size=(60, 26)) as pilot:
             composer = app.query_one("#input", ChatInput)
-            await pilot.press("slash", "s")
+            await pilot.press("slash", "s", "t")
             assert app.query_one("#completion", Static).display
             await pilot.press("tab")
             assert composer.text == "/status"

@@ -14,11 +14,17 @@ from typing import BinaryIO, Literal
 
 from ..compact.state import SessionContext, session_path
 from ..compact.summary_prompt import SummaryMessage
-from ..llm import Message, mask_credentials
+from ..llm import Message, Usage, mask_credentials
 from ..storage import FileLock, try_file_lock
 
 RecordKind = Literal[
-    "message", "turn_end", "rollback", "compact", "resume_boundary", "memory_processed"
+    "message",
+    "turn_end",
+    "rollback",
+    "compact",
+    "resume_boundary",
+    "memory_processed",
+    "usage",
 ]
 Origin = Literal["user", "command"]
 Outcome = Literal["success", "cancelled", "truncated", "empty", "limit", "error"]
@@ -37,6 +43,8 @@ class Record:
     discard_range: tuple[int, int] | None = None
     processed_turn_ids: tuple[str, ...] = ()
     ts: int = field(default_factory=lambda: int(time()))
+    usage: Usage | None = None
+    usage_incomplete: bool = False
 
 
 def _mask_arguments(raw: str, secrets: tuple[str, ...]) -> str:
@@ -119,6 +127,14 @@ def _encode(record: Record, secrets: tuple[str, ...]) -> bytes:
         data["processed_turn_ids"] = [
             mask_credentials(t, secrets) for t in record.processed_turn_ids
         ]
+    elif record.kind == "usage":
+        if record.usage is None:
+            raise ValueError("用量记录缺少 Token 增量")
+        data.update(
+            input_tokens=record.usage.input_tokens,
+            output_tokens=record.usage.output_tokens,
+            incomplete=record.usage_incomplete,
+        )
     return (json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
         "utf-8"
     )
@@ -142,8 +158,12 @@ def archive_path(session: SessionContext) -> Path:
 def lock_session(session: SessionContext) -> FileLock | None:
     # Also validates the ID of contexts constructed directly by a caller.
     SessionContext.open(session.work_dir, session.session_id)
+    return session_lock(session)
+
+
+def session_lock(session: SessionContext) -> FileLock | None:
     path = _managed_file(session, ".locks", session.session_id + ".lock")
-    path.parent.mkdir(exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
     return try_file_lock(path)
 
 

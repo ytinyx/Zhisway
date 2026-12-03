@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 
 from ..compact.state import SessionContext
 from ..compact.summary_prompt import SUMMARY_BRIDGE_TEXT, SummaryMessage
-from ..llm import Message, ToolCall, ToolResult
+from ..llm import Message, ToolCall, ToolResult, Usage
 from ..tool import parse_arguments
 from .writer import OUTCOMES, Record, archive_path
 
@@ -28,6 +28,8 @@ class LoadedSession:
     discard_range: tuple[int, int] | None = None
     title: str | None = None
     model: str | None = None
+    usage: Usage = field(default_factory=Usage)
+    usage_incomplete: bool = True
 
 
 def _utf8_text(value: object) -> str:
@@ -169,6 +171,15 @@ def _decode(data: dict, line: int) -> Record:
         return Record(
             kind, processed_turn_ids=_strings(data["processed_turn_ids"]), ts=ts
         )
+    if kind == "usage":
+        values = (data.get("input_tokens"), data.get("output_tokens"))
+        incomplete = data.get("incomplete")
+        if (
+            any(type(value) is not int or value < 0 for value in values)
+            or type(incomplete) is not bool
+        ):
+            raise ValueError("无效的用量记录")
+        return Record(kind, ts=ts, usage=Usage(*values), usage_incomplete=incomplete)
     if kind not in ("compact", "resume_boundary") or "messages" not in data:
         raise ValueError
     messages = []
@@ -262,6 +273,13 @@ def load_session(session: SessionContext) -> LoadedSession:
     )
     for line, record in records:
         kind, turn = record.kind, record.turn_id
+        if record.usage is not None:
+            loaded.usage = Usage(
+                loaded.usage.input_tokens + record.usage.input_tokens,
+                loaded.usage.output_tokens + record.usage.output_tokens,
+            )
+            loaded.usage_incomplete = record.usage_incomplete
+            continue
         if kind in ("compact", "resume_boundary"):
             if line == history_start:
                 loaded.messages = list(record.messages)

@@ -21,7 +21,7 @@ from ..compact.const import automatic_threshold
 from ..compact.layer1 import offload_and_snip
 from ..compact.token import estimate_tokens
 from ..conversation import Conversation
-from ..llm import Provider
+from ..llm import Provider, Usage
 from ..memory import MemoryManager
 from ..session import Record, SessionContext, SessionInfo, SessionWriter, load_session
 from ..tool import Registry
@@ -36,6 +36,8 @@ class ResumeCandidate:
     conversation: Conversation
     runtime: SessionRuntime
     notices: list[str]
+    usage: Usage
+    usage_incomplete: bool
 
 
 def _check_cancel(cancel: asyncio.Event | None) -> None:
@@ -123,7 +125,9 @@ async def prepare_resume(
         if reminder:
             notices.append(reminder)
         runtime.writer = writer
-        return ResumeCandidate(conv, runtime, notices)
+        return ResumeCandidate(
+            conv, runtime, notices, loaded.usage, loaded.usage_incomplete
+        )
     except BaseException:
         await writer.aclose()
         _check_cancel(cancel)

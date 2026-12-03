@@ -38,6 +38,7 @@ from ..session import (
 from ..tool import Registry, Result
 from .commands import TerminalCommands
 from .complete import CompletionMenu
+from .dialogs import ConfirmAction
 from .resume import ResumeError, ResumePicker, prepare_resume
 from .select import provider_at, provider_options
 from .stream import _consume_agent_events, _consume_compact, _refresh_streaming, _tick
@@ -251,6 +252,7 @@ class ZhiswayApp(App[None]):
         self._turn_cancel: asyncio.Event | None = None
         self._iteration = 0
         self._usage = Usage()
+        self._usage_incomplete = False
         self._spinner_index = 0
         self._stream_task: asyncio.Task[None] | None = None
         self._timer: Timer | None = None
@@ -342,7 +344,11 @@ class ZhiswayApp(App[None]):
         await self.submit(event.text)
 
     async def submit(self, text: str) -> None:
-        if not text.strip() or self.state is SessionState.SELECTING:
+        if (
+            not text.strip()
+            or self.state is SessionState.SELECTING
+            or isinstance(self.screen, ConfirmAction)
+        ):
             return
         parsed = parse_command(text)
         composer = self.query_one("#input", ChatInput)
@@ -416,6 +422,7 @@ class ZhiswayApp(App[None]):
             self._end_picker()
             self._append_log(Text("已在当前会话中。", style="dim"))
             return
+        self.state = SessionState.RESUMING
         self.query_one(ResumePicker).display = False
         self.query_one("#composer").display = True
         self.query_one("#input", ChatInput).focus()
@@ -453,7 +460,8 @@ class ZhiswayApp(App[None]):
             self._session = candidate.runtime.session
             self.conv = candidate.conversation
             self._scheduler.activate(candidate.runtime)
-            self._usage = Usage()
+            self._usage = candidate.usage
+            self._usage_incomplete = candidate.usage_incomplete
             self._refresh_status()
             self._replay_history()
             for notice in candidate.notices:
@@ -468,6 +476,40 @@ class ZhiswayApp(App[None]):
             self._resume_task = None
             self._resume_cancel = None
             self._end_picker()
+
+    async def _new_session(self) -> None:
+        previous = self._runtime
+        if previous is None:
+            self._command_ui.output("当前会话没有可用的存档目录。")
+            return
+        try:
+            session = SessionContext.create(previous.session.work_dir)
+            writer = SessionWriter.open(session, secrets=self._secrets)
+            if writer is None:
+                raise OSError("新会话已被占用")
+        except (OSError, ValueError, RuntimeError):
+            self._command_ui.output("无法开启新存档，当前会话继续保留。")
+            return
+        runtime = SessionRuntime(
+            session,
+            previous.context_window,
+            writer=writer,
+            instructions=previous.instructions,
+            memory=previous.memory,
+            scheduler=self._scheduler,
+        )
+        self._runtime, self._session, self.conv = runtime, session, Conversation()
+        self._scheduler.activate(runtime)
+        self._usage = Usage()
+        self._usage_incomplete = False
+        self._iteration = 0
+        self.query_one("#log", RichLog).clear()
+        self._refresh_status()
+        self._command_ui.output(f"已开启新会话 {session.session_id}。")
+        try:
+            await previous.close_writer()
+        except OSError:
+            self._command_ui.output("关闭原会话存档时出错，当前已进入新会话。")
 
     def _replay_history(self) -> None:
         log = self.query_one("#log", RichLog)
@@ -631,6 +673,9 @@ class ZhiswayApp(App[None]):
             self._turn_cancel.set()
 
     def action_cancel_or_dismiss_completion(self) -> None:
+        if isinstance(self.screen, ConfirmAction):
+            self.screen.action_cancel()
+            return
         composer = self.query_one("#input", ChatInput)
         menu = self.query_one("#completion", CompletionMenu)
         if menu.display and composer.has_focus:

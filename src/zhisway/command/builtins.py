@@ -40,6 +40,15 @@ def _plan_kind(args: str) -> Kind:
     return Kind.PROMPT if args else Kind.UI
 
 
+def _session_kind(args: str) -> Kind:
+    parts = args.split(maxsplit=1)
+    return (
+        Kind.UI
+        if parts and parts[0].casefold() in {"delete", "resume", "new"}
+        else Kind.LOCAL
+    )
+
+
 def register_builtins(registry: CommandRegistry) -> None:
     registry.register(
         Command(
@@ -52,6 +61,7 @@ def register_builtins(registry: CommandRegistry) -> None:
         )
     )
     for name, description, kind, aliases in (
+        ("clear", "清空界面并开启新会话", Kind.UI, ()),
         ("compact", "手动压缩上下文", Kind.UI, ("c",)),
         ("do", "按计划开始执行", Kind.PROMPT, ()),
         ("exit", "退出终端会话", Kind.UI, ()),
@@ -79,5 +89,14 @@ def register_builtins(registry: CommandRegistry) -> None:
             Kind.PROMPT,
             partial(_run, "review", accepts_args=True),
             usage="/review [关注点]",
+        )
+    )
+    registry.register(
+        Command(
+            "session",
+            "管理会话存档",
+            _session_kind,
+            partial(_run, "session", accepts_args=True),
+            usage="/session [list | resume <ID> | new | delete <ID>]",
         )
     )

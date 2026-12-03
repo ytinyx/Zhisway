@@ -13,7 +13,7 @@ from .. import __version__
 from ..agent import Agent, Phase
 from ..compact.compact import CompactEvent, TriggerKind
 from ..llm import ProviderError, Usage
-from ..session import Origin
+from ..session import Origin, Record
 from .view import (
     error_block,
     render_markdown,
@@ -128,6 +128,14 @@ async def _consume_agent_events(
                     app._iteration = event.iter
                     _refresh_streaming(app)
                 if event.usage is not None:
+                    if app._runtime is not None:
+                        await app._runtime.archive(
+                            Record(
+                                "usage",
+                                usage=event.usage,
+                                usage_incomplete=app._usage_incomplete,
+                            )
+                        )
                     app._usage = Usage(
                         app._usage.input_tokens + event.usage.input_tokens,
                         app._usage.output_tokens + event.usage.output_tokens,
