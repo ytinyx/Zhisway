@@ -1,0 +1,401 @@
+"""Journal workspace changes made by built-in file tools."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import stat
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from uuid import uuid4
+
+from ..compact.state import SessionContext, session_path
+from ..session.load import load_session
+from ..session.writer import session_lock
+from ..storage import try_file_lock
+
+MAX_VERSION_BYTES = 16 * 1024**2
+MAX_SESSION_BYTES = 256 * 1024**2
+_ID = re.compile(r"[0-9a-f]{32}")
+_DIGEST = re.compile(r"[0-9a-f]{64}")
+ACTIVE_HISTORY: ContextVar[FileHistory | None] = ContextVar(
+    "file_history", default=None
+)
+
+
+class HistoryError(OSError):
+    """A safe summary for a failed checkpoint operation."""
+
+
+@dataclass(frozen=True, slots=True)
+class Image:
+    digest: str
+    size: int
+    mode: int
+
+    @classmethod
+    def parse(cls, raw: dict | None) -> Image | None:
+        if raw is None:
+            return None
+        image = cls(**raw)
+        if (
+            not _DIGEST.fullmatch(image.digest)
+            or type(image.size) is not int
+            or image.size < 0
+            or type(image.mode) is not int
+            or not 0 <= image.mode <= 0o7777
+        ):
+            raise HistoryError("回退文件版本记录损坏。")
+        return image
+
+
+@dataclass(frozen=True, slots=True)
+class Change:
+    path: str
+    before: Image | None
+    after: Image | None
+
+    @classmethod
+    def parse(cls, raw: dict) -> Change:
+        return cls(raw["path"], Image.parse(raw["before"]), Image.parse(raw["after"]))
+
+
+@dataclass(frozen=True, slots=True)
+class FilePlan:
+    start: str
+    target: str
+    changes: tuple[Change, ...]
+
+
+def _replace(path: Path, data: bytes, mode: int | None = None) -> None:
+    temporary = None
+    try:
+        with NamedTemporaryFile(
+            dir=path.parent, prefix=".zhisway-", delete=False
+        ) as file:
+            temporary = Path(file.name)
+            file.write(data)
+            if mode is not None and os.name != "nt":
+                os.chmod(temporary, mode)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _json(path: Path, value: object) -> None:
+    _replace(path, json.dumps(value, ensure_ascii=False).encode("utf-8"))
+
+
+def _image(path: Path) -> Image | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or path.is_symlink():
+        raise HistoryError("回退目标需要是独立的普通文件。")
+    with path.open("rb") as stream:
+        original = os.fstat(stream.fileno())
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        current = path.lstat()
+    if (original.st_ino, original.st_mtime_ns, original.st_size, original.st_mode) != (
+        current.st_ino,
+        current.st_mtime_ns,
+        current.st_size,
+        current.st_mode,
+    ) or info.st_ino != original.st_ino:
+        raise HistoryError(f"文件在读取期间发生外部修改：{path.name}")
+    return Image(
+        digest, current.st_size, stat.S_IMODE(current.st_mode) if os.name != "nt" else 0
+    )
+
+
+class FileHistory:
+    def __init__(self, session: SessionContext) -> None:
+        self.session = session
+        self.root = session.work_dir
+        self.directory = session_path(self.root, session.session_id, "checkpoints")
+        self.pending = self.directory / "pending.json"
+        self.pointer = session_path(self.root, ".locks", "workspace.pending")
+        self.coverage_gap = False
+
+    def _local(self, name: str) -> Path:
+        return session_path(self.root, self.session.session_id, "checkpoints", name)
+
+    def _target(self, relative: str) -> Path:
+        path = Path(relative)
+        if (
+            path.is_absolute()
+            or not path.parts
+            or path.drive
+            or ".." in path.parts
+            or any(part.casefold() in (".git", ".zhisway") for part in path.parts)
+        ):
+            raise HistoryError("回退文件路径超出受管范围。")
+        target = self.root / path
+        if target.resolve() != target:
+            raise HistoryError(f"文件路径发生重定向：{relative}")
+        return target
+
+    def _entries(self) -> list[dict]:
+        try:
+            raw = json.loads(self._local("files.json").read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return []
+        if not isinstance(raw, list) or any(
+            not isinstance(item, dict) or not _ID.fullmatch(item.get("id", ""))
+            for item in raw
+        ):
+            raise HistoryError("文件变更链记录损坏。")
+        return raw
+
+    def head(self) -> str:
+        entries = self._entries()
+        return entries[-1]["id"] if entries else ""
+
+    def _backup(self, target: Path, image: Image | None) -> None:
+        if image is None:
+            return
+        if image.size > MAX_VERSION_BYTES:
+            raise HistoryError("文件版本超过备份容量。")
+        name = "image-" + image.digest
+        file = self._local(name)
+        if file.is_file():
+            self._data(image)
+            return
+        total = sum(p.stat().st_size for p in self.directory.glob("image-*"))
+        if total + image.size > MAX_SESSION_BYTES:
+            raise HistoryError("会话文件备份容量不足。")
+        with target.open("rb") as stream:
+            data = stream.read(MAX_VERSION_BYTES + 1)
+        if len(data) != image.size or hashlib.sha256(data).hexdigest() != image.digest:
+            raise HistoryError(f"文件在备份期间发生外部修改：{target.name}")
+        _replace(file, data, 0o600)
+
+    def _data(self, image: Image) -> bytes:
+        if image.size > MAX_VERSION_BYTES:
+            raise HistoryError("备份版本超过容量上限。")
+        path = self._local("image-" + image.digest)
+        if not path.is_file() or path.stat().st_nlink != 1:
+            raise HistoryError(f"备份缺失：{path.name}")
+        with path.open("rb") as stream:
+            data = stream.read(MAX_VERSION_BYTES + 1)
+        if len(data) != image.size or hashlib.sha256(data).hexdigest() != image.digest:
+            raise HistoryError(f"备份损坏：{path.name}")
+        return data
+
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
+        path = session_path(self.root, ".locks", "workspace.lock")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lock = try_file_lock(path)
+        if lock is None:
+            raise HistoryError("当前工作区正在写入，请稍后重试。")
+        try:
+            yield
+        finally:
+            lock.close()
+
+    def _begin(self, record: dict) -> None:
+        self.directory.mkdir(parents=True, exist_ok=True)
+        _replace(self.pointer, self.session.session_id.encode("ascii"), 0o600)
+        _json(self._local("pending.json"), record)
+
+    def _finish(self) -> None:
+        self._local("pending.json").unlink(missing_ok=True)
+        self.pointer.unlink(missing_ok=True)
+
+    def _prune_unused_images(self) -> None:
+        referenced = {
+            "image-" + item["before"]["digest"]
+            for item in self._entries()
+            if item.get("before") is not None and not item.get("gap")
+        }
+        for path in self.directory.glob("image-*"):
+            if path.name not in referenced:
+                try:
+                    self._local(path.name).unlink(missing_ok=True)
+                except (OSError, RuntimeError):
+                    continue
+
+    def _apply(self, change: Change) -> None:
+        target = self._target(change.path)
+        actual = _image(target)
+        if actual == change.after:
+            return
+        if actual != change.before:
+            raise HistoryError(f"存在外部版本冲突：{change.path}")
+        if change.after is None:
+            target.unlink()
+        else:
+            data = self._data(change.after)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if _image(self._target(change.path)) != change.before:
+                raise HistoryError(f"存在外部版本冲突：{change.path}")
+            _replace(target, data, change.after.mode)
+
+    def _settle_local(self) -> None:
+        try:
+            record = json.loads(self._local("pending.json").read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            self._finish()
+            return
+        if record["kind"] == "write":
+            entry = record["entry"]
+            change = Change.parse(entry)
+            current = _image(self._target(change.path))
+            if current == change.after and change.after != change.before:
+                entries = self._entries()
+                if not entries or entries[-1]["id"] != entry["id"]:
+                    _json(self._local("files.json"), [*entries, entry])
+            elif current != change.before:
+                raise HistoryError(f"存在外部版本冲突：{change.path}")
+        elif record["kind"] == "rewind":
+            committed = record["id"] in load_session(self.session).committed_rewinds
+            changes = tuple(Change.parse(item) for item in record["changes"])
+            if committed:
+                for change in changes:
+                    self._apply(change)
+                _json(self._local("files.json"), record["entries"])
+            else:
+                for change in reversed(changes):
+                    self._apply(Change(change.path, change.after, change.before))
+        else:
+            raise HistoryError("未结算的文件事务记录无效。")
+        self._finish()
+        self._prune_unused_images()
+
+    def _settle_workspace(self) -> None:
+        try:
+            owner = self.pointer.read_text(encoding="ascii").strip()
+        except FileNotFoundError:
+            if self._local("pending.json").exists():
+                self._settle_local()
+            return
+        if owner == self.session.session_id:
+            self._settle_local()
+            return
+        other = SessionContext.open(self.root, owner)
+        lock = session_lock(other)
+        if lock is None:
+            raise HistoryError(f"会话 {owner} 正在处理文件事务，请稍后重试。")
+        try:
+            FileHistory(other)._settle_local()
+        finally:
+            lock.close()
+
+    def settle(self) -> None:
+        with self._locked():
+            self._settle_workspace()
+
+    def track_write[T](self, target: Path, data: bytes, write: Callable[[], T]) -> T:
+        if not target.is_relative_to(self.root):
+            return write()
+        relative = target.relative_to(self.root).as_posix()
+        if any(
+            part.casefold() in (".git", ".zhisway") for part in Path(relative).parts
+        ):
+            return write()
+        with self._locked():
+            self._settle_workspace()
+            target = self._target(relative)
+            before = _image(target)
+            mode = before.mode if before else (0 if os.name == "nt" else 0o600)
+            after = Image(hashlib.sha256(data).hexdigest(), len(data), mode)
+            if before == after:
+                return write()
+            self.directory.mkdir(parents=True, exist_ok=True)
+            gap = len(data) > MAX_VERSION_BYTES
+            if not gap:
+                try:
+                    self._backup(target, before)
+                except HistoryError as error:
+                    if "容量" not in str(error):
+                        raise
+                    gap = True
+            entry = dict(
+                asdict(Change(relative, before, after)), id=uuid4().hex, gap=gap
+            )
+            self._begin({"kind": "write", "entry": entry})
+            try:
+                result = write()
+                self.coverage_gap = gap
+                return result
+            finally:
+                self._settle_local()
+
+    def _prefix(self, entries: list[dict], target: str) -> int:
+        if not target:
+            return 0
+        for index, entry in enumerate(entries, start=1):
+            if entry["id"] == target:
+                return index
+        raise HistoryError("该检查点已不在有效文件变更链上。")
+
+    def preview(self, target: str) -> FilePlan:
+        entries = self._entries()
+        start = entries[-1]["id"] if entries else ""
+        prefix = self._prefix(entries, target)
+        changes: dict[str, Change] = {}
+        for item in reversed(entries[prefix:]):
+            if item.get("gap"):
+                raise HistoryError("文件变更链存在备份覆盖缺口。")
+            change = Change.parse(item)
+            previous = changes.get(change.path)
+            actual = previous.after if previous else _image(self._target(change.path))
+            if actual != change.after:
+                raise HistoryError(f"存在外部修改或版本缺口：{change.path}")
+            if change.before is not None:
+                self._data(change.before)
+            changes[change.path] = Change(
+                change.path,
+                previous.before if previous else actual,
+                change.before,
+            )
+        return FilePlan(
+            start,
+            target,
+            tuple(
+                change for change in changes.values() if change.before != change.after
+            ),
+        )
+
+    def rewind(
+        self,
+        plan: FilePlan,
+        transaction: str,
+        commit: Callable[[], None],
+    ) -> tuple[Path, ...]:
+        with self._locked():
+            self._settle_workspace()
+            if self.preview(plan.target) != plan:
+                raise HistoryError("文件计划已变化，请重新预览和确认。")
+            self.directory.mkdir(parents=True, exist_ok=True)
+            entries = self._entries()[: self._prefix(self._entries(), plan.target)]
+            for change in plan.changes:
+                self._backup(self._target(change.path), change.before)
+            self._begin(
+                {
+                    "kind": "rewind",
+                    "id": transaction,
+                    "entries": entries,
+                    "changes": [asdict(change) for change in plan.changes],
+                }
+            )
+            try:
+                for change in plan.changes:
+                    self._apply(change)
+                commit()
+            except Exception:
+                self._settle_local()
+                raise
+            self._settle_local()
+            return tuple(self._target(change.path) for change in plan.changes)

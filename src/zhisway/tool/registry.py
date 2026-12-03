@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Literal, Protocol
 
 from ..llm import ToolDefinition
+from .file_state_cache import FileStateCache
 
 DEFAULT_TIMEOUT = 30.0
 SKIP_DIRS = frozenset(
@@ -58,10 +59,15 @@ def parse_arguments(args: str) -> dict[str, Any]:
 
 
 class Registry:
-    def __init__(self) -> None:
+    def __init__(self, *, file_state_cache: FileStateCache | None = None) -> None:
         self._tools: dict[str, Tool] = {}
         self._deferred: set[str] = set()
         self._active: set[str] = set()
+        self._file_state_cache = file_state_cache
+
+    def invalidate_file_reads(self) -> None:
+        if self._file_state_cache is not None:
+            self._file_state_cache.invalidate()
 
     def register(self, tool: Tool, *, deferred: bool = False) -> None:
         name = tool.name()
@@ -205,14 +211,13 @@ async def _run_tool(tool: Tool, payload: str, timeout: float) -> Result:
 def new_default_registry(work_dir: Path) -> Registry:
     from .bash import BashTool
     from .edit_file import EditFileTool
-    from .file_state_cache import FileStateCache
     from .glob_tool import GlobTool
     from .grep_tool import GrepTool
     from .read_file import ReadFileTool
     from .write_file import WriteFileTool
 
-    registry = Registry()
     file_state = FileStateCache()
+    registry = Registry(file_state_cache=file_state)
     for tool in (
         ReadFileTool(work_dir, file_state_cache=file_state),
         WriteFileTool(work_dir, file_state_cache=file_state),

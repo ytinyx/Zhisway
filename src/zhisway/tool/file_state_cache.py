@@ -44,6 +44,9 @@ class FileStateCache:
     def record(self, path: Path, version: FileVersion) -> None:
         self._versions[path] = version
 
+    def invalidate(self) -> None:
+        self._versions.clear()
+
     async def require_read(
         self, path: Path, *, allow_create: bool = False
     ) -> FileVersion | None:

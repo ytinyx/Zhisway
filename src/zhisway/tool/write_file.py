@@ -8,6 +8,7 @@ from tempfile import NamedTemporaryFile
 from threading import Lock
 
 from . import Result, parse_arguments
+from .file_history import ACTIVE_HISTORY, HistoryError
 from .file_state_cache import (
     FileStateCache,
     FileStateError,
@@ -89,14 +90,25 @@ async def _write_bytes(
                 with suppress(FileNotFoundError):
                     os.chmod(temporary, stat.S_IMODE(target.stat().st_mode))
             version = FileVersion.from_stat(temporary.stat())
-            if check_current is not None:
-                check_current()
-            with gate:
-                if cancelled:
-                    return None
-                replacing = True
-            os.replace(temporary, target)
-            return version
+
+            def replace() -> FileVersion | None:
+                nonlocal replacing
+                if check_current is not None:
+                    check_current()
+                with gate:
+                    if cancelled:
+                        return None
+                    replacing = True
+                os.replace(temporary, target)
+                return version
+
+            history = ACTIVE_HISTORY.get()
+            if history is not None:
+                try:
+                    return history.track_write(target, data, replace)
+                except HistoryError as error:
+                    raise FileStateError(str(error)) from error
+            return replace()
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)

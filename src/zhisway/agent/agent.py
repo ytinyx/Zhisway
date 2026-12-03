@@ -37,6 +37,7 @@ from ..session import Origin, Record
 from ..session import Outcome as TurnOutcome
 from ..session.rewind import checkpoint_record
 from ..tool import Registry, Result, parse_arguments
+from ..tool.file_history import ACTIVE_HISTORY, FileHistory
 from ..tool.registry import execute_tool
 from .event import ApprovalRequest, Event, Phase, ToolEvent
 from .runtime import SessionRuntime
@@ -108,6 +109,12 @@ class Agent:
         runtime = self._runtime
         turn = Turn(conv, runtime, self._provider, question, origin)
         if runtime is not None and runtime.writer is not None:
+            try:
+                runtime.file_head = await asyncio.to_thread(
+                    FileHistory(runtime.session).head
+                )
+            except (OSError, RuntimeError, ValueError):
+                runtime.file_head = "f" * 32
             await runtime.archive(checkpoint_record(question, runtime.file_head))
         staged = turn.staged
         await turn.append(Message("user", question))
@@ -654,7 +661,24 @@ class Agent:
                     ToolSearch(self._registry, read_only=True), bound.input
                 )
             else:
-                result = await self._registry.execute(bound.name, bound.input)
+                runtime = self._runtime
+                if (
+                    runtime is not None
+                    and runtime.writer is not None
+                    and bound.name in {"write_file", "edit_file"}
+                ):
+                    history = FileHistory(runtime.session)
+                    token = ACTIVE_HISTORY.set(history)
+                    try:
+                        result = await self._registry.execute(bound.name, bound.input)
+                    finally:
+                        ACTIVE_HISTORY.reset(token)
+                    if not result.is_error and history.coverage_gap:
+                        result.content += (
+                            "\n本次写入超出文件备份额度，无法跨过该位置恢复文件。"
+                        )
+                else:
+                    result = await self._registry.execute(bound.name, bound.input)
         except Exception:  # noqa: BLE001
             return Result("工具执行失败", is_error=True)
         return Result(
