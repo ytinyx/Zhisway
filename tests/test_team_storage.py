@@ -134,3 +134,24 @@ def test_atomic_team_write_retries_temporary_windows_sharing_violation(
     persistence.write(path, {"state": "cleanup_pending"})
     assert persistence.read(path) == {"state": "cleanup_pending"}
     assert attempts == [path, path]
+
+
+def test_windows_extended_prefix_on_same_lock_is_not_redirect(tmp_path, monkeypatch):
+    import os
+
+    import pytest
+
+    from zhisway.teams.persistence import safe_path
+
+    if os.name != "nt":
+        pytest.skip("Windows uses extended path prefixes")
+    original = type(tmp_path).resolve
+    target = tmp_path / "mailbox" / "bob.lock"
+
+    def extended(path, *args, **kwargs):
+        if path == target:
+            return type(path)("\\\\?\\" + str(target))
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(type(tmp_path), "resolve", extended)
+    assert safe_path(target) == target

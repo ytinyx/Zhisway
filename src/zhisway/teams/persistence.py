@@ -9,7 +9,14 @@ from .models import Team, TeamError, identifier, key, slug
 
 
 def safe_path(path: Path) -> Path:
-    if path.resolve() != path or path.is_symlink() or path.is_junction():
+    resolved = path.resolve()
+    if (
+        len(path.drive) == 2
+        and resolved.drive.casefold() == ("\\\\?\\" + path.drive).casefold()
+    ):
+        # Windows can add a device prefix while a sibling thread creates the lock.
+        resolved = Path(str(resolved)[4:])
+    if resolved != path or path.is_symlink() or path.is_junction():
         raise TeamError("团队存档路径发生重定向。")
     return path
 
