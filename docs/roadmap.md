@@ -19,7 +19,7 @@ Zhisway 当前聚焦终端编程助手，后续将扩展为桌面通用助手。
 | 09 内置命令 | 统一命令注册、帮助、补全和分发，支持会话与笔记管理，按检查点恢复文件、对话或两者。 | [设计](superpowers/sprint-09-内置命令/设计.md) · [实施计划](superpowers/sprint-09-内置命令/实施计划.md) | 两个终端入口已验收三种回退与重启恢复。两套 DeepSeek 协议完成真实审查回合，图形窗口操作待验 · [验收记录](superpowers/sprint-09-内置命令/验收记录.md) |
 | 10 技能系统 | 三层技能目录、授权安装、两阶段激活、三档隔离背景和 Markdown、MCP 命令。 | [设计](superpowers/sprint-10-技能系统/设计.md) · [实施计划](superpowers/sprint-10-技能系统/实施计划.md) | 两个终端入口通过 ConPTY 验收。两种 DeepSeek 协议均实测自然语言激活和 `full` 隔离。公开 GitHub 和单文件安装已验证，Skills.sh 完整公网安装及图形窗口交互待复验 · [验收记录](superpowers/sprint-10-技能系统/验收记录.md) |
 | 11 生命周期钩子 | 11 个生命周期事件、前置拦截、请求提醒、项目 Shell 与 HTTP 授权。 | [设计](superpowers/sprint-11-生命周期钩子/设计.md) · [实施计划](superpowers/sprint-11-生命周期钩子/实施计划.md) | 17 项验收覆盖权限、事件和 Windows ConPTY 两入口。两种 DeepSeek 协议均实测首轮提醒及同 ID 拒绝回执。图形窗口交互待验，子 Agent 实际调度由 Sprint 12 接续 · [验收记录](superpowers/sprint-11-生命周期钩子/验收记录.md) |
-| 12 子 Agent | 创建子 Agent，把独立任务的执行结果交还主 Agent。 | — | 待设计 |
+| 12 子 Agent | 支持定义式和 Fork 任务、前后台移交、审批、取消、续派及完成提醒。 | [设计](superpowers/sprint-12-子Agent/设计.md) | 设计待确认 |
 | 13 Worktree | 用 Git 工作树隔离并行开发的变更。 | — | 待设计 |
 | 14 Agent Teams | 组织长期协作的成员、任务及消息。 | — | 待设计 |
 
