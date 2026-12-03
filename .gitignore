@@ -18,3 +18,4 @@ __pycache__/
 /build/
 /dist/
 /.zhisway/migration/
+/.zhisway/worktrees/

@@ -30,10 +30,18 @@ def effective_context_window(provider: ProviderConfig) -> int:
     return DEFAULT_ANTHROPIC_CONTEXT_WINDOW
 
 
+@dataclass(frozen=True, slots=True)
+class WorktreeConfig:
+    symlink_directories: tuple[str, ...] = ()
+    copy_ignored: bool = False
+    configure_git_hooks: bool = False
+
+
 @dataclass
 class Config:
     providers: list[ProviderConfig]
     enable_subagent_background: bool = True
+    worktree: WorktreeConfig = field(default_factory=WorktreeConfig)
 
 
 class ConfigError(Exception):
@@ -72,7 +80,23 @@ def _from_dict(data: object) -> Config:
     return Config(
         [_parse_provider(item, index) for index, item in enumerate(providers)],
         background,
+        _worktree(data.get("worktree", {})),
     )
+
+
+def _worktree(data: object) -> WorktreeConfig:
+    if not isinstance(data, dict):
+        raise ConfigError("worktree 必须是一个配置对象")
+    directories = data.get("symlink_directories", [])
+    copy_ignored = data.get("copy_ignored", False)
+    configure_hooks = data.get("configure_git_hooks", False)
+    if not isinstance(directories, list) or not all(
+        isinstance(item, str) for item in directories
+    ):
+        raise ConfigError("worktree.symlink_directories 必须是路径列表")
+    if type(copy_ignored) is not bool or type(configure_hooks) is not bool:
+        raise ConfigError("worktree 的开关必须是布尔值")
+    return WorktreeConfig(tuple(directories), copy_ignored, configure_hooks)
 
 
 def _parse_provider(item: object, index: int) -> ProviderConfig:

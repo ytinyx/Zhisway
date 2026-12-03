@@ -7,11 +7,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
+from zhisway.config import WorktreeConfig
 from zhisway.storage import FileLock, atomic_write_text, try_file_lock
 
 from .changes import protected_tip
 from .cleanup import cleanup_error, stale
 from .models import Removal, Worktree, WorktreeError
+from .setup import local_path, prepare_tree
 from .slug import TEMPORARY, flatten
 
 
@@ -79,6 +81,7 @@ def timestamp() -> str:
 
 class Manager:
     def __init__(self, root: Path, common: Path, guard: FileLock) -> None:
+        self.config = WorktreeConfig()
         self.root = root
         self.common = common
         self.directory = root / ".zhisway" / "worktrees"
@@ -91,7 +94,9 @@ class Manager:
         self._read()
 
     @classmethod
-    async def open(cls, source: Path) -> "Manager":
+    async def open(
+        cls, source: Path, config: WorktreeConfig | None = None
+    ) -> "Manager":
         source = source.resolve()
         if (await git(source, "rev-parse", "--is-inside-work-tree")).strip() != "true":
             raise WorktreeError("当前目录不是 Git 工作区。")
@@ -110,7 +115,9 @@ class Manager:
         if lock is None:
             raise WorktreeError("此仓库的工作树正由另一 Zhisway 进程管理。")
         try:
-            return cls(root, common, lock)
+            manager = cls(root, common, lock)
+            manager.config = config or WorktreeConfig()
+            return manager
         except BaseException:
             lock.close()
             raise
@@ -274,6 +281,8 @@ class Manager:
             except WorktreeError as error:
                 self._trees.pop(name.casefold(), None)
                 raise WorktreeError(f"工作树已在 {path} 创建。{error}") from error
+            await prepare_tree(tree, self.config, git)
+            self._save()
             return tree
 
     async def acquire(
@@ -334,6 +343,12 @@ class Manager:
             if discard
             else await protected_tip(tree, git)
         )
+        if not discard:
+            for key in tree.prepared:
+                try:
+                    local_path(tree.path, key, leaf_link=True).unlink(missing_ok=True)
+                except OSError as error:
+                    raise WorktreeError("无法移除准备产物，保留工作树。") from error
         flags = ("--force",) if discard else ()
         await git(self.root, "worktree", "remove", *flags, str(tree.path))
         tree.incomplete = True
