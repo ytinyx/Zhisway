@@ -13,14 +13,16 @@ async function host(t) {
   const first = path.join(data, 'first')
   const alias = path.join(data, 'alias')
   const second = path.join(data, 'second')
-  await Promise.all([fs.mkdir(first), fs.mkdir(alias), fs.mkdir(second)])
+  const secondAlias = path.join(data, 'second-alias')
+  const third = path.join(data, 'third')
+  await Promise.all([first, alias, second, secondAlias, third].map(folder => fs.mkdir(folder)))
   const settings = path.join(data, 'workspaces.json')
   const initial = [{ path: first, root: first }, { path: alias, root: first }, { path: second, root: second }]
   await fs.writeFile(settings, JSON.stringify(initial))
 
   const runtime = { id: 'local', active: null, unsaved: false }
   const calls = []
-  const controls = { failSave: false, picked: first, beforeStart: async () => {} }
+  const controls = { failSave: false, rejectRegistration: false, canceled: false, picked: first, beforeStart: async () => {} }
   const frame = {}
   const webContents = { mainFrame: frame, setWindowOpenHandler() {}, on() {} }
   const handlers = new Map()
@@ -37,7 +39,7 @@ async function host(t) {
         loaded()
       }
     },
-    dialog: { showOpenDialog: async () => ({ canceled: false, filePaths: [controls.picked] }) },
+    dialog: { showOpenDialog: async () => ({ canceled: controls.canceled, filePaths: controls.canceled ? [] : [controls.picked] }) },
     ipcMain: { handle: (name, callback) => handlers.set(name, callback) },
     shell: { openPath: async () => '' },
   }
@@ -46,9 +48,12 @@ async function host(t) {
     async request(route, body, method) {
       calls.push({ route, body, method })
       if (route === '/runtime') return { ok: true, value: { ...runtime } }
-      if (route === '/workspaces') {
-        const root = body.path === second ? second : first
-        return { ok: true, value: { id: root === first ? 'a' : 'b', path: root } }
+      if (route === '/workspaces' || route === '/workspaces/preview') {
+        const root = [second, secondAlias].includes(body.path) ? second : body.path === third ? third : first
+        if (route === '/workspaces/preview') return { ok: true, value: { path: root } }
+        if (controls.rejectRegistration && body.expected_root) return { ok: false, code: 'path', message: '目录已变化。' }
+        if (body.expected_root) assert.equal(body.expected_root, root)
+        return { ok: true, value: { id: root === first ? 'a' : root === second ? 'b' : 'c', path: root, selected_path: body.path } }
       }
       if (route.endsWith('/runs')) {
         await controls.beforeStart()
@@ -78,7 +83,7 @@ async function host(t) {
     return handler({ sender: webContents, senderFrame: frame }, ...args)
   }
   const readSettings = async () => JSON.parse(await fs.readFile(settings, 'utf8'))
-  return { send, readSettings, first, second, runtime, controls, calls }
+  return { send, readSettings, first, alias, second, secondAlias, third, runtime, controls, calls }
 }
 
 test('removing a workspace forgets its canonical registration and keeps its folder', async t => {
@@ -131,4 +136,81 @@ test('a run accepted during a removal request still protects its workspace', asy
   assert.equal((await run).ok, true)
   assert.equal((await removed).ok, false)
   assert.equal((await send('openWorkspaceFolder', 'a')).ok, true)
+})
+
+test('staging is read-only, native cancellation keeps an earlier choice and a new pick replaces it', async t => {
+  const { send, readSettings, third, controls, calls } = await host(t)
+  await send('bootstrap')
+  const before = await readSettings()
+  const requests = calls.length
+  controls.picked = third
+  const staged = await send('pickWorkspaceDirectory', 'a')
+  assert.equal(staged.value.path, third)
+  assert.ok(staged.value.token)
+  assert.deepEqual(await readSettings(), before)
+  assert.equal(calls.length, requests)
+  assert.equal((await send('replaceWorkspaceDirectory', 'b', staged.value.token)).ok, false)
+  controls.canceled = true
+  assert.deepEqual(await send('pickWorkspaceDirectory', 'a'), { ok: true, value: null })
+  assert.deepEqual(await readSettings(), before)
+  const saved = await send('replaceWorkspaceDirectory', 'a', staged.value.token)
+  assert.equal(saved.value.id, 'c')
+  assert.equal((await send('replaceWorkspaceDirectory', 'a', staged.value.token)).ok, false)
+  controls.canceled = false
+  const first = (await send('pickWorkspaceDirectory', 'c')).value
+  const next = (await send('pickWorkspaceDirectory', 'c')).value
+  assert.notEqual(first.token, next.token)
+  assert.equal((await send('replaceWorkspaceDirectory', 'c', first.token)).ok, false)
+  assert.equal((await send('removeWorkspace', 'c')).ok, true)
+  assert.equal((await send('pickWorkspace')).value.id, 'c')
+  assert.equal((await send('replaceWorkspaceDirectory', 'c', next.token)).ok, false)
+})
+
+test('duplicate, protected, and failed directory saves preserve the registered folders', async t => {
+  const { send, readSettings, secondAlias, third, runtime, controls, calls } = await host(t)
+  await send('bootstrap')
+  const before = await readSettings()
+  controls.picked = secondAlias
+  const duplicate = (await send('pickWorkspaceDirectory', 'a')).value
+  assert.equal((await send('replaceWorkspaceDirectory', 'a', duplicate.token)).ok, false)
+  assert.equal(calls.some(call => call.route === '/workspaces' && call.body.path === secondAlias), false)
+  controls.picked = third
+  const staged = (await send('pickWorkspaceDirectory', 'a')).value
+  runtime.active = { workspace_id: 'a', session_id: 'saved', run_id: 'run' }
+  assert.equal((await send('replaceWorkspaceDirectory', 'a', staged.token)).code, 'busy')
+  runtime.active = null
+  runtime.unsaved = true
+  runtime.unsaved_workspace_id = 'a'
+  assert.equal((await send('replaceWorkspaceDirectory', 'a', staged.token)).code, 'unsaved')
+  runtime.unsaved = false
+  controls.failSave = true
+  assert.equal((await send('replaceWorkspaceDirectory', 'a', staged.token)).ok, false)
+  assert.equal(calls.some(call => call.route === '/workspaces' && call.body.path === third), false)
+  controls.failSave = false
+  controls.rejectRegistration = true
+  assert.equal((await send('replaceWorkspaceDirectory', 'a', staged.token)).ok, false)
+  assert.deepEqual(await readSettings(), before)
+  assert.equal((await send('openWorkspaceFolder', 'a')).ok, true)
+  assert.equal((await send('openWorkspaceFolder', 'c')).ok, false)
+})
+
+test('directory replacement preserves recent order, accepts the same root and leaves source files', async t => {
+  const { send, readSettings, first, alias, second, third, controls } = await host(t)
+  await send('bootstrap')
+  controls.picked = alias
+  let choice = (await send('pickWorkspaceDirectory', 'a')).value
+  const aliasResult = await send('replaceWorkspaceDirectory', 'a', choice.token)
+  assert.equal(aliasResult.value.id, 'a')
+  assert.equal(aliasResult.value.selected_path, alias)
+  assert.deepEqual(await readSettings(), [{ path: alias, root: first }, { path: second, root: second }])
+  assert.equal((await send('replaceWorkspaceDirectory', 'a', choice.token)).ok, false)
+
+  controls.picked = third
+  choice = (await send('pickWorkspaceDirectory', 'b')).value
+  assert.equal((await send('replaceWorkspaceDirectory', 'b', choice.token)).value.id, 'c')
+  assert.deepEqual(await readSettings(), [{ path: alias, root: first }, { path: third, root: third }])
+  assert.equal((await send('reloadWorkspace', 'b')).ok, false)
+  assert.equal((await send('openWorkspaceFolder', 'b')).ok, false)
+  assert.ok((await fs.stat(second)).isDirectory())
+  assert.deepEqual((await send('bootstrap')).value.workspaces.map(item => item.id), ['a', 'c'])
 })

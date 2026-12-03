@@ -93,7 +93,7 @@ class DesktopService:
             self.secrets(workspace_id),
         )
 
-    async def register(self, path: str) -> dict:
+    async def _resolve_workspace(self, path: str) -> Workspace:
         try:
             workspace = Workspace.open(Path(path))
             workspace_id = self.paths.get(workspace.root)
@@ -115,6 +115,18 @@ class DesktopService:
                 else "无法打开所选目录。"
             )
             raise RequestError(400, "path", message) from None
+        return workspace
+
+    async def preview_workspace(self, path: str) -> dict:
+        workspace = await self._resolve_workspace(path)
+        return {"path": str(workspace.root)}
+
+    async def register(self, path: str, *, expected_root: str | None = None) -> dict:
+        workspace = await self._resolve_workspace(path)
+        if expected_root is not None and workspace.root != Path(expected_root):
+            raise RequestError(
+                409, "workspace_changed", "所选文件夹已变化，请重新选择。"
+            )
         await asyncio.to_thread(cleanup_deleted, workspace.root)
         workspace_id = self.paths.setdefault(workspace.root, uuid4().hex)
         self.workspaces[workspace_id] = workspace

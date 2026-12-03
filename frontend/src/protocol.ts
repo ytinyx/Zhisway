@@ -119,6 +119,8 @@ export type Active = { workspace_id: string; session_id: string; run_id: string;
 
 type Response<T> = Promise<{ ok: true; value: T } | { ok: false; code?: string; message: string }>
 export type RemoveWorkspace = (workspace: string) => Response<null>
+export type WorkspaceDirectoryChoice = { path: string; token: string }
+export type EditWorkspace = (workspace: Workspace, name: string, token?: string) => Response<Workspace>
 export type SessionChange = { title: string } | { archived: boolean } | { remove: true }
 export type ChangeSession = (
   workspace: string, session: string, change: SessionChange,
@@ -146,6 +148,8 @@ type Runtime = { id: string; active: Active | null; unsaved: boolean }
 interface Bridge {
   bootstrap(): Response<{ workspaces: Workspace[]; runtime: Runtime }>
   pickWorkspace(): Response<Workspace | null>
+  pickWorkspaceDirectory(wid: string): Response<WorkspaceDirectoryChoice | null>
+  replaceWorkspaceDirectory(wid: string, token: string): Response<Workspace>
   reloadWorkspace(wid: string): Response<Workspace>
   removeWorkspace: RemoveWorkspace
   openWorkspaceFolder(wid: string): Response<null>

@@ -26,6 +26,32 @@ def test_auth_workspace_and_idempotent_creation(tmp_path):
         assert client.get(f"{path}/invalid").status_code == 404
 
 
+def test_workspace_preview_and_expected_root(tmp_path):
+    current = tmp_path / "current"
+    candidate = tmp_path / "candidate"
+    current.mkdir()
+    candidate.mkdir()
+    with TestClient(create_app("local-only")) as client:
+        payload = {"path": str(candidate)}
+        assert client.post("/v1/workspaces/preview", json=payload).status_code == 401
+        client.headers["Authorization"] = "Bearer local-only"
+        preview = client.post("/v1/workspaces/preview", json=payload)
+        assert preview.status_code == 200
+        assert preview.json() == {"path": str(candidate.resolve())}
+
+        rejected = client.post(
+            "/v1/workspaces", json={**payload, "expected_root": str(current)}
+        )
+        assert rejected.status_code == 409
+        assert rejected.json()["code"] == "workspace_changed"
+
+        selected = client.post(
+            "/v1/workspaces", json={**payload, "expected_root": preview.json()["path"]}
+        )
+        assert selected.status_code == 200
+        assert selected.json()["path"] == str(candidate.resolve())
+
+
 def test_bounded_events_and_snapshot_use_same_cursor():
     async def run():
         state = Run("workspace", "session", "run", "question", 0, buffer_size=2)

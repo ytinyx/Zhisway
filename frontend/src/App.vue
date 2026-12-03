@@ -14,14 +14,14 @@ import { resolvePaneWidths } from './paneWidths'
 import { useDesktop } from './useDesktop'
 import { proposedDiff } from './fileDiff'
 import { timeline } from './timeline'
-import type { Decision } from './protocol'
+import type { Decision, EditWorkspace } from './protocol'
 import mark from '../../docs/superpowers/sprint-15-桌面版基础/品牌素材/银色标志.png'
 import wordmark from '../../docs/superpowers/sprint-15-桌面版基础/品牌素材/手写字标.png'
 
 const {
   workspaces, rows, wid, sid, detail, run, activity, submittingApproval, active, ready, connecting, reconnecting,
   error, submitBusy, archiveUnsaved, workspace, draft, model, viewKey, runningHere,
-  runningElsewhere, bootstrap, pick, reload, send, openSession, removeWorkspace, changeSession, approve, stop, retryDraft,
+  runningElsewhere, bootstrap, pick, reload, send, openSession, removeWorkspace, replaceWorkspaceDirectory, changeSession, approve, stop, retryDraft,
 } = useDesktop()
 const md = new MarkdownIt({ html: false, linkify: false, typographer: false })
 md.disable(['image', 'link', 'autolink'])
@@ -133,6 +133,14 @@ async function select(id: string, session = '') {
 async function pickWorkspace() {
   const id = await pick()
   if (id && id === wid.value) expandedWorkspace.value = id
+}
+const editWorkspace: EditWorkspace = async (workspace, name, token) => {
+  const result = token ? await replaceWorkspaceDirectory(workspace.id, token) : { ok: true as const, value: workspace }
+  if (result.ok) {
+    workspacePresentation.applyEdit(workspace, result.value, name)
+    if (expandedWorkspace.value === workspace.id) expandedWorkspace.value = result.value.id
+  }
+  return result
 }
 async function openReview(tab: 'request' | 'changes', event: MouseEvent) {
   reviewTrigger = event.currentTarget as HTMLElement
@@ -304,9 +312,9 @@ onBeforeUnmount(() => {
         <WorkspaceSidebar :workspaces="presentedWorkspaces" :rows="rows" :selected-workspace="wid"
                           :selected-session="sid" :active="active" :ready="ready"
                           :expanded-workspace="displayedExpansion" :change-session="changeSession" :remove-workspace="removeWorkspace"
+                          :edit-workspace="editWorkspace"
                           @expand="expandedWorkspace = $event" @pick="pickWorkspace" @select="select"
-                          @toggle-pin="workspacePresentation.togglePin"
-                          @rename="workspacePresentation.rename" />
+                          @toggle-pin="workspacePresentation.togglePin" />
         <button ref="settingsTrigger" type="button" class="sidebar-settings-button" aria-haspopup="dialog"
                 :aria-expanded="settingsOpen" :disabled="!ready" @click="settingsOpen = true">
           <Icon name="settings" />设置

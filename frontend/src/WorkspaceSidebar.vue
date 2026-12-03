@@ -3,7 +3,8 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, type C
 import Icon from './Icon.vue'
 import SessionManagementDialog from './SessionManagementDialog.vue'
 import WorkspaceRemovalDialog from './WorkspaceRemovalDialog.vue'
-import type { Active, ChangeSession, RemoveWorkspace, SessionRow } from './protocol'
+import WorkspaceEditDialog from './WorkspaceEditDialog.vue'
+import type { Active, ChangeSession, EditWorkspace, RemoveWorkspace, SessionRow } from './protocol'
 import type { PresentedWorkspace } from './workspacePresentation'
 
 const props = defineProps<{
@@ -16,13 +17,13 @@ const props = defineProps<{
   ready: boolean
   changeSession: ChangeSession
   removeWorkspace: RemoveWorkspace
+  editWorkspace: EditWorkspace
 }>()
 const emit = defineEmits<{
   pick: []
   expand: [workspace: string]
   select: [workspace: string, session?: string]
   togglePin: [workspace: PresentedWorkspace]
-  rename: [workspace: PresentedWorkspace, label: string]
 }>()
 
 type SidebarOverlay = {
@@ -49,9 +50,6 @@ const sessionDialog = shallowRef<SessionDialog | null>(null)
 const workspaceToRemove = shallowRef<PresentedWorkspace | null>(null)
 const pickButton = ref<HTMLButtonElement>()
 const searchField = ref<HTMLInputElement>()
-const editor = ref<HTMLDialogElement>()
-const field = ref<HTMLInputElement>()
-const draftName = ref('')
 const error = ref('')
 const notice = ref('')
 const archiving = ref(false)
@@ -267,27 +265,23 @@ async function openFolder(workspace: PresentedWorkspace) {
   }
 }
 
-async function edit(workspace: PresentedWorkspace) {
+function edit(workspace: PresentedWorkspace) {
   editTrigger = overlay.value?.anchor
   dismiss()
   editing.value = workspace
-  draftName.value = workspace.label
-  await nextTick()
-  editor.value?.showModal()
-  field.value?.select()
 }
 
-function finishEdit() {
-  editor.value?.close()
+async function finishEdit(workspaceId?: string) {
   editing.value = null
-  if (editTrigger?.isConnected) editTrigger.focus()
+  const trigger = editTrigger
   editTrigger = undefined
-}
-
-function saveName() {
-  if (!editing.value || !draftName.value.trim()) return
-  emit('rename', editing.value, draftName.value)
-  finishEdit()
+  await nextTick()
+  if (trigger?.isConnected) trigger.focus()
+  else if (workspaceId) {
+    const replacement = document.getElementById('workspace-sessions-' + workspaceId)
+      ?.closest('section')?.querySelector<HTMLButtonElement>('.workspace-more')
+    ;(replacement ?? pickButton.value)?.focus()
+  }
 }
 
 function dismissOnResize() { dismiss() }
@@ -393,13 +387,5 @@ onBeforeUnmount(() => {
   <WorkspaceRemovalDialog v-if="workspaceToRemove" :workspace="workspaceToRemove" :remove-workspace="removeWorkspace"
                           @removed="workspaceRemoved" @close="closeWorkspaceRemoval" />
 
-  <dialog v-if="editing" ref="editor" class="workspace-editor" aria-labelledby="workspace-editor-title"
-          @cancel.prevent="finishEdit" @keydown.esc.stop>
-    <form @submit.prevent="saveName">
-      <header><h2 id="workspace-editor-title">编辑工作区</h2><button type="button" class="icon-button" aria-label="关闭编辑工作区" @click="finishEdit"><Icon name="close" /></button></header>
-      <label class="workspace-editor-label">工作区名称<input ref="field" v-model="draftName" aria-label="工作区名称" maxlength="80" required autofocus /></label>
-      <div class="workspace-editor-folder"><Icon name="folder" /><span>{{ editing.path }}</span></div>
-      <footer><button type="button" @click="finishEdit">取消</button><button type="submit" class="workspace-save" :disabled="!draftName.trim()">保存</button></footer>
-    </form>
-  </dialog>
+  <WorkspaceEditDialog v-if="editing" :workspace="editing" :ready="ready" :edit-workspace="editWorkspace" @close="finishEdit" />
 </template>

@@ -12,6 +12,7 @@ const selectedPaths = new Map()
 let window, backend, stream, quitting, closing
 let recent = []
 let workspaceQueue = Promise.resolve()
+let directoryChoice, directoryPickerRevision = 0
 
 function frameAllowed(event) {
   return window && event.sender === window.webContents
@@ -74,18 +75,18 @@ async function register(directory) {
   if (result.ok) {
     const { id, path: root } = result.value
     const selection = { path: directory, root }
-    selectedPaths.set(id, selection)
+    const previous = selectedPaths.get(id)
+    if (!previous || previous.path !== directory || previous.root !== root) {
+      selectedPaths.set(id, selection)
+      if (directoryChoice?.id === id) directoryChoice = null
+    }
     recent = [selection, ...recent.filter(item => !matchesWorkspace(item, id, selection))].slice(0, 20)
     await writeRecent(recent).catch(() => {})
   }
   return result
 }
 
-async function removeWorkspace(value) {
-  const id = identifier(value)
-  const selection = selectedPaths.get(id)
-  if (!selection) return { ok: false, code: 'workspace', message: '工作区未登记。' }
-
+async function workspaceIdle(id) {
   const runtime = await backend.request('/runtime')
   if (!runtime.ok) return runtime
   if (runtime.value.active?.workspace_id === id) {
@@ -95,6 +96,15 @@ async function removeWorkspace(value) {
   if (runtime.value.unsaved && (!unsavedOwner || unsavedOwner === id)) {
     return { ok: false, code: 'unsaved', message: '有未保存的会话内容。' }
   }
+  return { ok: true, value: null }
+}
+
+async function removeWorkspace(value) {
+  const id = identifier(value)
+  const selection = selectedPaths.get(id)
+  if (!selection) return { ok: false, code: 'workspace', message: '工作区未登记。' }
+  const idle = await workspaceIdle(id)
+  if (!idle.ok) return idle
 
   const remaining = recent.filter(item => !matchesWorkspace(item, id, selection))
   try {
@@ -104,7 +114,82 @@ async function removeWorkspace(value) {
   }
   recent = remaining
   selectedPaths.delete(id)
+  if (directoryChoice?.id === id) directoryChoice = null
   return { ok: true, value: null }
+}
+
+async function pickWorkspaceDirectory(value) {
+  const id = identifier(value)
+  const original = selectedPaths.get(id)
+  if (!original) return { ok: false, code: 'workspace', message: '工作区未登记。' }
+  const revision = ++directoryPickerRevision
+  const picked = await dialog.showOpenDialog(window, {
+    title: '更换工作区目录', defaultPath: original.path, properties: ['openDirectory'],
+  })
+  if (picked.canceled) return { ok: true, value: null }
+  return workspaceOperation(() => {
+    if (revision !== directoryPickerRevision || selectedPaths.get(id) !== original) {
+      return { ok: false, code: 'directory_choice', message: '工作区已变化，请重新选择目录。' }
+    }
+    const [directory] = picked.filePaths
+    if (typeof directory !== 'string' || !path.isAbsolute(directory)) {
+      return { ok: false, code: 'directory_choice', message: '请选择有效的本机目录。' }
+    }
+    const token = randomUUID()
+    directoryChoice = { id, original, path: directory, token }
+    return { ok: true, value: { path: directory, token } }
+  })
+}
+
+async function replaceWorkspaceDirectory(value, choiceToken) {
+  const id = identifier(value)
+  const token = identifier(choiceToken)
+  const choice = directoryChoice
+  const original = selectedPaths.get(id)
+  if (!choice || choice.id !== id || choice.token !== token || !original || choice.original !== original) {
+    return { ok: false, code: 'directory_choice', message: '请重新选择工作区目录。' }
+  }
+  const idle = await workspaceIdle(id)
+  if (!idle.ok) return idle
+  const preview = await backend.request('/workspaces/preview', { path: choice.path })
+  if (!preview.ok) return preview
+  const replacement = { path: choice.path, root: preview.value.path }
+  const isOriginal = entry => matchesWorkspace(entry, id, original)
+  const duplicate = [...selectedPaths].some(([otherId, selection]) => (
+    otherId !== id && matchesWorkspace(selection, otherId, replacement)
+  )) || recent.some(entry => !isOriginal(entry) && matchesWorkspace(entry, id, replacement))
+  if (duplicate) return { ok: false, code: 'duplicate_workspace', message: '该目录已登记为另一个工作区。' }
+
+  const index = recent.findIndex(isOriginal)
+  const updated = recent.filter(entry => !isOriginal(entry))
+  updated.splice(Math.max(index, 0), 0, replacement)
+  if (updated.length > 20) updated.pop()
+  try {
+    await writeRecent(updated)
+  } catch {
+    return { ok: false, code: 'workspace_preferences', message: '无法保存工作区列表，请重试。' }
+  }
+
+  let registered
+  try {
+    registered = await backend.request('/workspaces', { path: replacement.path, expected_root: replacement.root })
+  } catch {
+    registered = { ok: false, message: '无法连接本机服务，请重试。' }
+  }
+  if (!registered.ok) {
+    try {
+      await writeRecent(recent)
+    } catch {
+      return { ok: false, code: 'workspace_preferences', message: '无法恢复原工作区列表，请重试。' }
+    }
+    return registered
+  }
+
+  recent = updated
+  selectedPaths.delete(id)
+  selectedPaths.set(registered.value.id, replacement)
+  directoryChoice = null
+  return registered
 }
 
 function unsubscribe() {
@@ -168,6 +253,8 @@ function handlers() {
     return selection ? register(selection.path) : { ok: false, message: '工作区未登记。' }
   }))
   handle('removeWorkspace', id => workspaceOperation(() => removeWorkspace(id)))
+  handle('pickWorkspaceDirectory', pickWorkspaceDirectory)
+  handle('replaceWorkspaceDirectory', (id, token) => workspaceOperation(() => replaceWorkspaceDirectory(id, token)))
   handle('openWorkspaceFolder', async id => {
     const selection = selectedPaths.get(identifier(id))
     if (!selection) return { ok: false, message: '工作区未登记。' }
@@ -288,6 +375,7 @@ if (!app.requestSingleInstanceLock()) {
     } catch { /* First launch. */ }
     backend = new LocalBackend(root, () => {
       selectedPaths.clear()
+      directoryChoice = null
       unsubscribe()
       publish({ backendLost: true })
     })

@@ -193,6 +193,20 @@ export function useDesktop() {
     return selected.id
   }
 
+  async function replaceWorkspaceDirectory(id: string, token: string) {
+    const response = await bridge.replaceWorkspaceDirectory(id, token)
+    if (!response.ok) return response
+    const replacement = response.value
+    workspaces.value = workspaces.value.map(item => item.id === id ? replacement : item)
+    if (id !== replacement.id) {
+      rowRequests.set(id, (rowRequests.get(id) ?? 0) + 1)
+      delete rows.value[id]
+      if (wid.value === id) await openSession(replacement.id)
+    }
+    void readRows(replacement.id).catch(() => {})
+    return response
+  }
+
   const removeWorkspace: RemoveWorkspace = async id => {
     const response = await bridge.removeWorkspace(id)
     if (!response.ok) return response
@@ -374,6 +388,6 @@ export function useDesktop() {
   return {
     workspaces, rows, wid, sid, detail, run, activity, submittingApproval, active, ready, connecting, reconnecting, error,
     submitBusy, archiveUnsaved, workspace, draft, model, viewKey, runningHere, runningElsewhere,
-    bootstrap, pick, reload, send, openSession, removeWorkspace, changeSession, approve, stop, retryDraft,
+    bootstrap, pick, reload, send, openSession, removeWorkspace, replaceWorkspaceDirectory, changeSession, approve, stop, retryDraft,
   }
 }

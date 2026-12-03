@@ -24,6 +24,10 @@ class WorkspaceRequest(BaseModel):
     path: str = Field(min_length=1, max_length=32767)
 
 
+class RegisterWorkspaceRequest(WorkspaceRequest):
+    expected_root: str | None = Field(default=None, min_length=1, max_length=32767)
+
+
 class KeyedRequest(BaseModel):
     request_id: str = Field(min_length=1, max_length=128)
 
@@ -109,8 +113,12 @@ def create_app(token: str) -> FastAPI:
         return service.runtime()
 
     @app.post("/v1/workspaces")
-    async def register(body: WorkspaceRequest):
-        return await service.register(body.path)
+    async def register(body: RegisterWorkspaceRequest):
+        return await service.register(body.path, expected_root=body.expected_root)
+
+    @app.post("/v1/workspaces/preview")
+    async def preview_workspace(body: WorkspaceRequest):
+        return await service.preview_workspace(body.path)
 
     @app.get(workspace + "/sessions")
     async def sessions(wid: str, archived: bool = False):

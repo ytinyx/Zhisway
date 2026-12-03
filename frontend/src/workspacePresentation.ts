@@ -43,14 +43,17 @@ export function useWorkspacePresentation() {
     })).sort((left, right) => Number(right.pinned) - Number(left.pinned))
   }
 
-  function rename(workspace: Workspace, value: string) {
+  function applyEdit(workspace: Workspace, replacement: Workspace, value: string) {
     const next = value.trim().slice(0, 80)
-    if (next) update(workspace, { label: next === workspace.name ? '' : next })
+    if (next) update(replacement, {
+      label: next === replacement.name ? '' : next,
+      pinned: !!preferences.get(workspace.path)?.pinned,
+    })
   }
 
   function togglePin(workspace: Workspace) {
     update(workspace, { pinned: !preferences.get(workspace.path)?.pinned })
   }
 
-  return { label, present, rename, togglePin }
+  return { label, present, applyEdit, togglePin }
 }

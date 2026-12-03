@@ -852,6 +852,103 @@ test('Windows Electron previews sidebar entries and keeps workspace actions sepa
   }
 })
 
+test('Windows Electron edits a workspace name and directory without moving its local history', {
+  timeout: 35000, skip: process.platform !== 'win32',
+}, async () => {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'zhisway-edit-workspace-'))
+  const profile = path.join(temp, 'profile')
+  const label = '原工作区'
+  const workspace = path.join(temp, label)
+  const targetLabel = '目标目录'
+  const target = path.join(temp, targetLabel)
+  const oldTitle = '原目录的历史会话'
+  const targetTitle = '目标目录独有的历史会话'
+  const editedLabel = '更换目录后的工作区'
+  const model = await modelFixture()
+  let app, page
+  try {
+    await fixtureWorkspace(workspace, model.port)
+    await fixtureWorkspace(target, model.port)
+    ;({ app, page } = await pilot(profile))
+    await pick(app, page, target)
+    await send(page, targetTitle)
+    await button(page, targetTitle).waitFor()
+    await button(page, '工作区操作：' + targetLabel).click()
+    await page.getByRole('menuitem', { name: '移除工作区', exact: true }).click()
+    await button(page.getByRole('dialog', { name: '移除工作区', exact: true }), '移除工作区').click()
+    await button(page, targetLabel).waitFor({ state: 'hidden' })
+
+    await pick(app, page, workspace)
+    await send(page, oldTitle)
+    const original = button(page, oldTitle)
+    await original.waitFor()
+    const registration = await state(page)
+    assert.deepEqual(registration.workspaces.map(item => item.path), [workspace])
+    const listed = await page.evaluate(id => window.zhisway.listSessions(id), registration.workspaces[0].id)
+    const oldSid = listed.value.find(row => row.title === oldTitle)?.session_id
+    assert.ok(oldSid)
+    const readme = path.join(workspace, 'README.md')
+    const archive = path.join(workspace, '.zhisway', 'sessions', oldSid, 'conversation.jsonl')
+    const beforeReadme = await fs.readFile(readme)
+    const beforeArchive = await fs.readFile(archive)
+
+    await app.evaluate(({ dialog }, folder) => {
+      dialog.showOpenDialog = async (_, options) => {
+        dialog.__editDirectoryProperties = options.properties
+        return { canceled: false, filePaths: [folder] }
+      }
+    }, target)
+    const editor = page.getByRole('dialog', { name: '编辑工作区', exact: true })
+    const name = editor.getByRole('textbox', { name: '工作区名称' })
+    async function stageEdit() {
+      await button(page, '工作区操作：' + label).click()
+      await page.getByRole('menuitem', { name: '编辑工作区', exact: true }).click()
+      await editor.waitFor()
+      assert.equal(await name.inputValue(), label)
+      await name.fill(editedLabel)
+      const choose = button(editor, '重新选择文件夹')
+      assert.equal(await choose.count(), 1, 'the workspace editor can stage a different directory')
+      await choose.click()
+      await editor.getByText('保存后使用').waitFor()
+      assert.ok((await editor.innerText()).includes(target), 'the editor previews the selected directory before saving')
+      const properties = await app.evaluate(({ dialog }) => dialog.__editDirectoryProperties)
+      assert.ok(properties.includes('openDirectory'), 'the editor requests a native directory picker')
+      assert.deepEqual((await state(page)).workspaces.map(item => item.path), [workspace])
+    }
+
+    await stageEdit()
+    await button(editor, '取消').click()
+    await editor.waitFor({ state: 'hidden' })
+    await button(page, label).waitFor()
+    assert.equal(await original.evaluate(node => node.classList.contains('selected')), true)
+    assert.deepEqual((await state(page)).workspaces.map(item => item.path), [workspace])
+
+    await stageEdit()
+    await button(editor, '保存').click()
+    await editor.waitFor({ state: 'hidden' })
+    await button(page, editedLabel).waitFor()
+    assert.equal(await button(page, label).count(), 0)
+    assert.equal(await original.isVisible(), false)
+    assert.deepEqual((await state(page)).workspaces.map(item => item.path), [target])
+    await button(page, targetTitle).click()
+    await page.locator('.messages').getByText(targetTitle, { exact: true }).waitFor()
+    assert.deepEqual(await fs.readFile(readme), beforeReadme)
+    assert.deepEqual(await fs.readFile(archive), beforeArchive)
+
+    const closed = app.waitForEvent('close')
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close())
+    await closed
+    ;({ app, page } = await pilot(profile))
+    await button(page, editedLabel).waitFor()
+    await page.locator('.messages').getByText(targetTitle, { exact: true }).waitFor()
+    assert.deepEqual((await state(page)).workspaces.map(item => item.path), [target])
+  } finally {
+    if (app) await app.evaluate(({ app }) => app.exit(0)).catch(() => {})
+    model.close()
+    await fs.rm(temp, { recursive: true, force: true, maxRetries: 4, retryDelay: 250 })
+  }
+})
+
 test('Windows Electron removes workspace registration without deleting local files or conversations', {
   timeout: 35000, skip: process.platform !== 'win32',
 }, async () => {
