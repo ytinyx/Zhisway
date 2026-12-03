@@ -728,6 +728,10 @@ test('Windows Electron previews sidebar entries and keeps workspace actions sepa
     assert.ok(Math.abs(childRow.x - workspaceRow.x - 25) < 0.5, 'conversation rows retain the original indent')
     assert.ok(Math.abs(projectTitle.x - workspaceRow.x - 32) < 0.5, 'project labels retain their original inset')
     assert.ok(Math.abs(childTitle.x - projectTitle.x) < 0.5, 'conversation titles align with project labels')
+    const newSession = button(page, '在侧栏样例新建会话')
+    const openWorkspace = button(page, '打开工作区')
+    assert.equal(await newSession.locator('svg path').getAttribute('d'), await openWorkspace.locator('svg path').getAttribute('d'),
+      'the row action uses the shared plus glyph')
     await project.hover()
     await preview.waitFor({ timeout: 3000 })
     assert.equal(await preview.getAttribute('role'), 'tooltip')
@@ -752,7 +756,8 @@ test('Windows Electron previews sidebar entries and keeps workspace actions sepa
     assert.ok(menuBounds.x >= sidebarBounds.x + sidebarBounds.width - 0.5,
       'workspace actions open beside the sidebar and leave its rows visible')
     assert.equal(await session.count(), 1, 'opening workspace actions does not leave the session')
-    for (const name of ['置顶工作区', '编辑工作区', '在资源管理器中打开', '新建会话']) {
+    assert.equal(await menu.getByRole('menuitem', { name: '新建会话', exact: true }).count(), 0)
+    for (const name of ['置顶工作区', '编辑工作区', '在资源管理器中打开']) {
       assert.equal(await menu.getByRole('menuitem', { name, exact: true }).count(), 1)
     }
     await menu.getByRole('menuitem', { name: '置顶工作区', exact: true }).click()
@@ -837,6 +842,9 @@ test('Windows Electron previews sidebar entries and keeps workspace actions sepa
     const secondGroup = await groupRows.nth(1).boundingBox()
     assert.ok(Math.abs(secondGroup.y - firstGroup.y - firstGroup.height - 2) < 0.5,
       'collapsed workspace groups have the original two-pixel gap')
+    await button(page, '在侧栏改名新建会话').press('Enter')
+    await heading.filter({ hasText: /侧栏改名.*新会话/ }).waitFor()
+    await savedSession.waitFor()
   } finally {
     if (app) await app.evaluate(({ app }) => app.exit(0)).catch(() => {})
     model.close()

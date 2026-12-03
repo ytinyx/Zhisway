@@ -300,7 +300,7 @@ onBeforeUnmount(() => {
           <button type="button" class="icon-button workspace-more" :aria-label="'工作区操作：' + item.label"
                   aria-haspopup="menu" :aria-expanded="overlay?.kind === 'menu' && !overlay.session && overlay.workspace.id === item.id"
                   @click="toggleMenu($event, item)"><Icon name="more" /></button>
-          <button type="button" class="icon-button" :aria-label="'在' + item.label + '新建会话'" title="新建会话" @click="select(item.id)"><Icon name="compose" /></button>
+          <button type="button" class="icon-button" :aria-label="'在' + item.label + '新建会话'" title="新建会话" @click="select(item.id)"><Icon name="plus" /></button>
         </div>
       </div>
       <p v-else class="workspace-search-label" :title="item.path">{{ item.label }}</p>
@@ -354,7 +354,6 @@ onBeforeUnmount(() => {
               @click="showSessionDialog('delete', overlay.workspace, overlay.session)"><Icon name="trash" />删除</button>
     </template>
     <template v-else>
-      <button type="button" role="menuitem" tabindex="-1" @click="select(overlay.workspace.id)"><Icon name="compose" />新建会话</button>
       <button type="button" role="menuitem" tabindex="-1" @click="pin(overlay.workspace)"><Icon name="pin" />{{ overlay.workspace.pinned ? '取消置顶' : '置顶工作区' }}</button>
       <button type="button" role="menuitem" tabindex="-1" @click="edit(overlay.workspace)"><Icon name="edit" />编辑工作区</button>
       <div class="sidebar-menu-separator" role="separator" />
