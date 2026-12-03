@@ -193,7 +193,10 @@ def _decode(data: dict, line: int) -> Record:
             raise ValueError("无效的检查点标识")
         if kind == "checkpoint":
             head = _text(data, "file_head")
-            if head and re.fullmatch(r"[0-9a-f]{32}", head) is None:
+            if (
+                head
+                and re.fullmatch(r"(?:[0-9a-f]{32}:)?(?:[0-9a-f]{32})?", head) is None
+            ):
                 raise ValueError("无效的文件链位置")
             return Record(
                 kind,

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from threading import RLock
@@ -42,6 +42,20 @@ class SessionContext:
     work_dir: Path
     session_id: str
     fork_id: str = ""
+    checkout_root: Path | None = None
+    checkout_id: str = ""
+
+    @property
+    def operation_root(self) -> Path:
+        return self.checkout_root or self.work_dir
+
+    def in_checkout(self, root: Path, checkout_id: str) -> SessionContext:
+        if re.fullmatch(r"[0-9a-f]{32}", checkout_id) is None:
+            raise ValueError("工作树标识无效。")
+        return replace(self, checkout_root=root.resolve(), checkout_id=checkout_id)
+
+    def in_original(self) -> SessionContext:
+        return replace(self, checkout_root=None, checkout_id="")
 
     @property
     def session_dir(self) -> Path:
@@ -55,7 +69,7 @@ class SessionContext:
         return (self.session_id, self.fork_id) if self.fork_id else (self.session_id,)
 
     def fork(self) -> SessionContext:
-        return SessionContext(self.work_dir, self.session_id, f".fork-{uuid4().hex}")
+        return replace(self, fork_id=f".fork-{uuid4().hex}")
 
     @classmethod
     def create(cls, work_dir: Path) -> SessionContext:

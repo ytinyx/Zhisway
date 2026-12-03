@@ -42,6 +42,39 @@ class Engine:
     local_path: Path
     start_mode: Mode
     policy_home: Path | None = None
+    inherited: "Engine | None" = None
+    checkout_local: bool = True
+
+    def in_checkout(self, root: Path, *, local_enabled: bool = True) -> "Engine":
+        return replace(
+            new_engine(root, user_home=self.policy_home),
+            inherited=self,
+            checkout_local=local_enabled,
+            start_mode=self.start_mode,
+        )
+
+    def _worktree_decision(
+        self, friendly: str, target: str, mcp_server: str | None
+    ) -> Decision | None:
+        results = set()
+        parent = self.inherited
+        while parent is not None:
+            for scope in (parent.local, parent.project, parent.user):
+                results.add(scope.match(friendly, target, mcp_server=mcp_server))
+            parent = parent.inherited
+        for scope in (
+            self.local,
+            RuleSet(deny=self.project.deny, ask=self.project.ask),
+        ):
+            results.add(scope.match(friendly, target, mcp_server=mcp_server))
+        return next(
+            (
+                value
+                for value in (Decision.DENY, Decision.ASK, Decision.ALLOW)
+                if value in results
+            ),
+            None,
+        )
 
     def refreshed(self) -> "Engine":
         if self.root is None or self.policy_home is None:
@@ -56,7 +89,12 @@ class Engine:
                 load_settings(self.root / ".zhisway/settings.yaml"),
                 self.root / ".zhisway/settings.yaml",
             ),
-            local=to_rule_set(self.local_settings(), self.local_path),
+            local=to_rule_set(self.local_settings(), self.local_path)
+            if self.checkout_local
+            else RuleSet(),
+            inherited=self.inherited.refreshed()
+            if self.inherited is not None
+            else None,
         )
 
     def check(
@@ -91,7 +129,20 @@ class Engine:
         elif not valid:
             return Decision.ASK, "未知工具或缺少可验证的命令"
         friendly = friendly_name(call.name)
-        for scope in (self.local, self.project, self.user):
+        if self.inherited is not None:
+            try:
+                decision = self._worktree_decision(friendly, target, mcp_server)
+            except TimeoutError:
+                return Decision.DENY, "权限规则匹配超时"
+            if decision is Decision.DENY:
+                return decision, "匹配权限拒绝规则"
+            if decision is Decision.ASK:
+                return decision, "权限规则要求确认"
+            if decision is Decision.ALLOW:
+                return decision, ""
+        for scope in (
+            () if self.inherited is not None else (self.local, self.project, self.user)
+        ):
             try:
                 decision = scope.match(friendly, target, mcp_server=mcp_server)
             except TimeoutError:
@@ -127,6 +178,14 @@ class Engine:
     def persist_local_allow(
         self, call: ToolCall, *, mcp_server: str | None = None
     ) -> None:
+        if not self.checkout_local:
+            raise SettingsError("当前工作树没有可用的本地权限文件")
+        if (
+            self.inherited is not None
+            and self.check(Mode.BYPASS, call, mcp_server=mcp_server)[0]
+            is not Decision.ALLOW
+        ):
+            raise SettingsError("已有规则拒绝永久授权")
         target, is_file, valid = extract_target(call, mcp_server=mcp_server)
         if not valid or self.root is None:
             raise SettingsError("此调用没有可保存的精确规则")
@@ -160,6 +219,8 @@ class Engine:
         )
 
     def local_settings(self) -> dict:
+        if not self.checkout_local:
+            raise SettingsError("当前工作树没有可用的本地权限文件")
         if self.root is None or project_target(self.root, str(self.local_path)) is None:
             raise SettingsError("本机权限文件需要位于项目内")
         if self.local_path.is_symlink():

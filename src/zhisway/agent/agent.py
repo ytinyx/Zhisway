@@ -907,10 +907,12 @@ class Agent:
             return
         try:
             runtime.file_head = await asyncio.to_thread(
-                FileHistory(runtime.session).head
+                FileHistory(runtime.session).checkpoint_head
             )
         except (OSError, RuntimeError, ValueError):
-            runtime.file_head = "f" * 32
+            runtime.file_head = (
+                f"{runtime.session.checkout_id}:" if runtime.session.checkout_id else ""
+            ) + "f" * 32
         await runtime.archive(checkpoint_record(question, runtime.file_head))
 
     async def _run_explicit_fork(
@@ -1219,7 +1221,14 @@ class Agent:
 
     async def _request_system(self, cancel: asyncio.Event | None) -> System:
         environment = await _interruptible(
-            asyncio.to_thread(gather_environment, self._version, self._provider.model),
+            asyncio.to_thread(
+                gather_environment,
+                self._version,
+                self._provider.model,
+                self._runtime.session.operation_root
+                if self._runtime is not None and self._runtime.session.checkout_id
+                else None,
+            ),
             cancel,
         )
         return await self._system_with_index(environment.render(), cancel)

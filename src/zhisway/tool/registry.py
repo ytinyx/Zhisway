@@ -84,6 +84,23 @@ class Registry:
     def names(self) -> frozenset[str]:
         return frozenset(self._tools)
 
+    def relocated(self, root: Path) -> "Registry":
+        from .skill_script import SkillScript
+
+        compatible = {
+            name
+            for name, tool in self._tools.items()
+            if name not in self._deferred
+            and not isinstance(tool, SkillScript)
+            and name not in {"load_skill", "install_skill"}
+        }
+        return self.scoped(
+            compatible,
+            keep_load_skill=False,
+            keep_tool_search=False,
+            local_files=new_default_registry(root),
+        )
+
     def scoped(
         self,
         allowed: Collection[str] | None,
@@ -115,6 +132,9 @@ class Registry:
                     "read_file",
                     "write_file",
                     "edit_file",
+                    "glob",
+                    "grep",
+                    "bash",
                 }:
                     tool = local_files.get(name) or tool
                 view.register(tool, deferred=name in self._deferred)

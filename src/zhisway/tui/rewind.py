@@ -94,7 +94,9 @@ class RewindCommands:
         if mode != "conversation":
             try:
                 await runtime.tasks.cancel_where(lambda task: not task.readonly)
-                plan = await asyncio.to_thread(history.preview, checkpoint.file_head)
+                plan = await asyncio.to_thread(
+                    history.preview_checkpoint, checkpoint.file_head
+                )
                 asks = self._check_permission(plan)
             except HistoryError as error:
                 raise CommandError(str(error)) from error

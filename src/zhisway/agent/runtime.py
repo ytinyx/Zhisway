@@ -132,10 +132,22 @@ class SessionRuntime:
     ) -> None:
         if start_line > 1 and not content:
             return
-        resolved = project_target(self.session.work_dir, path)
+        if self.session.checkout_id:
+            archived = project_target(self.session.work_dir, path)
+            if (
+                archived is not None
+                and (self.session.work_dir / archived).parent == self.session.spill_dir
+            ):
+                with self.replacement.lock:
+                    if (
+                        self.session.work_dir / archived
+                    ).name in self.replacement.replacements:
+                        self.replacement.seen_ids.add(tool_id)
+                return
+        resolved = project_target(self.session.operation_root, path)
         if resolved is None:
             return
-        target = self.session.work_dir / resolved
+        target = self.session.operation_root / resolved
         if target.parent == self.session.spill_dir:
             with self.replacement.lock:
                 if target.name in self.replacement.replacements:

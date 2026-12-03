@@ -127,8 +127,13 @@ class FileHistory:
         writer_owned: bool = True,
     ) -> None:
         self.session = session
-        self.root = session.work_dir
-        self.directory = session_path(self.root, session.session_id, "checkpoints")
+        self.root = session.operation_root
+        self._parts = (
+            (session.session_id, "worktree-checkpoints", session.checkout_id)
+            if session.checkout_id
+            else (session.session_id, "checkpoints")
+        )
+        self.directory = session_path(session.work_dir, *self._parts)
         self.pending = self.directory / "pending.json"
         self.pointer = session_path(self.root, ".locks", "workspace.pending")
         self.coverage_gap = False
@@ -136,7 +141,7 @@ class FileHistory:
         self.writer_owned = writer_owned
 
     def _local(self, name: str) -> Path:
-        return session_path(self.root, self.session.session_id, "checkpoints", name)
+        return session_path(self.session.work_dir, *self._parts, name)
 
     def _target(self, relative: str) -> Path:
         path = Path(relative)
@@ -309,7 +314,9 @@ class FileHistory:
             self._settle_local()
             return
         try:
-            other = SessionContext.open(self.root, owner)
+            other = SessionContext.open(self.session.work_dir, owner)
+            if self.session.checkout_id:
+                other = other.in_checkout(self.root, self.session.checkout_id)
         except FileNotFoundError:
             self.pointer.unlink(missing_ok=True)
             return
@@ -368,6 +375,25 @@ class FileHistory:
             if entry["id"] == target:
                 return index
         raise HistoryError("该检查点已不在有效文件变更链上。")
+
+    @property
+    def checkpoint_head(self) -> str:
+        return (
+            f"{self.session.checkout_id}:{self.head}"
+            if self.session.checkout_id
+            else self.head
+        )
+
+    def preview_checkpoint(self, head: str, namespace: str | None = None) -> FilePlan:
+        if namespace is None:
+            namespace, separator, token = head.partition(":")
+            if separator:
+                head = token
+            else:
+                namespace = ""
+        if namespace != self.session.checkout_id:
+            raise HistoryError("该检查点属于另一个工作树，无法回退文件。")
+        return self.preview(head)
 
     def preview(self, target: str) -> FilePlan:
         entries = self._entries()

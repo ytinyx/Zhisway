@@ -4,6 +4,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from datetime import date
+from pathlib import Path
 
 
 @dataclass(frozen=True)
@@ -48,14 +49,17 @@ def _command_shell() -> str:
     return display_name if os.path.isfile(shell) and os.access(shell, os.X_OK) else ""
 
 
-def gather_environment(version: str, model: str) -> Environment:
+def gather_environment(
+    version: str, model: str, root: Path | None = None
+) -> Environment:
     try:
-        working_dir = os.getcwd()
+        working_dir = str(root) if root is not None else os.getcwd()
     except OSError:
         working_dir = ""
     try:
         result = subprocess.run(
             ["git", "--no-optional-locks", "status", "--porcelain"],
+            cwd=root,
             capture_output=True,
             encoding="utf-8",
             errors="replace",
