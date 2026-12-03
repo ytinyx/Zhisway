@@ -6,8 +6,8 @@ from ..llm import ToolCall
 from ..tool import parse_arguments
 from . import Category, Decision, Mode, parse_mode
 from .blacklist import hits_blacklist
-from .persist import store_allow
-from .rule import RuleSet, exact_pattern, mcp_exact_rule
+from .persist import store_allow, update_settings
+from .rule import RuleSet, exact_pattern, mcp_exact_rule, parse_rule
 from .sandbox import (
     is_protected_setting,
     project_target,
@@ -132,6 +132,41 @@ class Engine:
         self.local = to_rule_set(
             store_allow(self.local_path, rule, check_local_settings)
         )
+
+    def local_settings(self) -> dict:
+        if self.root is None or project_target(self.root, str(self.local_path)) is None:
+            raise SettingsError("本机权限文件需要位于项目内")
+        if self.local_path.is_symlink():
+            raise SettingsError("本机权限文件需要为普通文件")
+        return load_settings(self.local_path)
+
+    def change_local_rules(self, expected: dict, effect: str | None, rule: str) -> None:
+        self.local_settings()
+        if effect is not None and (
+            effect not in {"allow", "deny", "ask"}
+            or parse_rule(rule, effect == "allow") is None
+        ):
+            raise SettingsError("权限规则或效果无效")
+
+        def change(data: dict) -> bool:
+            if data != expected:
+                raise SettingsError("本机权限配置已改变，请重新查看并确认")
+            if effect is None:
+                rules = data.get("permissions", {})
+                for key in ("allow", "deny", "ask"):
+                    rules.pop(key, None)
+                if not rules:
+                    data.pop("permissions", None)
+                return data != expected
+            rules = data.setdefault("permissions", {}).setdefault(effect, [])
+            if not isinstance(rules, list):
+                raise SettingsError(f"permissions.{effect} 必须是列表")
+            if rule in rules:
+                return False
+            rules.append(rule)
+            return True
+
+        self.local = to_rule_set(update_settings(self.local_path, change))
 
 
 def new_engine(root: Path, *, user_home: Path | None = None) -> Engine:

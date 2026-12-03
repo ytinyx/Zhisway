@@ -162,17 +162,24 @@ def test_real_stdio_result_replays_through_sdk(tmp_path, monkeypatch, protocol, 
         )
 
     class App:
-        def __init__(self, registry):
+        def __init__(self, registry, manager):
             self.registry = registry
+            self.manager = manager
 
         async def run_async(self):
             assert self.registry.is_read_only(_NAME)
+            broken, local = self.manager.status()
+            assert (broken.name, broken.state) == ("broken", "未连接")
+            assert (local.name, local.state, local.discovered) == ("local", "已连接", 1)
+            assert local.tools == (_NAME,)
             convo = Conversation()
             events = await _run_agent(Agent(provider, self.registry), convo, "取代号")
             assert events[-1].done
             assert "拿到青禾" in convo.messages()[-1].content
 
-    monkeypatch.setattr(cli, "_app", lambda providers, root, log, reg: App(reg))
+    monkeypatch.setattr(
+        cli, "_app", lambda providers, root, log, reg, mcp: App(reg, mcp)
+    )
 
     async def check():
         config = Config(

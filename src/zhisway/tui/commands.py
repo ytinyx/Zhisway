@@ -11,11 +11,13 @@ from ..command import CommandError, CommandUsage
 from ..command.builtins import REVIEW_DIRECTIVE
 from ..compact.state import SessionContext
 from ..llm import mask_credentials
+from ..permission import parse_mode
+from ..permission.settings import SettingsError
 from ..prompt import EXECUTE_DIRECTIVE
 from ..session import list_sessions
 from ..session.manage import SessionBusy, remove_session
 from ..session.writer import archive_path
-from .dialogs import ConfirmAction
+from .dialogs import ConfirmAction, NoteEditor
 
 if TYPE_CHECKING:
     from .app import ZhiswayApp
@@ -61,21 +63,181 @@ class TerminalCommands:
             case "resume":
                 app._show_sessions()
             case "memory":
-                manager = app._memory
-                self.output(
-                    await asyncio.to_thread(manager.display_text)
-                    if manager
-                    else "暂无长期记忆。"
-                )
+                await self._memory(args)
             case "review":
                 prompt = REVIEW_DIRECTIVE
                 if args:
                     prompt += "\n\n额外关注：" + args
                 app._start_turn(prompt, origin="command")
             case "status":
-                self._status()
+                await self._status()
             case "session":
                 await self._session(args)
+            case "permission":
+                await self._permission(args)
+            case "mcp":
+                self._mcp()
+
+    async def _memory(self, args: str) -> None:
+        manager = self.app._memory
+        if manager is None:
+            self.output("暂无长期记忆。")
+            return
+        head, tail = _subcommand(args)
+        if not head:
+            self.output(await asyncio.to_thread(manager.display_text))
+        elif head == "list" and tail in {"", "project", "user"}:
+            groups = await asyncio.to_thread(manager.list_files)
+            lines = [
+                f"{scope}: {', '.join(names) or '无笔记'}"
+                for scope, names in groups.items()
+                if not tail or scope == tail
+            ]
+            self.output("\n".join(lines) or "该范围没有独立的笔记目录。")
+        elif head == "edit":
+            if not tail:
+                self.output(
+                    "\n".join(
+                        f"{scope}: {path}"
+                        for scope, path in manager.directories().items()
+                    )
+                )
+                return
+            try:
+                original, body = await asyncio.to_thread(manager.open_note, tail)
+            except (OSError, RuntimeError, ValueError) as error:
+                raise CommandError(
+                    "找不到可编辑的笔记，请使用 /memory list 核对。"
+                ) from error
+
+            async def save(result: str | None) -> None:
+                if result is None:
+                    self.output("已取消编辑。")
+                    return
+                try:
+                    await asyncio.to_thread(manager.save_note, original, result)
+                except (OSError, RuntimeError, ValueError):
+                    self.output("无法保存笔记，请核对正文、文件版本和目录权限。")
+                else:
+                    self.output("已保存笔记并更新索引。")
+
+            self.app.push_screen(NoteEditor(original.title, body), save)
+        elif head == "add":
+            parts = tail.split(maxsplit=2)
+            if len(parts) != 3:
+                raise CommandUsage
+            try:
+                await asyncio.to_thread(manager.add_note, *parts)
+            except (OSError, RuntimeError, ValueError) as error:
+                raise CommandError(
+                    "无法添加笔记，请检查类型、短名、正文或同名笔记。"
+                ) from error
+            self.output("已添加笔记。")
+        elif head == "clear" and tail in {"project", "user", "all"}:
+            if tail != "all" and tail not in manager.directories():
+                raise CommandError("该范围没有独立的笔记目录。")
+
+            async def clear(confirmed: bool) -> None:
+                if not confirmed:
+                    self.output("已取消清空记忆。")
+                    return
+                results = await asyncio.to_thread(manager.clear_notes, tail)
+                self.output(
+                    "\n".join(
+                        f"{scope}：{f'已清空 {count} 条' if count is not None else '清理未完成，请核对目录'}"
+                        for scope, count in results.items()
+                    )
+                )
+
+            self.app.push_screen(
+                ConfirmAction(f"清空 {tail} 范围内的受管笔记？"), clear
+            )
+        else:
+            raise CommandUsage
+
+    async def _permission(self, args: str) -> None:
+        app = self.app
+        engine = app._permission_engine
+        head, tail = _subcommand(args)
+        if not head:
+            self.output(str(app.mode))
+        elif head == "mode" and tail:
+            mode, valid = parse_mode(tail)
+            if not valid:
+                raise CommandError(
+                    "可用模式为 default、acceptEdits、plan、bypassPermissions。"
+                )
+            app.mode = mode
+            app._refresh_status()
+            self.output(f"已切换权限模式为 {mode}。")
+        elif head == "rules" and not tail:
+            lines = []
+            if engine is not None:
+                for scope in ("local", "project", "user"):
+                    rules = getattr(engine, scope)
+                    for effect in ("deny", "ask", "allow"):
+                        for rule in getattr(rules, effect):
+                            limit = f"({rule.pattern})" if rule.pattern else ""
+                            if rule.mcp_server:
+                                limit = f"(server={rule.mcp_server})"
+                            lines.append(f"{scope}  {effect}  {rule.tool}{limit}")
+            self.output("\n".join(lines) or "暂无显式权限规则。")
+        elif head in {"add", "reset"}:
+            if engine is None or app.mode is Mode.PLAN:
+                raise CommandError("当前权限模式或配置下无法编辑本机规则。")
+            if head == "add":
+                parts = tail.rsplit(maxsplit=1)
+                if len(parts) != 2:
+                    raise CommandUsage
+                rule, effect = parts[0], parts[1].casefold()
+                if effect not in {"allow", "deny", "ask"}:
+                    raise CommandUsage
+                prompt = f"添加项目本机规则 {effect} {rule}？"
+            else:
+                if tail:
+                    raise CommandUsage
+                effect, rule = None, ""
+                prompt = "清空项目本机的 allow、deny 和 ask 规则？"
+            expected = await asyncio.to_thread(engine.local_settings)
+
+            async def change(confirmed: bool) -> None:
+                if not confirmed:
+                    self.output("已取消权限规则更改。")
+                    return
+                if app.mode is Mode.PLAN:
+                    self.output("计划模式下无法更改本机规则。")
+                    return
+                try:
+                    await asyncio.to_thread(
+                        engine.change_local_rules, expected, effect, rule
+                    )
+                except (OSError, SettingsError) as error:
+                    message = (
+                        str(error)
+                        if isinstance(error, SettingsError)
+                        else "无法保存本机权限配置。"
+                    )
+                    self.output(message)
+                else:
+                    self.output("已更新项目本机权限规则。")
+
+            app.push_screen(
+                ConfirmAction(mask_credentials(prompt, app._secrets)), change
+            )
+        else:
+            raise CommandUsage
+
+    def _mcp(self) -> None:
+        manager = self.app._mcp_manager
+        statuses = manager.status() if manager else ()
+        active = {definition.name for definition in self.app._tools.definitions()}
+        self.output(
+            "\n".join(
+                f"{item.name}  {item.state}  已发现 {item.discovered}  已激活 {len(active.intersection(item.tools))}"
+                for item in statuses
+            )
+            or "未配置 MCP 服务。"
+        )
 
     async def _session(self, args: str) -> None:
         active = self.app._session
@@ -142,7 +304,7 @@ class TerminalCommands:
             after_confirmation,
         )
 
-    def _status(self) -> None:
+    async def _status(self) -> None:
         app = self.app
         tools = (
             app._tools.read_only_definitions()
@@ -150,6 +312,7 @@ class TerminalCommands:
             else app._tools.definitions()
         )
         usage = app._usage
+        count = await asyncio.to_thread(app._memory.note_count) if app._memory else 0
         fields = (
             ("Mode:", str(app.mode)),
             (
@@ -158,7 +321,7 @@ class TerminalCommands:
                 + ("（历史用量不全）" if app._usage_incomplete else ""),
             ),
             ("Tools:", str(len(tools))),
-            ("Memories:", "0"),
+            ("Memories:", str(count)),
             ("Model:", app.provider.model if app.provider else "未选定"),
             ("Directory:", str(app._session.work_dir if app._session else Path.cwd())),
         )

@@ -212,6 +212,14 @@ class _RegisteredServer:
 
 
 @dataclass(frozen=True)
+class ServerStatus:
+    name: str
+    state: str
+    discovered: int
+    tools: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class _ManagedCaller:
     manager: "Manager"
     server: str
@@ -245,6 +253,28 @@ class Manager:
 
     def tools(self) -> list[McpTool]:
         return [self._tools[name] for name in sorted(self._tools)]
+
+    def status(self) -> tuple[ServerStatus, ...]:
+        statuses = []
+        for name in sorted(self._config.servers):
+            server = self._servers.get(name)
+            state = "未连接"
+            discovered = None
+            if server is not None:
+                connection = server.connection
+                if server.reconnecting is not None and not server.reconnecting.done():
+                    state = "重连中"
+                elif not self._closed and connection.active_session() is not None:
+                    state = "已连接"
+                if connection.ready.done() and not connection.ready.cancelled():
+                    discovered = connection.ready.result()
+            tools = (
+                tuple(tool.name() for tool in discovered.tools)
+                if discovered is not None
+                else ()
+            )
+            statuses.append(ServerStatus(name, state, len(tools), tools))
+        return tuple(statuses)
 
     def _start_connection(
         self, name: str, config: ServerConfig, identity: _Identity | None = None

@@ -55,6 +55,7 @@ def _app(
     work_dir: Path,
     call_log: ModelCallLog,
     registry: Registry,
+    mcp_manager: Manager | None = None,
 ) -> ZhiswayApp:
     return ZhiswayApp(
         providers,
@@ -65,6 +66,7 @@ def _app(
         session=SessionContext.create(work_dir),
         instructions=load_instructions(work_dir),
         memory=MemoryManager(work_dir, secrets=tuple(p.api_key for p in providers)),
+        mcp_manager=mcp_manager,
     )
 
 
@@ -83,4 +85,4 @@ async def _run_with_mcp(
                 warn("跳过与已注册工具同名的 MCP 工具")
         if registry.pending_names():
             registry.register(ToolSearch(registry))
-        await _app(providers, work_dir, call_log, registry).run_async()
+        await _app(providers, work_dir, call_log, registry, manager).run_async()

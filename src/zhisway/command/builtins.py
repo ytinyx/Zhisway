@@ -49,6 +49,24 @@ def _session_kind(args: str) -> Kind:
     )
 
 
+def _memory_kind(args: str) -> Kind:
+    parts = args.split(maxsplit=1)
+    if parts and (
+        parts[0].casefold() in {"add", "clear"}
+        or parts[0].casefold() == "edit"
+        and len(parts) == 2
+    ):
+        return Kind.UI
+    return Kind.LOCAL
+
+
+def _permission_kind(args: str) -> Kind:
+    parts = args.split(maxsplit=1)
+    if parts and parts[0].casefold() in {"mode", "add", "reset"}:
+        return Kind.UI
+    return Kind.LOCAL
+
+
 def register_builtins(registry: CommandRegistry) -> None:
     registry.register(
         Command(
@@ -65,7 +83,7 @@ def register_builtins(registry: CommandRegistry) -> None:
         ("compact", "手动压缩上下文", Kind.UI, ("c",)),
         ("do", "按计划开始执行", Kind.PROMPT, ()),
         ("exit", "退出终端会话", Kind.UI, ()),
-        ("memory", "查看长期记忆", Kind.LOCAL, ()),
+        ("mcp", "查看 MCP 服务状态", Kind.LOCAL, ()),
         ("resume", "选择历史会话", Kind.UI, ()),
         ("status", "查看模型与会话状态", Kind.LOCAL, ("s",)),
     ):
@@ -98,5 +116,23 @@ def register_builtins(registry: CommandRegistry) -> None:
             _session_kind,
             partial(_run, "session", accepts_args=True),
             usage="/session [list | resume <ID> | new | delete <ID>]",
+        )
+    )
+    registry.register(
+        Command(
+            "memory",
+            "查看或管理长期记忆",
+            _memory_kind,
+            partial(_run, "memory", accepts_args=True),
+            usage="/memory [list [project|user] | edit [笔记ID] | add <类型> <短名> <正文> | clear <project|user|all>]",
+        )
+    )
+    registry.register(
+        Command(
+            "permission",
+            "查看或管理权限",
+            _permission_kind,
+            partial(_run, "permission", accepts_args=True),
+            usage="/permission [mode <模式> | rules | add <规则> <allow|deny|ask> | reset]",
         )
     )

@@ -7,6 +7,7 @@ from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from typing import BinaryIO
+from uuid import uuid4
 
 import yaml
 
@@ -167,6 +168,41 @@ class MemoryStore:
     def body(self, filename: str) -> tuple[Note, str]:
         return self._read(filename, body=True)
 
+    def editable(self, filename: str) -> tuple[Note, str]:
+        return self._read(filename, version=True, body=True)
+
+    def _generation(self) -> str:
+        try:
+            return self._path(".generation").read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            return ""
+
+    def capture(self) -> tuple[str, list[Note], str]:
+        if not self._path(".").is_dir():
+            return "", [], ""
+        with self._locked():
+            if self._path(".index-dirty").exists():
+                self._rebuild()
+            return self.index(), self.scan(version=True), self._generation()
+
+    def clear(self) -> int:
+        with self._locked():
+            notes = self.scan()
+            atomic_write_text(self._path(".generation"), uuid4().hex + "\n")
+            atomic_write_text(self._path(".index-dirty"), "rebuild\n")
+            try:
+                for note in notes:
+                    self._path(note.filename).unlink(missing_ok=True)
+            finally:
+                self._rebuild()
+            return len(notes)
+
+    def files(self) -> list[str]:
+        names = [note.filename for note in self.scan()]
+        if self._path("MEMORY.md").is_file():
+            names.append("MEMORY.md")
+        return sorted(names)
+
     def _rebuild(self):
         entries = [
             f"- [{n.title}]({n.filename}) — {n.description}" for n in self.scan()
@@ -191,8 +227,16 @@ class MemoryStore:
         )
         return clip_index(text)
 
-    def apply(self, operations: list[Operation], seen: dict[str, Note]):
+    def apply(
+        self,
+        operations: list[Operation],
+        seen: dict[str, Note],
+        *,
+        generation: str | None = None,
+    ) -> None:
         with self._locked():
+            if generation is not None and generation != self._generation():
+                return
             if self._path(".index-dirty").exists():
                 self._rebuild()
             writes = []

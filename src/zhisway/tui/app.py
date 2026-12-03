@@ -24,6 +24,7 @@ from ..config import ProviderConfig, effective_context_window
 from ..conversation import Conversation
 from ..llm import Provider, Usage
 from ..llm.call_log import ModelCallLog
+from ..mcp.manager import Manager as McpManager
 from ..memory import MemoryManager
 from ..permission import Outcome
 from ..permission.engine import Engine
@@ -38,7 +39,7 @@ from ..session import (
 from ..tool import Registry, Result
 from .commands import TerminalCommands
 from .complete import CompletionMenu
-from .dialogs import ConfirmAction
+from .dialogs import ConfirmAction, NoteEditor
 from .resume import ResumeError, ResumePicker, prepare_resume
 from .select import provider_at, provider_options
 from .stream import _consume_agent_events, _consume_compact, _refresh_streaming, _tick
@@ -216,6 +217,7 @@ class ZhiswayApp(App[None]):
         session: SessionContext | None = None,
         instructions: str = "",
         memory: MemoryManager | None = None,
+        mcp_manager: McpManager | None = None,
     ) -> None:
         super().__init__(driver_class=driver_class)
         self.providers = providers
@@ -236,6 +238,7 @@ class ZhiswayApp(App[None]):
         self._runtime: SessionRuntime | None = None
         self._instructions = instructions
         self._memory = memory
+        self._mcp_manager = mcp_manager
         self._scheduler = ExtractionScheduler()
         self._scan_task: asyncio.Task[None] | None = None
         self._resume_task: asyncio.Task[None] | None = None
@@ -347,7 +350,7 @@ class ZhiswayApp(App[None]):
         if (
             not text.strip()
             or self.state is SessionState.SELECTING
-            or isinstance(self.screen, ConfirmAction)
+            or isinstance(self.screen, (ConfirmAction, NoteEditor))
         ):
             return
         parsed = parse_command(text)
@@ -673,7 +676,7 @@ class ZhiswayApp(App[None]):
             self._turn_cancel.set()
 
     def action_cancel_or_dismiss_completion(self) -> None:
-        if isinstance(self.screen, ConfirmAction):
+        if isinstance(self.screen, (ConfirmAction, NoteEditor)):
             self.screen.action_cancel()
             return
         composer = self.query_one("#input", ChatInput)

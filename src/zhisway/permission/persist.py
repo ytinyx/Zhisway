@@ -12,9 +12,18 @@ from .settings import SettingsError, load_settings
 def store_allow(
     path: Path, rule: str, check_settings: Callable[[dict], None] | None = None
 ) -> dict:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with _locked(path.with_suffix(path.suffix + ".lock")):
-        return _update_allow(path, rule, check_settings)
+    def update(data: dict) -> bool:
+        if check_settings is not None:
+            check_settings(data)
+        choices = data.setdefault("permissions", {}).setdefault("allow", [])
+        if not isinstance(choices, list):
+            raise SettingsError("permissions.allow 必须是列表")
+        if rule in choices:
+            return False
+        choices.append(rule)
+        return True
+
+    return update_settings(path, update)
 
 
 @contextmanager
@@ -34,19 +43,18 @@ def _locked(path: Path) -> Iterator[None]:
         yield
 
 
-def _update_allow(
-    path: Path, rule: str, check_settings: Callable[[dict], None] | None
-) -> dict:
-    data = load_settings(path)
-    if check_settings is not None:
-        check_settings(data)
-    permissions = data.setdefault("permissions", {})
-    choices = permissions.setdefault("allow", [])
-    if not isinstance(choices, list):
-        raise SettingsError("permissions.allow 必须是列表")
-    if rule in choices:
+def update_settings(path: Path, update: Callable[[dict], bool]) -> dict:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _locked(path.with_suffix(path.suffix + ".lock")):
+        if path.is_symlink():
+            raise SettingsError("本机权限配置需要为普通文件")
+        data = load_settings(path)
+        if update(data):
+            _write(path, data)
         return data
-    choices.append(rule)
+
+
+def _write(path: Path, data: dict) -> None:
     temporary = None
     try:
         with NamedTemporaryFile(
@@ -58,4 +66,3 @@ def _update_allow(
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
-    return data
