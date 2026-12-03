@@ -137,6 +137,16 @@ def _register_review(registry: CommandRegistry) -> None:
 def _register_management(registry: CommandRegistry) -> None:
     registry.register(
         Command(
+            "hooks",
+            "查看生命周期钩子或管理项目授权",
+            lambda args: Kind.UI if args else Kind.LOCAL,
+            partial(_run, "hooks", accepts_args=True),
+            usage="/hooks [trust | revoke]",
+            example="/hooks",
+        )
+    )
+    registry.register(
+        Command(
             "memory",
             "查看或管理长期记忆",
             _memory_kind,

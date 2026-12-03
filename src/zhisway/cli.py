@@ -6,6 +6,7 @@ from . import __version__
 from .command.registry import RegistrationError
 from .compact.state import SessionContext
 from .config import ConfigError, ProviderConfig, load
+from .hooks.engine import HookEngine
 from .instructions import load_instructions
 from .llm.call_log import ModelCallLog
 from .mcp.config import Config as McpConfig
@@ -62,6 +63,7 @@ def _app(
     registry: Registry,
     mcp_manager: Manager | None = None,
 ) -> ZhiswayApp:
+    secrets = tuple(p.api_key for p in providers)
     return ZhiswayApp(
         providers,
         registry,
@@ -70,9 +72,10 @@ def _app(
         permission_engine=new_engine(work_dir),
         session=SessionContext.create(work_dir),
         instructions=load_instructions(work_dir),
-        memory=MemoryManager(work_dir, secrets=tuple(p.api_key for p in providers)),
+        memory=MemoryManager(work_dir, secrets=secrets),
         mcp_manager=mcp_manager,
         skills=SkillService(work_dir, registry),
+        hooks=HookEngine.load(work_dir, secrets=secrets),
     )
 
 

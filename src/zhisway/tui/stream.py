@@ -69,6 +69,7 @@ def _agent(app: ZhiswayApp) -> Agent:
         permission_engine=app._permission_engine,
         runtime=app._runtime,
         skills=app._skills,
+        hooks=app._hooks,
         fork_profiles=ForkProfiles(
             app.providers,
             app.providers[app._provider_index],

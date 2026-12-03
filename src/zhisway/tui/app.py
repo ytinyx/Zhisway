@@ -26,6 +26,8 @@ from ..command.skills import dynamic_commands, management_command
 from ..compact.state import SessionContext
 from ..config import ProviderConfig, effective_context_window
 from ..conversation import Conversation
+from ..hooks.engine import HookEngine, HookScope
+from ..hooks.events import Event as HookEvent
 from ..llm import Provider, Usage
 from ..llm.call_log import ModelCallLog
 from ..mcp.manager import Manager as McpManager
@@ -68,6 +70,7 @@ class SessionState(Enum):
     STREAMING = "streaming"
     RESUMING = "resuming"
     MAINTENANCE = "maintenance"
+    SUBMITTING = "submitting"
 
 
 class ChatInput(TextArea):
@@ -228,6 +231,7 @@ class ZhiswayApp(App[None]):
         memory: MemoryManager | None = None,
         mcp_manager: McpManager | None = None,
         skills: SkillService | None = None,
+        hooks: HookEngine | None = None,
     ) -> None:
         super().__init__(driver_class=driver_class)
         self.providers = providers
@@ -235,6 +239,7 @@ class ZhiswayApp(App[None]):
         self._tools = registry if registry is not None else Registry()
         self._commands = CommandRegistry()
         self._skills = skills
+        self._hooks = hooks
         self._mcp_manager = mcp_manager
         self._mcp_definitions: tuple[PromptInfo, ...] = ()
         self._mcp_prompts: dict[str, PromptInfo] = {}
@@ -384,6 +389,8 @@ class ZhiswayApp(App[None]):
                     self._command_ui.output(
                         "存在尚未解决的文件事务，使用 /rewind retry 重试。"
                     )
+        if self._runtime is not None:
+            await self._session_hook(HookEvent.SESSION_START, self._runtime)
         if self.state is SessionState.SELECTING:
             await self.query_one("#providers", OptionList).remove()
         self.state = SessionState.IDLE
@@ -398,7 +405,7 @@ class ZhiswayApp(App[None]):
         self._update_prompt_commands()
         if (
             not text.strip()
-            or self.state is SessionState.SELECTING
+            or self.state in (SessionState.SELECTING, SessionState.SUBMITTING)
             or isinstance(self.screen, (ConfirmAction, NoteEditor))
         ):
             return
@@ -420,9 +427,68 @@ class ZhiswayApp(App[None]):
                 return
             await dispatch(self._commands, self._command_ui, text)
             return
+        if (
+            parsed is None
+            and self._hooks is not None
+            and self._runtime is not None
+            and self._hooks.rules[HookEvent.USER_PROMPT_SUBMIT]
+        ):
+            self.state = SessionState.SUBMITTING
+            self._turn_cancel = asyncio.Event()
+            composer.read_only = True
+            self._stream_task = asyncio.create_task(
+                self._check_submission(text, composer, self._runtime, self._turn_cancel)
+            )
+            return
         composer.clear()
         if not await dispatch(self._commands, self._command_ui, text):
             self._start_turn(text)
+
+    async def _check_submission(
+        self,
+        text: str,
+        composer: ChatInput,
+        runtime: SessionRuntime,
+        cancel: asyncio.Event,
+    ) -> None:
+        assert self._hooks is not None
+        state = runtime.hook_state
+        scope = HookScope()
+        pending = asyncio.create_task(
+            self._hooks.dispatch(
+                HookEvent.USER_PROMPT_SUBMIT,
+                state,
+                scope,
+                runtime.session.session_id,
+                str(self.mode),
+                prompt=text,
+            )
+        )
+        stopping = asyncio.create_task(cancel.wait())
+        try:
+            await asyncio.wait((pending, stopping), return_when=asyncio.FIRST_COMPLETED)
+            if cancel.is_set():
+                self._command_ui.output("已取消提交。")
+                return
+            if reason := pending.result():
+                self._command_ui.output(reason)
+                return
+            state.waiting.pending.extend(scope.pending)
+        finally:
+            for task in (pending, stopping):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(pending, stopping, return_exceptions=True)
+            if cancel.is_set():
+                await state.cancel_tasks(scope=scope)
+            scope.close()
+            composer.read_only = False
+            composer.focus()
+            self.state = SessionState.IDLE
+            self._turn_cancel = None
+            self._stream_task = None
+        composer.clear()
+        self._start_turn(text)
 
     def _publish_skills(self) -> None:
         catalog = self._skills.catalog if self._skills is not None else None
@@ -563,6 +629,12 @@ class ZhiswayApp(App[None]):
         except (OSError, ValueError, RuntimeError):
             self._append_log(Text("无法恢复会话，请检查存档和目录权限。", style="dim"))
         else:
+            if cancel.is_set():
+                await candidate.runtime.close_writer()
+                self._append_log(Text("已取消恢复。", style="dim"))
+                return
+            self._resume_cancel = None
+            await self._end_hooks(previous)
             self._runtime = candidate.runtime
             self._session = candidate.runtime.session
             self.conv = candidate.conversation
@@ -579,6 +651,7 @@ class ZhiswayApp(App[None]):
                 self._append_log(
                     Text("关闭原会话存档时出错，当前会话已恢复。", style="dim")
                 )
+            await self._session_hook(HookEvent.SESSION_RESUME, candidate.runtime)
         finally:
             self._resume_task = None
             self._resume_cancel = None
@@ -605,6 +678,7 @@ class ZhiswayApp(App[None]):
             memory=previous.memory,
             scheduler=self._scheduler,
         )
+        await self._end_hooks(previous)
         self._runtime, self._session, self.conv = runtime, session, Conversation()
         self._scheduler.activate(runtime)
         self._usage = Usage()
@@ -617,6 +691,35 @@ class ZhiswayApp(App[None]):
             await previous.close_writer()
         except OSError:
             self._command_ui.output("关闭原会话存档时出错，当前已进入新会话。")
+        await self._session_hook(HookEvent.SESSION_START, runtime)
+
+    async def _session_hook(self, event: HookEvent, runtime: SessionRuntime) -> None:
+        hooks = self._hooks
+        if hooks is not None:
+            state = runtime.hook_state
+            await hooks.dispatch(
+                event,
+                state,
+                state.waiting,
+                runtime.session.session_id,
+                str(self.mode),
+            )
+
+    async def _end_hooks(self, runtime: SessionRuntime) -> None:
+        state = runtime.hook_state
+        if self._hooks is None or state.session_ended:
+            return
+        state.session_ended = True
+        await state.cancel_tasks()
+        state.waiting.close()
+        try:
+            async with asyncio.timeout(5):
+                await self._session_hook(HookEvent.SESSION_END, runtime)
+                await asyncio.gather(*state.jobs, return_exceptions=True)
+        except TimeoutError:
+            self._command_ui.output("会话结束钩子收尾超时。")
+        finally:
+            await state.cancel_tasks()
 
     def _replay_history(self) -> None:
         log = self.query_one("#log", RichLog)
@@ -750,6 +853,7 @@ class ZhiswayApp(App[None]):
         await self._scheduler.shutdown()
         notice = None
         if self._runtime is not None:
+            await self._end_hooks(self._runtime)
             try:
                 await self._runtime.close_writer()
             except OSError:
@@ -775,7 +879,7 @@ class ZhiswayApp(App[None]):
         if self.state is SessionState.RESUMING:
             if self._resume_cancel is not None:
                 self._resume_cancel.set()
-            else:
+            elif self._resume_task is None:
                 self._cancel_scan()
                 self._end_picker()
                 self._append_log(Text("已取消恢复。", style="dim"))
@@ -793,17 +897,26 @@ class ZhiswayApp(App[None]):
         else:
             self.action_cancel_turn()
 
-    def action_cycle_mode(self) -> None:
+    async def _set_mode(self, mode: Mode) -> None:
+        self.mode = mode
+        if mode is Mode.PLAN and self._runtime is not None and self._hooks is not None:
+            await self._runtime.hook_state.cancel_tasks(execution=True)
+        self._refresh_status()
+
+    async def action_cycle_mode(self) -> None:
         if self.state is SessionState.IDLE and not isinstance(
             self.screen, (ConfirmAction, NoteEditor)
         ):
-            self.mode = Mode((int(self.mode) + 1) % len(Mode))
-            self._refresh_status()
+            await self._set_mode(Mode((int(self.mode) + 1) % len(Mode)))
 
     async def action_interrupt_or_quit(self) -> None:
         if self.state is SessionState.MAINTENANCE:
             self._command_ui.output("正在结算回退，请等候。")
-        elif self.state in (SessionState.STREAMING, SessionState.RESUMING):
+        elif self.state in (
+            SessionState.SUBMITTING,
+            SessionState.STREAMING,
+            SessionState.RESUMING,
+        ):
             self.action_cancel_turn()
         else:
             await self.action_quit()

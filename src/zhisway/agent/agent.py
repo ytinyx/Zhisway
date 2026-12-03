@@ -43,7 +43,7 @@ from ..permission.engine import Engine
 from ..permission.sandbox import search_pattern_is_relative
 from ..prompt import build_system_prompt
 from ..prompt.environment import gather_environment
-from ..prompt.reminder import deferred_tool_reminder, plan_reminder
+from ..prompt.reminder import deferred_tool_reminder, plan_reminder, system_reminder
 from ..session import Origin, Record
 from ..session import Outcome as TurnOutcome
 from ..session.rewind import checkpoint_record
@@ -278,13 +278,15 @@ class Agent:
         standard: str, notes: tuple[str, ...], budget: int = 65536
     ) -> str:
         prefix, suffix = "<hook-reminder>\n", "\n</hook-reminder>"
-        size = budget - len(prefix) - len(suffix) - 2
+        size = budget - len(system_reminder(prefix + suffix)) - 2
         if not notes or size <= 0:
             return standard
         body = (
             "\n\n".join(notes).encode("utf-8")[:size].decode("utf-8", errors="ignore")
         )
-        return "\n\n".join(filter(None, (standard, prefix + body + suffix)))
+        return "\n\n".join(
+            filter(None, (standard, system_reminder(prefix + body + suffix)))
+        )
 
     async def _run(
         self,

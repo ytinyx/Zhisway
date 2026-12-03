@@ -57,15 +57,15 @@ class TerminalCommands:
                 app._start_turn(args, origin="command")
             case "exit":
                 await app.action_quit()
+            case "hooks":
+                await self._manage_hooks(args)
             case "plan":
-                app.mode = Mode.PLAN
+                await app._set_mode(Mode.PLAN)
                 self.output("已进入计划模式（只读工具）")
-                app._refresh_status()
                 if args:
                     app._start_turn(args)
             case "do":
-                app.mode = Mode.NORMAL
-                app._refresh_status()
+                await app._set_mode(Mode.NORMAL)
                 app._start_turn(EXECUTE_DIRECTIVE, origin="command")
             case "compact":
                 app._start_compact()
@@ -257,6 +257,53 @@ class TerminalCommands:
         else:
             raise CommandUsage
 
+    async def _manage_hooks(self, args: str) -> None:
+        hooks = self.app._hooks
+        action = args.casefold().strip()
+        if action not in ("", "trust", "revoke"):
+            raise CommandUsage
+        if not action:
+            self.output(hooks.describe() if hooks is not None else "没有可用钩子。")
+            return
+        if hooks is None:
+            raise CommandError("当前没有可授权的项目钩子。")
+        if action == "revoke":
+            try:
+                await asyncio.to_thread(hooks.trust.revoke, hooks.config)
+            except (OSError, TypeError, ValueError) as error:
+                raise CommandError(
+                    "撤销项目钩子授权失败，请检查本机授权文件。"
+                ) from error
+            if self.app._runtime is not None:
+                await self.app._runtime.hook_state.cancel_tasks(project=True)
+            self.output("已撤销项目钩子授权。")
+            return
+        if not any(
+            rule.project and rule.action.kind in {"shell", "http"}
+            for rule in hooks.config.rules
+        ):
+            raise CommandError("当前没有需要授权的项目钩子。")
+        if not hooks.trust.current(hooks.config):
+            raise CommandError("项目钩子配置已改变，请重启后确认。")
+
+        async def trust(confirmed: bool) -> None:
+            if not confirmed:
+                return
+            try:
+                await asyncio.to_thread(hooks.trust.grant, hooks.config)
+            except (OSError, TypeError, ValueError):
+                self.output("项目钩子授权失败，请重启后核对当前配置。")
+                return
+            self.output("已授权当前项目钩子版本。")
+
+        self.app.push_screen(
+            ConfirmAction(
+                "授权项目钩子？\nShell 将以你的身份在此工作区执行。HTTP 将把所列字段发送至目标。\n\n"
+                + hooks.approval_details()
+            ),
+            trust,
+        )
+
     async def _permission(self, args: str) -> None:
         app = self.app
         engine = app._permission_engine
@@ -269,8 +316,7 @@ class TerminalCommands:
                 raise CommandError(
                     "可用模式为 default、acceptEdits、plan、bypassPermissions。"
                 )
-            app.mode = mode
-            app._refresh_status()
+            await app._set_mode(mode)
             self.output(f"已切换权限模式为 {mode}。")
         elif head == "rules" and not tail:
             lines = []
