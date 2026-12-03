@@ -4,7 +4,19 @@ const { once } = require('node:events')
 async function modelFixture() {
   const requests = []
   const authorization = []
+  const modelLists = []
   const server = createServer(async (req, res) => {
+    if (req.method === 'GET') {
+      modelLists.push({ path: req.url, authorization: req.headers.authorization })
+      if (req.url !== '/v1/models') {
+        res.writeHead(404).end()
+        return
+      }
+      const data = ['desktop-light', 'desktop-deep', 'desktop-next'].map(id => ({ id, object: 'model' }))
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ object: 'list', data }))
+      return
+    }
     let source = ''
     for await (const chunk of req) source += chunk
     const body = JSON.parse(source)
@@ -93,7 +105,7 @@ async function modelFixture() {
   })
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
-  return { requests, authorization, port: server.address().port, close: () => server.close() }
+  return { requests, authorization, modelLists, port: server.address().port, close: () => server.close() }
 }
 
 module.exports = { modelFixture }

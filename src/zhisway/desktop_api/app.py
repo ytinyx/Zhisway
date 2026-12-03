@@ -18,7 +18,13 @@ from pydantic import (
 )
 
 from ..session.presentation import validate_title
-from .model_providers import CatalogError, DefaultModel, ModelProviders, ProviderInput
+from .model_providers import (
+    CatalogError,
+    DefaultModel,
+    DiscoverModelsInput,
+    ModelProviders,
+    ProviderInput,
+)
 from .service import DesktopService, RequestError
 
 
@@ -126,6 +132,10 @@ def create_app(token: str, *, profile_dir: Path | None = None) -> FastAPI:
     @app.post(providers)
     async def add_provider(body: ProviderInput):
         return catalog.put(body)
+
+    @app.post(providers + "/discover")
+    async def discover_models(body: DiscoverModelsInput):
+        return await catalog.discover(body)
 
     @app.put(providers + "/default")
     async def default_model(body: DefaultModel):

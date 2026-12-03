@@ -254,6 +254,7 @@ function handlers() {
   }))
   handle('removeWorkspace', id => workspaceOperation(() => removeWorkspace(id)))
   handle('listModelProviders', () => backend.request('/model-providers'))
+  handle('discoverProviderModels', input => backend.request('/model-providers/discover', input))
   handle('addModelProvider', input => workspaceOperation(() => backend.request('/model-providers', input)))
   handle('updateModelProvider', (id, input) => workspaceOperation(() =>
     backend.request('/model-providers/' + identifier(id), input, 'PATCH')))

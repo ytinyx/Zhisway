@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import type { DesktopModelProvider, ModelProviderCatalog, ModelProviderInput } from './protocol'
+import type { DesktopModelProvider, DiscoverProviderModelsInput, ModelProviderCatalog, ModelProviderInput } from './protocol'
 
 const props = defineProps<{ ready: boolean }>()
 const emit = defineEmits<{ changed: []; 'busy-change': [busy: boolean] }>()
@@ -16,6 +16,10 @@ type ProviderDraft = {
   models: ModelDraft[]
 }
 type Mutation = 'save' | 'remove' | 'default'
+type ModelDiscovery =
+  | { state: 'loading' }
+  | { state: 'error'; message: string }
+  | { state: 'ready'; models: string[]; selected: string }
 const savingText: Record<Mutation, string> = {
   save: '正在保存供应商…',
   remove: '正在删除供应商…',
@@ -24,6 +28,7 @@ const savingText: Record<Mutation, string> = {
 
 const catalog = ref<ModelProviderCatalog>()
 const editor = ref<ProviderDraft>()
+const discovery = ref<ModelDiscovery>()
 const removal = ref<DesktopModelProvider>()
 const mutation = ref<Mutation>()
 const loading = ref(false)
@@ -39,6 +44,7 @@ const cancelRemoval = ref<HTMLButtonElement>()
 const actionError = ref<HTMLElement>()
 let returnFocus: HTMLButtonElement | null = null
 let requestId = 0
+let discoveryRequestId = 0
 let modelRowId = 0
 
 const busy = computed(() => loading.value || !!mutation.value)
@@ -67,6 +73,12 @@ const keyHint = computed(() => {
 })
 const reasoningSupported = computed(() => editor.value?.protocol === 'openai'
   && endpoint(editor.value.baseUrl)?.hostname !== 'api.deepseek.com')
+const modelsToAdd = computed(() => {
+  const result = discovery.value
+  if (result?.state !== 'ready') return []
+  const existing = new Set(editor.value?.models.map(row => row.model))
+  return result.models.filter(model => !existing.has(model))
+})
 
 function endpoint(value: string) {
   try { return new URL(value.trim()) } catch { return null }
@@ -74,6 +86,11 @@ function endpoint(value: string) {
 
 function normalizedUrl(value: string) {
   return (endpoint(value)?.href ?? value.trim()).replace(/\/+$/, '')
+}
+
+function enteredCredentials(draft: ProviderDraft) {
+  const apiKey = draft.apiKey.trim()
+  return apiKey || (loopback.value && !retainsKey.value) ? { api_key: apiKey } : {}
 }
 
 function modelDraft(model?: DesktopModelProvider['models'][number]): ModelDraft {
@@ -176,16 +193,65 @@ async function closeEditor(removed = false) {
   else addButton.value?.focus()
 }
 
+function clearDiscovery() {
+  ++discoveryRequestId
+  discovery.value = undefined
+}
+
+async function discoverModels() {
+  const draft = editor.value
+  if (!available.value || !draft || discovery.value?.state === 'loading') return
+  const credentials = enteredCredentials(draft)
+  if (!credentials.api_key && !retainsKey.value && !loopback.value) {
+    discovery.value = { state: 'error', message: keyHint.value }
+    return
+  }
+  const input: DiscoverProviderModelsInput = {
+    protocol: draft.protocol,
+    base_url: draft.baseUrl.trim() || null,
+    ...(draft.original ? { provider_id: draft.original.id } : {}),
+    ...credentials,
+  }
+  const current = ++discoveryRequestId
+  discovery.value = { state: 'loading' }
+  try {
+    const result = await window.zhisway.discoverProviderModels(input)
+    if (current !== discoveryRequestId) return
+    discovery.value = result.ok
+      ? { state: 'ready', models: [...new Set(result.value.models)], selected: '' }
+      : { state: 'error', message: result.message }
+  } catch {
+    if (current === discoveryRequestId) {
+      discovery.value = { state: 'error', message: '暂时无法获取模型列表，请重试。' }
+    }
+  }
+}
+
+function appendModel(draft: ProviderDraft, model: string) {
+  if (draft.models.some(row => row.model === model)) return false
+  draft.models.push({ ...modelDraft(), model })
+  const result = discovery.value
+  if (result?.state === 'ready' && result.selected === model) result.selected = ''
+  return true
+}
+
+function addDiscoveredModel() {
+  const draft = editor.value
+  const result = discovery.value
+  if (draft && result?.state === 'ready' && modelsToAdd.value.includes(result.selected)) {
+    appendModel(draft, result.selected)
+  }
+}
+
 function addModel() {
   const draft = editor.value
   const model = draft?.manualModel.trim()
   if (!draft || !model) return false
-  if (draft.models.some(row => row.model === model)) {
+  if (!appendModel(draft, model)) {
     error.value = '该模型已添加。'
     modelInput.value?.focus()
     return false
   }
-  draft.models.push({ ...modelDraft(), model })
   draft.manualModel = ''
   error.value = ''
   modelInput.value?.focus()
@@ -216,7 +282,6 @@ async function saveProvider() {
     modelInput.value?.focus()
     return
   }
-  const apiKey = draft.apiKey.trim()
   const input: ModelProviderInput = {
     name: draft.name.trim(),
     protocol: draft.protocol,
@@ -227,7 +292,7 @@ async function saveProvider() {
       ...(row.contextWindow !== '' ? { context_window: row.contextWindow } : {}),
       ...(row.reasoning && reasoningSupported.value ? { reasoning: true } : {}),
     })),
-    ...(apiKey || (loopback.value && !retainsKey.value) ? { api_key: apiKey } : {}),
+    ...enteredCredentials(draft),
   }
   const id = draft.original?.id
   if (await updateCatalog('save', () => id
@@ -266,6 +331,13 @@ function onEscape(event: KeyboardEvent) {
   if (!busy.value) void closeEditor()
 }
 
+watch([
+  editor,
+  () => editor.value?.protocol,
+  () => editor.value?.baseUrl,
+  () => editor.value?.apiKey,
+  () => props.ready,
+], clearDiscovery, { flush: 'sync' })
 watch(() => props.ready, ready => {
   if (ready) void loadCatalog()
   else {
@@ -275,6 +347,7 @@ watch(() => props.ready, ready => {
 }, { immediate: true })
 onBeforeUnmount(() => {
   ++requestId
+  clearDiscovery()
   if (editor.value) editor.value.apiKey = ''
 })
 </script>
@@ -355,7 +428,16 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="field model-section">
-            <h3>模型</h3>
+            <div class="model-section-header">
+              <h3>模型</h3>
+              <button type="button" class="action" :disabled="discovery?.state === 'loading'"
+                      @click="discoverModels">获取可用模型</button>
+            </div>
+            <p v-if="discovery?.state === 'loading'" class="hint" role="status">正在获取可用模型…</p>
+            <p v-else-if="discovery?.state === 'error'" class="hint discovery-error" role="alert">{{ discovery.message }}</p>
+            <p v-else-if="discovery?.state === 'ready' && !modelsToAdd.length" class="hint" role="status">
+              没有新的可用模型，可手动添加。
+            </p>
             <ul v-if="editor.models.length" class="model-list" aria-label="已添加的模型">
               <li v-for="(row, index) in editor.models" :key="row.id" class="model-entry">
                 <span>{{ row.model }}</span>
@@ -384,6 +466,17 @@ onBeforeUnmount(() => {
                      :required="!editor.models.length" autocomplete="off" spellcheck="false" @keydown.enter="addModelOnEnter" />
               <button type="button" class="action" :disabled="!editor.manualModel.trim()" @click="addModel">添加模型</button>
             </div>
+            <template v-if="discovery?.state === 'ready' && modelsToAdd.length">
+              <label for="discovered-model">可用模型</label>
+              <div class="model-input-row">
+                <select id="discovered-model" v-model="discovery.selected">
+                  <option value="" disabled>选择模型 ID</option>
+                  <option v-for="model in modelsToAdd" :key="model" :value="model">{{ model }}</option>
+                </select>
+                <button type="button" class="action" :disabled="!modelsToAdd.includes(discovery.selected)"
+                        @click="addDiscoveredModel">添加所选模型</button>
+              </div>
+            </template>
           </div>
           <div class="actions editor-actions">
             <button type="button" class="action" @click="closeEditor()">取消</button>
@@ -471,7 +564,8 @@ fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
   border: 1px solid #585858; border-radius: 8px; background: #202020; color: inherit; font-size: 13px;
 }
 .field input:focus-visible, .field select:focus-visible { outline: 2px solid #bfcce2; outline-offset: 2px; }
-.model-section h3 { margin-bottom: 8px; }
+.model-section-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+.discovery-error { color: #efbfa3; }
 .model-list { margin: 8px 0 12px; border: 1px solid var(--line); border-radius: 8px; }
 .model-entry { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 6px 8px; padding: 5px 9px; }
 .model-entry + .model-entry { border-top: 1px solid var(--line); }
@@ -481,7 +575,7 @@ fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
 .model-options .reasoning-toggle { grid-column: 1 / -1; display: flex; align-items: center; gap: 5px; margin: 0; color: #b5bdcb; }
 .reasoning-toggle input { margin: 0; }
 .model-input-row { margin-bottom: 10px; }
-.model-input-row input { flex: 1; }
+.model-input-row input, .model-input-row select { flex: 1; }
 .editor-actions { margin-top: 18px; justify-content: flex-end; }
 .default-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; align-items: end; gap: 8px; }
 .default-fields .field { margin-top: 0; }

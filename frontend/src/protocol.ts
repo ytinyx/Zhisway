@@ -44,6 +44,10 @@ export interface ModelProviderInput {
   models: { model: string; name?: string; context_window?: number; reasoning?: boolean }[]
 }
 
+export interface DiscoverProviderModelsInput extends Pick<ModelProviderInput, 'protocol' | 'base_url' | 'api_key'> {
+  provider_id?: string
+}
+
 export interface ModelProviderCatalog {
   providers: DesktopModelProvider[]
   default_model: { provider_id: string; model: string } | null
@@ -192,6 +196,7 @@ type Runtime = { id: string; active: Active | null; unsaved: boolean }
 interface Bridge {
   bootstrap(): Response<{ workspaces: Workspace[]; runtime: Runtime }>
   listModelProviders(): Response<ModelProviderCatalog>
+  discoverProviderModels(input: DiscoverProviderModelsInput): Response<{ models: string[] }>
   addModelProvider(input: ModelProviderInput): Response<ModelProviderCatalog>
   updateModelProvider(id: string, input: ModelProviderInput): Response<ModelProviderCatalog>
   removeModelProvider(id: string): Response<ModelProviderCatalog>
