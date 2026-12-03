@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import os
+import shutil
 import signal
 import sys
 from contextlib import suppress
@@ -93,7 +94,8 @@ def validate_schema(schema: dict) -> None:
         Draft202012Validator.check_schema(schema)
         for node in nodes(schema):
             for key in ("$ref", "$dynamicRef"):
-                if key in node and not node[key].startswith("#"):
+                reference = node.get(key)
+                if isinstance(reference, str) and not reference.startswith("#"):
                     raise SkillError("技能工具 Schema 只允许本地引用")
     except (SchemaError, RecursionError) as error:
         raise SkillError("技能工具 Schema 无效") from error
@@ -103,8 +105,13 @@ def _runner(entry: Path) -> tuple[str, ...]:
     suffix = entry.suffix.casefold()
     if suffix == ".py":
         return sys.executable, "-I", "-B", str(entry)
-    if suffix == ".sh" and os.name != "nt":
-        return "/bin/sh", str(entry)
+    if suffix == ".sh":
+        if os.name != "nt":
+            return "/bin/sh", str(entry)
+        if git := shutil.which("git.exe"):
+            shell = Path(git).resolve().parent.parent / "bin/sh.exe"
+            if shell.is_file():
+                return str(shell), entry.as_posix()
     if suffix == ".ps1" and os.name == "nt":
         root = Path(os.environ.get("SystemRoot", "C:/Windows"))
         interpreter = root / "System32/WindowsPowerShell/v1.0/powershell.exe"

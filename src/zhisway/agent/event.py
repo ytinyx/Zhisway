@@ -5,6 +5,7 @@ from enum import Enum
 from ..compact.compact import CompactEvent
 from ..llm import Usage
 from ..permission import Outcome
+from ..session import Outcome as TurnOutcome
 from ..tool import Result
 
 
@@ -42,3 +43,4 @@ class Event:
     notice: str = ""
     approval: ApprovalRequest | None = None
     compact: CompactEvent | None = None
+    outcome: TurnOutcome | None = None

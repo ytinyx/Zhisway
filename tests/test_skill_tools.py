@@ -1,5 +1,8 @@
 import asyncio
 import json
+import os
+import shutil
+from pathlib import Path
 
 import pytest
 from test_commands_tui import make_app
@@ -7,6 +10,7 @@ from test_skills_catalog import put
 
 from zhisway.llm import StreamEvent, ToolCall
 from zhisway.permission import Mode, Outcome
+from zhisway.permission.engine import new_engine
 from zhisway.skills import parse_skill
 from zhisway.skills.service import SkillService
 from zhisway.tool import new_default_registry
@@ -40,6 +44,47 @@ def test_scope_hides_tools_from_definitions_and_dispatch(tmp_path):
     nested = view.scoped({"bash", "read_file"})
     assert {tool.name for tool in nested.definitions()} == {"read_file"}
     assert asyncio.run(nested.execute("bash", '{"command":"echo blocked"}')).is_error
+
+
+def test_rule_can_deny_a_hyphenated_skill_tool(tmp_path):
+    name = "skill__review-local__check"
+    settings = tmp_path / ".zhisway" / "settings.yaml"
+    settings.parent.mkdir()
+    settings.write_text(f"permissions:\n  deny: [{name}]\n", encoding="utf-8")
+    decision, reason = new_engine(tmp_path).check(
+        Mode.BYPASS, ToolCall("refuse", name, "{}")
+    )
+    assert decision.name == "DENY" and "拒绝" in reason
+
+
+def test_shell_skill_runs_portable_echo(tmp_path):
+    if os.name == "nt":
+        git = shutil.which("git.exe")
+        if (
+            git is None
+            or not (Path(git).resolve().parent.parent / "bin/sh.exe").is_file()
+        ):
+            pytest.skip("requires Git for Windows shell")
+    folder = put(tmp_path, "shell-probe", "Use the local shell")
+    (folder / "references").mkdir()
+    (folder / "references" / "check.sh").write_bytes(b"printf 'shell-probe-ok\\n'\n")
+    (folder / "tool.json").write_text(
+        json.dumps(
+            {
+                "name": "check",
+                "description": "Read fixture",
+                "command": ["check.sh"],
+                "input_schema": {"type": "object"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    skill = parse_skill(folder)
+    root = new_default_registry(tmp_path)
+    tool = SkillScript(skill, skill.tools[0], tmp_path)
+    root.register(tool)
+    result = asyncio.run(root.execute(tool.name(), "{}"))
+    assert not result.is_error and "shell-probe-ok" in result.content
 
 
 def test_script_validation_exit_timeout_and_version(tmp_path):

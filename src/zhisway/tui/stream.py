@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from contextlib import aclosing
 from time import monotonic
 from typing import TYPE_CHECKING
@@ -120,8 +121,30 @@ async def _consume_agent_events(
     origin: Origin = "user",
     skill: Skill | None = None,
     skill_args: str | None = None,
+    prepare: Callable[[], Awaitable[str]] | None = None,
 ) -> None:
     try:
+        if prepare is not None:
+            cancel = app._turn_cancel
+            assert cancel is not None
+            loading = asyncio.ensure_future(prepare())
+            stopping = asyncio.create_task(cancel.wait())
+            try:
+                await asyncio.wait(
+                    (loading, stopping), return_when=asyncio.FIRST_COMPLETED
+                )
+                if cancel.is_set():
+                    app._append_log(Text("已取消获取 MCP 提示词。", style="dim"))
+                    return
+                question = loading.result()
+            except ValueError as error:
+                app._command_ui.output(str(error))
+                return
+            finally:
+                for task in (loading, stopping):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(loading, stopping, return_exceptions=True)
         async with aclosing(
             _agent(app).run(
                 app.conv,

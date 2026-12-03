@@ -74,3 +74,26 @@ def test_activation_has_an_ordered_version_and_scope(tmp_path):
     assert active.allowed == frozenset({"read_file"})
     assert "first" not in active.render()
     assert "second" in active.render()
+
+
+def test_schema_can_declare_an_object_property_named_ref(tmp_path):
+    import json
+
+    directory = put(tmp_path, "review-local", "check")
+    (directory / "references").mkdir()
+    (directory / "references" / "read.py").write_text("print('ok')", encoding="utf-8")
+    (directory / "tool.json").write_text(
+        json.dumps(
+            {
+                "name": "check",
+                "description": "Check",
+                "command": ["read.py"],
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"$ref": {"type": "string"}},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert parse_skill(directory).tools[0].qualified == "skill__review-local__check"

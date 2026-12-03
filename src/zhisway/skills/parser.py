@@ -151,7 +151,7 @@ def _tools(folder: Path, skill_name: str) -> tuple[bytes, tuple[ToolSpec, ...]]:
         )
         if (
             not isinstance(name, str)
-            or re.fullmatch("[a-z][a-z0-9_-]{0,23}", name) is None
+            or re.fullmatch("[a-z][a-z0-9_-]{0,22}", name) is None
             or name in names
         ):
             raise SkillError("无效或重复的专属工具名称")

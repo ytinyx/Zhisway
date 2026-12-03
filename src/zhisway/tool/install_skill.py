@@ -14,7 +14,9 @@ class InstallSkillTool:
     def parameters(self) -> dict:
         return {
             "type": "object",
-            "properties": {"source": {"type": "string", "minLength": 1, "maxLength": 2048}},
+            "properties": {
+                "source": {"type": "string", "minLength": 1, "maxLength": 2048}
+            },
             "required": ["source"],
             "additionalProperties": False,
         }

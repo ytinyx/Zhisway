@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from . import Decision
 
 _RULE = re.compile(r"([A-Za-z][A-Za-z_0-9]*)(?:\((.*)\))?", re.DOTALL)
+_SKILL_RULE = re.compile(r"skill__[a-z][a-z0-9-]{0,31}__[a-z][a-z0-9_-]{0,22}")
 _MCP_RULE = re.compile(
     r"(mcp__[A-Za-z0-9_-]+__(?:[A-Za-z0-9_-]+|\*))(?:\(server=([A-Za-z0-9_-]+)\))?"
 )
@@ -33,6 +34,8 @@ def mcp_exact_rule(name: str, server: str) -> str:
 
 def parse_rule(value: str, allow: bool) -> Rule | None:
     value = value.strip()
+    if _SKILL_RULE.fullmatch(value):
+        return Rule(value, "", allow)
     if value.startswith("mcp__"):
         match = _MCP_RULE.fullmatch(value)
         if match is None:

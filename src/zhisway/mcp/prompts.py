@@ -29,18 +29,17 @@ async def discover_prompts(
         params = types.PaginatedRequestParams(cursor=cursor) if cursor else None
         page = await session.list_prompts(params=params)
         for row in page.prompts:
-            fields = [row.name, *(arg.name for arg in row.arguments or ())]
+            fields = [arg.name for arg in row.arguments or ()]
             description = mask_credentials(
                 row.description or "获取 MCP 提示词", secrets
             )
             if (
                 not all(
                     0 < len(value) <= 96 and mask_credentials(value, secrets) == value
-                    for value in fields
+                    for value in (row.name, *fields)
                 )
                 or len(fields) != len(set(fields))
-                and len(fields[1:]) != len(set(fields[1:]))
-                or len(fields) > 17
+                or len(fields) > 16
             ):
                 continue
             items.append(
@@ -72,14 +71,14 @@ async def read_prompt(
     for item in result.messages:
         if not isinstance(item.content, types.TextContent):
             continue
-        text = mask_credentials(item.content.text, definition.secrets)
-        total += len(text.encode("utf-8"))
-        if total > MAX_TEXT_BYTES:
+        text = mask_credentials(item.content.text, definition.secrets).strip()
+        if not text:
+            continue
+        part = f"### {item.role}\n{text}"
+        total += len(part.encode("utf-8")) + 2
+        if total > MAX_TEXT_BYTES or len(parts) >= MAX_PROMPTS:
             raise ValueError("MCP 提示词正文超出大小上限")
-        parts.append(f"### {item.role}\n{text}")
-    if not parts or not any(
-        isinstance(item.content, types.TextContent) and item.content.text.strip()
-        for item in result.messages
-    ):
+        parts.append(part)
+    if not parts:
         raise ValueError("MCP 没有返回可用的文本提示词")
     return "\n\n".join(parts)

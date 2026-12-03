@@ -1,16 +1,18 @@
 import asyncio
 import io
+import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zipfile import ZipFile
 
+import httpx
 import pytest
 from test_commands_tui import make_app
 
 from zhisway.llm import StreamEvent, ToolCall
 from zhisway.permission import Mode, Outcome
 from zhisway.skills import SkillError
-from zhisway.skills.install import fetch_package
+from zhisway.skills.install import InstallStage, fetch_package
 from zhisway.skills.service import SkillService
 from zhisway.tool import new_default_registry
 from zhisway.tui.stream import _agent
@@ -67,6 +69,112 @@ def test_path_traversal_fails_before_install(source):
     assert visits == ["/bad.zip"]
 
 
+def test_relative_index_links_follow_same_origin_redirect(tmp_path):
+    seen = []
+
+    def routed(request):
+        seen.append(request.url.path)
+        match request.url.path:
+            case "/index":
+                return httpx.Response(302, headers={"Location": "/releases/index"})
+            case "/releases/index":
+                return httpx.Response(
+                    200,
+                    headers={"Content-Type": "text/html"},
+                    text='<a href="current.zip">Download</a>',
+                )
+            case "/releases/current.zip":
+                return httpx.Response(200, content=package())
+        return httpx.Response(404)
+
+    result = asyncio.run(
+        fetch_package(
+            "https://public.test/index", transport=httpx.MockTransport(routed)
+        )
+    )
+    assert ("SKILL.md",) in result
+    assert seen == ["/index", "/releases/index", "/releases/current.zip"]
+
+
+def test_overwrite_checks_bytes_even_when_timestamps_match(tmp_path):
+    root = tmp_path / "skills"
+    stage = InstallStage(
+        root,
+        {("SKILL.md",): b"---\nname: sample\ndescription: x\n---\nnew"},
+        frozenset(),
+    )
+    original = root / "sample" / "SKILL.md"
+    original.parent.mkdir(parents=True)
+    original.write_bytes(b"---\nname: sample\ndescription: x\n---\nold")
+    try:
+        prepared = stage.prepare()
+        timestamps = original.stat()
+        original.write_bytes(b"---\nname: sample\ndescription: x\n---\nedit"[:-1])
+        os.utime(original, ns=(timestamps.st_atime_ns, timestamps.st_mtime_ns))
+        with pytest.raises(SkillError, match="变化"):
+            stage.publish(prepared)
+        assert original.read_bytes().endswith(b"edi")
+    finally:
+        stage.close()
+
+
+def test_overwrite_finds_existing_metadata_name_in_custom_directory(tmp_path):
+    root = tmp_path / "skills"
+    original = root / "user-chosen-folder"
+    original.mkdir(parents=True)
+    manifest = "---\nname: release\ndescription: A release skill\n---\n"
+    (original / "SKILL.md").write_text(manifest + "original", encoding="utf-8")
+    stage = InstallStage(
+        root, {("SKILL.md",): (manifest + "updated").encode()}, frozenset()
+    )
+    try:
+        prepared = stage.prepare()
+        assert prepared.previous is not None
+        stage.publish(prepared)
+        assert (original / "SKILL.md").read_text(encoding="utf-8").endswith("updated")
+        assert not (root / "release").exists()
+    finally:
+        stage.close()
+
+
+@pytest.mark.parametrize("host", ["skills.sh", "www.skills.sh"])
+def test_skills_directory_uses_canonical_github_api(host):
+    import base64
+
+    content = b"---\nname: sample\ndescription: Sample\n---\nFixture\n"
+    sha = "a" * 40
+    seen = []
+
+    def github(request):
+        seen.append(str(request.url))
+        if request.url.host != "api.github.com":
+            return httpx.Response(200, text="<p>Skill website</p>")
+        if request.url.path.endswith("/contents/skills/sample"):
+            return httpx.Response(
+                200, json=[{"type": "file", "name": "SKILL.md", "sha": sha}]
+            )
+        if request.url.path.endswith("/git/blobs/" + sha):
+            return httpx.Response(
+                200,
+                json={
+                    "encoding": "base64",
+                    "content": base64.b64encode(content).decode(),
+                },
+            )
+        return httpx.Response(404)
+
+    installed = asyncio.run(
+        fetch_package(
+            f"https://{host}/example/sample-repo/sample",
+            transport=httpx.MockTransport(github),
+        )
+    )
+    assert installed == {("SKILL.md",): content}
+    assert len(seen) == 2 and all(
+        url.startswith("https://api.github.com/") for url in seen
+    )
+
+
 def test_plan_zero_requests_approval_install_reload_and_overwrite(
     source, tmp_path, monkeypatch
 ):
@@ -111,7 +219,8 @@ def test_plan_zero_requests_approval_install_reload_and_overwrite(
 
     async def check():
         async with app.run_test():
-            assert (await run(Mode.PLAN, "/index", [])).is_error
+            plan_receipt = await run(Mode.PLAN, "/index", [])
+            assert plan_receipt.is_error and "切回默认模式" in plan_receipt.content
             assert not visits and not service.catalog.user_directory.exists()
             assert (await run(Mode.BYPASS, "/index", [Outcome.DENY_ONCE])).is_error
             assert not visits

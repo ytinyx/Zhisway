@@ -6,12 +6,13 @@ import binascii
 import hashlib
 import io
 import re
+import shutil
 import stat
 from contextlib import suppress
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import mkdtemp
 from urllib.parse import quote, unquote, urljoin, urlsplit
 from zipfile import BadZipFile, ZipFile
 
@@ -23,6 +24,7 @@ from .parser import Skill, SkillError, parse_skill
 MAX_DOWNLOAD = 8 * 1024 * 1024
 MAX_EXPANDED = 16 * 1024 * 1024
 MAX_ENTRIES = 128
+_SKILLS_HOSTS = {"skills.sh", "www.skills.sh"}
 _GITHUB_SEGMENT = re.compile(r"[A-Za-z0-9_.-]{1,100}")
 _VALID_ENTRY = re.compile(r"[^<>:\"/\\|?*\x00-\x1f]{1,120}")
 _RESERVED = {
@@ -56,7 +58,7 @@ def source_origin(source: str) -> tuple[str, str, int]:
     return scheme, host, port or (443 if scheme == "https" else 80)
 
 
-async def _download(client: httpx.AsyncClient, location: str) -> tuple[bytes, str]:
+async def _download(client: httpx.AsyncClient, location: str) -> tuple[bytes, str, str]:
     origin = source_origin(location)
     for _ in range(4):
         async with client.stream("GET", location) as response:
@@ -72,7 +74,7 @@ async def _download(client: httpx.AsyncClient, location: str) -> tuple[bytes, st
                 data.extend(chunk)
                 if len(data) > MAX_DOWNLOAD:
                     raise SkillError("安装下载超过大小上限")
-            return bytes(data), response.headers.get("Content-Type", "")
+            return bytes(data), response.headers.get("Content-Type", ""), location
     raise SkillError("安装下载重定向次数超限")
 
 
@@ -163,7 +165,7 @@ async def _github(
     base = f"https://api.github.com/repos/{owner}/{repo}"
     candidates: list[tuple[str, ...]] = [()]
     ref = ""
-    if url.hostname == "skills.sh":
+    if url.hostname in _SKILLS_HOSTS:
         if len(parts) != 3:
             raise SkillError("Skills.sh 来源需要指定单个技能")
         candidates = [("skills", parts[2]), (parts[2],)]
@@ -175,7 +177,7 @@ async def _github(
 
     async def listing(path: tuple[str, ...]) -> dict | list:
         endpoint = base + "/contents/" + "/".join(quote(p, safe="") for p in path) + ref
-        data, _ = await _download(client, endpoint)
+        data, _, _ = await _download(client, endpoint)
         value = httpx.Response(200, content=data).json()
         if not isinstance(value, (dict, list)):
             raise SkillError("GitHub 内容响应格式无效")
@@ -199,7 +201,7 @@ async def _github(
             or not re.fullmatch(r"[a-f0-9]{40,64}", sha)
         ):
             raise SkillError("GitHub 技能包包含不支持的资源")
-        data, _ = await _download(client, f"{base}/git/blobs/{sha}")
+        data, _, _ = await _download(client, f"{base}/git/blobs/{sha}")
         entry = httpx.Response(200, content=data).json()
         if not isinstance(entry, dict) or entry.get("encoding") != "base64":
             raise SkillError("GitHub 文件编码不受支持")
@@ -259,23 +261,27 @@ async def fetch_package(
                 transport=transport,
             ) as client,
         ):
-            if origin in (("https", "skills.sh", 443), ("https", "github.com", 443)):
+            if (
+                origin[0] == "https"
+                and origin[2] == 443
+                and origin[1] in (_SKILLS_HOSTS | {"github.com"})
+            ):
                 return await _github(client, source)
-            data, media = await _download(client, source)
+            data, media, final_url = await _download(client, source)
             if data.startswith(b"PK"):
                 return _zip(data)
             if "text/html" in media.casefold():
                 index = _Links()
                 index.feed(data.decode("utf-8"))
-                targets = {urljoin(source, href) for href in index.links}
+                targets = {urljoin(final_url, href) for href in index.links}
                 if len(targets) != 1:
                     raise SkillError("目录索引需要明确指向单个 ZIP 条目")
                 target = targets.pop()
                 if source_origin(target) != origin:
                     raise SkillError("目录索引的 ZIP 超出已确认的来源")
-                data, _ = await _download(client, target)
+                data, _, _ = await _download(client, target)
                 return _zip(data)
-            if urlsplit(source).path.casefold().endswith(".md"):
+            if urlsplit(final_url).path.casefold().endswith(".md"):
                 return {("SKILL.md",): data}
             raise SkillError("安装来源没有返回 ZIP、目录索引或 Markdown")
     except (
@@ -297,7 +303,9 @@ async def fetch_package(
 @dataclass(frozen=True)
 class PreparedInstall:
     skill: Skill
+    target: Path
     previous: str | None
+    staged: str | None
 
 
 def _fingerprint(target: Path) -> str | None:
@@ -305,15 +313,31 @@ def _fingerprint(target: Path) -> str | None:
         return None
     if target.resolve() != target or not target.is_dir():
         raise SkillError("已安装的目标目录无效")
-    parts = []
-    for item in target.rglob("*"):
+    digest = hashlib.sha256()
+    total = 0
+    for index, item in enumerate(sorted(target.rglob("*"))):
         info = item.lstat()
-        if len(parts) == MAX_ENTRIES or item.resolve() != item:
+        if index >= MAX_ENTRIES or item.resolve() != item:
             raise SkillError("已安装的技能目录无法安全覆盖")
-        parts.append(
-            (str(item.relative_to(target)), info.st_size, info.st_mtime_ns, info.st_ino)
+        label = (
+            item.relative_to(target).as_posix(),
+            info.st_mode,
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ino,
         )
-    return hashlib.sha256(repr(sorted(parts)).encode()).hexdigest()
+        digest.update(repr(label).encode())
+        if stat.S_ISDIR(info.st_mode):
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise SkillError("技能目录包含非普通资源")
+        with item.open("rb") as stream:
+            while data := stream.read(65_536):
+                total += len(data)
+                if total > MAX_EXPANDED:
+                    raise SkillError("技能目录大小超过覆盖复验上限")
+                digest.update(data)
+    return digest.hexdigest()
 
 
 class InstallStage:
@@ -323,15 +347,35 @@ class InstallStage:
         self.root = root
         self.package = package
         self.tools = tools
-        self._scratch: TemporaryDirectory | None = None
+        self._scratch: Path | None = None
+        self._published = False
         self.directory: Path | None = None
+
+    def _target(self, name: str) -> Path:
+        canonical = self.root / name
+        targets = {canonical} if canonical.exists() or canonical.is_symlink() else set()
+        for directory in self.root.iterdir():
+            if (
+                directory == canonical
+                or directory.name.startswith((".", "_"))
+                or not directory.is_dir()
+            ):
+                continue
+            try:
+                if parse_skill(directory, "user").name == name:
+                    targets.add(directory)
+            except (OSError, RuntimeError, ValueError):
+                continue
+        if len(targets) > 1:
+            raise SkillError("用户目录已有多个同名技能，请先处理目录冲突")
+        return next(iter(targets), canonical)
 
     def prepare(self) -> PreparedInstall:
         if self.root.resolve() != self.root:
             raise SkillError("用户技能目录路径已重定向")
         self.root.mkdir(parents=True, exist_ok=True)
-        self._scratch = TemporaryDirectory(dir=self.root, prefix=".install-")
-        stage = Path(self._scratch.name) / "package"
+        self._scratch = Path(mkdtemp(dir=self.root, prefix=".install-"))
+        stage = self._scratch / "package"
         stage.mkdir()
         self.directory = stage
         for parts, content in self.package.items():
@@ -339,11 +383,14 @@ class InstallStage:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(content)
         skill = parse_skill(stage, "user")
-        own = {spec.name for spec in skill.tools}
-        missing = set(skill.allowed_tools) - self.tools - own
+        own = {spec.qualified for spec in skill.tools}
+        missing = (
+            {skill.tool_name(name) for name in skill.allowed_tools} - self.tools - own
+        )
         if missing:
             raise SkillError("技能依赖工具不可用：" + ", ".join(sorted(missing)))
-        return PreparedInstall(skill, _fingerprint(self.root / skill.name))
+        target = self._target(skill.name)
+        return PreparedInstall(skill, target, _fingerprint(target), _fingerprint(stage))
 
     def publish(self, prepared: PreparedInstall) -> None:
         stage = self.directory
@@ -356,11 +403,13 @@ class InstallStage:
         lock = try_file_lock(lock_path)
         if lock is None:
             raise SkillError("已有技能安装正在进行")
-        target = self.root / prepared.skill.name
+        target = prepared.target
         backup = stage.parent / "backup"
         try:
             if (
                 parse_skill(stage, "user").version != prepared.skill.version
+                or _fingerprint(stage) != prepared.staged
+                or self._target(prepared.skill.name) != target
                 or _fingerprint(target) != prepared.previous
             ):
                 raise SkillError("确认后技能版本已变化，请重新安装")
@@ -368,19 +417,27 @@ class InstallStage:
                 target.rename(backup)
             try:
                 stage.rename(target)
+                self._published = True
             except OSError:
                 if prepared.previous is not None:
                     try:
                         backup.rename(target)
-                    except OSError:
-                        # Keep the original reachable if the destination changed externally.
-                        preserved = self.root / (".backup-" + stage.parent.name)
-                        backup.rename(preserved)
+                    except OSError as restore_error:
+                        raise SkillError(
+                            f"覆盖未完成，原技能备份保存在 {backup}"
+                        ) from restore_error
                 raise
         finally:
             lock.close()
 
     def close(self) -> None:
-        if self._scratch is not None:
+        scratch = self._scratch
+        if (
+            scratch is not None
+            and scratch.parent == self.root
+            and scratch.resolve() == scratch
+        ):
+            if not self._published and (scratch / "backup").exists():
+                return
             with suppress(OSError):
-                self._scratch.cleanup()
+                shutil.rmtree(scratch)

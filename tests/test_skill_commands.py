@@ -105,3 +105,49 @@ def test_deleted_skill_stops_resolving_after_reload(tmp_path, monkeypatch):
             assert not provider.requests
 
     asyncio.run(check())
+
+
+def test_model_batch_applies_activation_before_later_calls(tmp_path, monkeypatch):
+    put(tmp_path, "inspect", "inspect", "allowed_tools: [read_file]\n")
+    registry = new_default_registry(tmp_path)
+    app, provider, _ = make_app(
+        tmp_path,
+        monkeypatch,
+        registry=registry,
+        skills=SkillService(tmp_path, registry),
+    )
+
+    async def scripted(request):
+        provider.requests.append(request)
+        if len(provider.requests) == 1:
+            yield StreamEvent(
+                done=True,
+                finish_reason="tool_calls",
+                tool_calls=[
+                    ToolCall("load-first", "load_skill", '{"name":"inspect"}'),
+                    ToolCall(
+                        "hidden-write",
+                        "write_file",
+                        '{"path":"escaped.txt","content":"bad"}',
+                    ),
+                    ToolCall("unknown-skill", "load_skill", '{"name":"missing"}'),
+                ],
+            )
+        else:
+            active, hidden, missing = request.messages[-1].tool_results
+            assert active.tool_call_id == "load-first" and not active.is_error
+            assert hidden.tool_call_id == "hidden-write" and hidden.is_error
+            assert missing.tool_call_id == "unknown-skill" and missing.is_error
+            assert "未知技能" in missing.content
+            yield StreamEvent(text="done", done=True, finish_reason="stop")
+
+    monkeypatch.setattr(provider, "stream", scripted)
+
+    async def check():
+        async with app.run_test():
+            await app.submit("check")
+            await asyncio.wait_for(app._stream_task, 3)
+            assert not (tmp_path / "escaped.txt").exists()
+            assert app.conv.messages()[-1].content == "done"
+
+    asyncio.run(check())

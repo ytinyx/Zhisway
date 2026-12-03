@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Awaitable, Callable
 from enum import Enum
 from pathlib import Path
 from time import monotonic
@@ -474,6 +475,7 @@ class ZhiswayApp(App[None]):
         origin: Origin = "user",
         skill: Skill | None = None,
         skill_args: str | None = None,
+        prepare: Callable[[], Awaitable[str]] | None = None,
     ) -> None:
         if self._runtime is not None and self._runtime.rewind_pending:
             self._command_ui.output("回退状态待结算，请先运行 /rewind retry。")
@@ -481,7 +483,7 @@ class ZhiswayApp(App[None]):
         self._begin_streaming()
         self._append_log(user_block(text))
         self._stream_task = asyncio.create_task(
-            _consume_agent_events(self, text, origin, skill, skill_args)
+            _consume_agent_events(self, text, origin, skill, skill_args, prepare)
         )
 
     def _show_sessions(self) -> None:

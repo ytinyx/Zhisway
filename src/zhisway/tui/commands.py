@@ -50,7 +50,7 @@ class TerminalCommands:
             self._invoke_skill(name.removeprefix("skill:"), args)
             return
         if name.startswith("mcp-prompt:"):
-            await self._invoke_mcp_prompt(name.removeprefix("mcp-prompt:"), args)
+            self._invoke_mcp_prompt(name.removeprefix("mcp-prompt:"), args)
             return
         match name:
             case "markdown-prompt":
@@ -156,24 +156,29 @@ class TerminalCommands:
             return
         if skill.model:
             self.output("技能模型配置只用于 fork，当前使用主会话模型。")
-        self.app._start_turn(skill.render(args), origin="command", skill=skill)
+        self.app._start_turn(
+            skill.render(args), origin="command", skill=skill, skill_args=args
+        )
 
-    async def _invoke_mcp_prompt(self, name: str, args: str) -> None:
+    def _invoke_mcp_prompt(self, name: str, args: str) -> None:
         manager = self.app._mcp_manager
         definition = self.app._mcp_prompts.get(name)
         if manager is None or definition is None:
             raise CommandError("MCP 提示词不可用，请重载后重试")
         values = parse_prompt_args(definition, args)
-        try:
-            body = await manager.get_prompt(definition, values)
-        except Exception as error:
-            self.app._update_prompt_commands()
-            raise CommandError("MCP 提示词获取失败，请检查连接、参数和正文") from error
-        if self.idle:
+
+        async def prepare() -> str:
+            try:
+                body = await manager.get_prompt(definition, values)
+            except Exception as error:
+                self.app._update_prompt_commands()
+                raise CommandError(
+                    "MCP 提示词获取失败，请检查连接、参数和正文"
+                ) from error
             text = f"## MCP 提示词 /{name}\n\n{body}"
-            self.app._start_turn(
-                mask_credentials(text, self.app._secrets), origin="command"
-            )
+            return mask_credentials(text, self.app._secrets)
+
+        self.app._start_turn("/" + name, origin="command", prepare=prepare)
 
     async def _memory(self, args: str) -> None:
         manager = self.app._memory

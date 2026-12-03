@@ -137,6 +137,12 @@ def test_fork_routes_background_and_result(tmp_path, monkeypatch, source, backgr
                 "/inspect current-request",
                 "isolated-finish",
             ]
+        assert [
+            path
+            for path in session.session_dir.parent.iterdir()
+            if not path.name.startswith(".")
+        ] == [session.session_dir]
+        assert not list(session.session_dir.glob(".fork-*"))
 
     asyncio.run(check())
 
@@ -271,5 +277,71 @@ def test_fork_file_write_uses_the_parent_rewind_checkpoint(tmp_path, monkeypatch
                     break
                 await pilot.pause(0.05)
             assert not path.exists() and not app.conv.messages()
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize(
+    "text, reason, expected",
+    [
+        ("", "stop", "空结果"),
+        ("partial", "length", "截断"),
+    ],
+)
+def test_incomplete_fork_is_not_a_success(
+    tmp_path, monkeypatch, text, reason, expected
+):
+    put(tmp_path, "inspect", "inspect", "mode: fork\n")
+    registry = new_default_registry(tmp_path)
+    service = SkillService(tmp_path, registry)
+    app, provider, _ = make_app(
+        tmp_path, monkeypatch, registry=registry, skills=service
+    )
+
+    async def scripted(request):
+        yield StreamEvent(text=text, done=True, finish_reason=reason)
+
+    monkeypatch.setattr(provider, "stream", scripted)
+
+    async def check():
+        async with app.run_test():
+            await app.submit("/inspect")
+            await asyncio.wait_for(app._stream_task, 3)
+            assert expected in app.conv.messages()[-1].content
+            assert expected in displayed(app)
+
+    asyncio.run(check())
+
+
+def test_inline_delegates_only_original_terminal_arguments(tmp_path, monkeypatch):
+    put(tmp_path, "outer", "outer", body="OUTER-PRIVATE $ARGUMENTS")
+    put(tmp_path, "inner", "inner", "mode: fork\n", "INNER $ARGUMENTS")
+    registry = new_default_registry(tmp_path)
+    app, provider, _ = make_app(
+        tmp_path,
+        monkeypatch,
+        registry=registry,
+        skills=SkillService(tmp_path, registry),
+    )
+
+    async def scripted(request):
+        provider.requests.append(request)
+        if len(provider.requests) == 1:
+            yield StreamEvent(
+                done=True,
+                finish_reason="tool_calls",
+                tool_calls=[ToolCall("delegate", "load_skill", '{"name":"inner"}')],
+            )
+        else:
+            yield StreamEvent(text="ok", done=True, finish_reason="stop")
+
+    monkeypatch.setattr(provider, "stream", scripted)
+
+    async def check():
+        async with app.run_test():
+            await app.submit("/outer exact-argument")
+            await asyncio.wait_for(app._stream_task, 3)
+            assert provider.requests[1].purpose == "skill_fork"
+            assert provider.requests[1].messages[-1].content == "INNER exact-argument"
 
     asyncio.run(check())

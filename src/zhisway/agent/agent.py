@@ -1,14 +1,14 @@
 import asyncio
 import json
+import shutil
 from collections.abc import AsyncGenerator, Awaitable
-from contextlib import aclosing, nullcontext
+from contextlib import aclosing, nullcontext, suppress
 from itertools import groupby
 from typing import Any
 
 from .. import __version__
 from ..compact.compact import CompactEvent, ManageInput, TriggerKind, manage_context
 from ..compact.const import MANUAL_SAFETY_MARGIN
-from ..compact.state import SessionContext
 from ..compact.summary_prompt import extract_summary
 from ..compact.token import (
     estimate_tokens,
@@ -119,7 +119,7 @@ class Agent:
                     conv, question, skill, skill_args or "", mode, cancel
                 )
             else:
-                stream = self._run(conv, question, mode, cancel, origin)
+                stream = self._run(conv, question, mode, cancel, origin, skill_args)
             if self._runtime and self._skills:
                 self._registry = self._base_registry
                 active = self._runtime.active_skills
@@ -144,6 +144,7 @@ class Agent:
         mode: Mode,
         cancel: asyncio.Event | None,
         origin: Origin,
+        skill_args: str | None,
     ) -> AsyncGenerator[Event, None]:
         runtime = self._runtime
         turn = Turn(conv, runtime, self._provider, question, origin)
@@ -309,7 +310,7 @@ class Agent:
                     yield Event(text=text)
                 await turn.finish(text, outcome)
                 self._observe_usage(usage, conv, overhead)
-                yield Event(done=True)
+                yield Event(done=True, outcome=outcome)
                 return
 
             if (
@@ -340,6 +341,7 @@ class Agent:
                 for batch in batches:
                     if cancel is not None and cancel.is_set():
                         break
+                    self._refresh_tool_scope()
                     descriptions = [
                         (
                             mask_credentials(calls[index].name, self._secrets),
@@ -419,7 +421,7 @@ class Agent:
                         args = (
                             self._delegated_args
                             if self._delegated_args is not None
-                            else question
+                            else (question if skill_args is None else skill_args)
                         )
                         operation = (
                             self._load_skill(call, args, conv.messages(), mode, cancel)
@@ -644,6 +646,7 @@ class Agent:
             yield Result("技能循环调用或隔离深度超过 3 层", is_error=True)
             return
         provider = self._provider
+        child_session = None
         child_window = runtime.context_window
         child_profiles = profiles
         try:
@@ -694,7 +697,8 @@ class Agent:
                     final is None
                     or final.err is not None
                     or not summary
-                    or final.finish_reason in ("length", "max_tokens")
+                    or final.tool_calls
+                    or final.finish_reason not in ("stop", "end_turn", "stop_sequence")
                 ):
                     raise SkillError("模型没有返回完整的隔离背景摘要")
                 if estimate_tokens(0, [Message("user", summary)], 0) > (
@@ -720,8 +724,9 @@ class Agent:
                 definitions,
                 inherit_active=False,
             )
+            child_session = runtime.session.fork()
             child_runtime = SessionRuntime(
-                SessionContext.create(runtime.session.work_dir),
+                child_session,
                 child_window,
                 instructions=runtime.instructions,
             )
@@ -752,6 +757,10 @@ class Agent:
                         raise SkillError("隔离技能的模型请求失败")
                     if event.notice and event.done:
                         raise SkillError(event.notice)
+                    if event.done and event.outcome != "success":
+                        if event.outcome == "truncated":
+                            raise SkillError("隔离技能的模型回复被截断")
+                        raise SkillError("隔离技能返回空结果")
                     if not live:
                         event.text = ""
                     if not event.done:
@@ -772,6 +781,11 @@ class Agent:
         finally:
             if provider is not self._provider:
                 await provider.aclose()
+            if child_session is not None:
+                with suppress(OSError, RuntimeError):
+                    directory = child_session.session_dir
+                    if directory.exists():
+                        shutil.rmtree(directory)
 
     def _refresh_tool_scope(self) -> None:
         if self._runtime is None or self._skills is None:
@@ -997,6 +1011,8 @@ class Agent:
             return Decision.DENY, "当前技能作用域内没有此工具"
         read_only = self._registry.is_read_only(call.name)
         if mode is Mode.PLAN and not read_only:
+            if call.name == "install_skill":
+                return Decision.DENY, "计划模式禁止安装技能，请切回默认模式后重试"
             return Decision.DENY, "计划模式仅能使用只读工具"
         if self._skills and self._runtime and call.name == "load_skill":
             if invalid := self._registry.argument_error(call.name, call.input):
@@ -1008,6 +1024,12 @@ class Agent:
             and call.name not in published
         ):
             return Decision.DENY, "MCP 工具尚未加载，请先调用 tool_search"
+        if (
+            isinstance(tool, SkillScript)
+            and published is not None
+            and call.name not in published
+        ):
+            return Decision.DENY, "专属工具将在下一次模型请求中发布"
         engine = self._permission_engine
         one_time = getattr(tool, "requires_confirmation", False)
         if engine is None and not one_time:

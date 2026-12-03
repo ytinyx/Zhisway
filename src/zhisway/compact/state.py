@@ -41,14 +41,21 @@ def session_path(work_dir: Path, *parts: str) -> Path:
 class SessionContext:
     work_dir: Path
     session_id: str
+    fork_id: str = ""
 
     @property
     def session_dir(self) -> Path:
-        return session_path(self.work_dir, self.session_id)
+        return session_path(self.work_dir, *self._directories())
 
     @property
     def spill_dir(self) -> Path:
-        return session_path(self.work_dir, self.session_id, "tool-results")
+        return session_path(self.work_dir, *self._directories(), "tool-results")
+
+    def _directories(self) -> tuple[str, ...]:
+        return (self.session_id, self.fork_id) if self.fork_id else (self.session_id,)
+
+    def fork(self) -> SessionContext:
+        return SessionContext(self.work_dir, self.session_id, f".fork-{uuid4().hex}")
 
     @classmethod
     def create(cls, work_dir: Path) -> SessionContext:
