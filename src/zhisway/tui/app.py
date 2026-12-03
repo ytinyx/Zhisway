@@ -1,5 +1,4 @@
 import asyncio
-from contextlib import suppress
 from enum import Enum
 from pathlib import Path
 from time import monotonic
@@ -17,26 +16,44 @@ from textual.widgets import OptionList, RichLog, Static, TextArea
 
 from .. import __version__
 from ..agent import ApprovalRequest, Mode
-from ..agent.runtime import SessionRuntime
+from ..agent.runtime import ExtractionScheduler, SessionRuntime
 from ..compact.state import SessionContext
 from ..config import ProviderConfig, effective_context_window
 from ..conversation import Conversation
 from ..llm import Provider, Usage
 from ..llm.call_log import ModelCallLog
+from ..memory import MemoryManager
 from ..permission import Outcome
 from ..permission.engine import Engine
 from ..prompt import render_banner
-from ..tool import Registry
+from ..session import (
+    Origin,
+    SessionInfo,
+    SessionWriter,
+    cleanup_sessions,
+    list_sessions,
+)
+from ..tool import Registry, Result
 from .commands import dispatch_command
+from .resume import ResumeError, ResumePicker, prepare_resume
 from .select import provider_at, provider_options
 from .stream import _consume_agent_events, _consume_compact, _refresh_streaming, _tick
-from .view import NoAltScreenDriver, approval_text, statusbar, user_block
+from .view import (
+    NoAltScreenDriver,
+    approval_text,
+    render_markdown,
+    statusbar,
+    tool_line,
+    tool_result_summary,
+    user_block,
+)
 
 
 class SessionState(Enum):
     SELECTING = "selecting"
     IDLE = "idle"
     STREAMING = "streaming"
+    RESUMING = "resuming"
 
 
 class ChatInput(TextArea):
@@ -153,6 +170,8 @@ class ZhiswayApp(App[None]):
         call_log: ModelCallLog | None = None,
         permission_engine: Engine | None = None,
         session: SessionContext | None = None,
+        instructions: str = "",
+        memory: MemoryManager | None = None,
     ) -> None:
         super().__init__(driver_class=driver_class)
         self.providers = providers
@@ -168,6 +187,12 @@ class ZhiswayApp(App[None]):
         self._permission_engine = permission_engine
         self._session = session
         self._runtime: SessionRuntime | None = None
+        self._instructions = instructions
+        self._memory = memory
+        self._scheduler = ExtractionScheduler()
+        self._resume_task: asyncio.Task[None] | None = None
+        self._resume_cancel: asyncio.Event | None = None
+        self._cleanup_task: asyncio.Task[int] | None = None
         self.mode = (
             permission_engine.start_mode
             if permission_engine is not None
@@ -187,6 +212,7 @@ class ZhiswayApp(App[None]):
             yield provider_options(self.providers)
         with Vertical(id="chat"):
             yield RichLog(id="log", min_width=1, wrap=True, auto_scroll=False)
+            yield ResumePicker()
             with VerticalScroll(id="streaming-area"):
                 yield Static(id="streaming", markup=False)
             with Vertical(id="approval"):
@@ -205,6 +231,10 @@ class ZhiswayApp(App[None]):
             yield Static(id="statusbar", markup=False)
 
     async def on_mount(self) -> None:
+        if self._session is not None:
+            self._cleanup_task = asyncio.create_task(
+                asyncio.to_thread(cleanup_sessions, self._session.work_dir)
+            )
         banner = render_banner(__version__, str(Path.cwd()))
         self.query_one("#log", RichLog).write(Text(banner))
         if self.state is SessionState.SELECTING:
@@ -225,12 +255,29 @@ class ZhiswayApp(App[None]):
         if self.state is SessionState.SELECTING:
             await self._select_provider(event.option_index)
 
+    def on_resume_picker_selected(self, event: ResumePicker.Selected) -> None:
+        if self.state is SessionState.RESUMING and self._resume_task is None:
+            self._choose_session(event.info)
+
     async def _select_provider(self, index: int) -> None:
         self.provider = provider_at(self.providers, index, call_log=self._call_log)
         if self._session is not None:
+            try:
+                writer = SessionWriter.open(self._session, secrets=self._secrets)
+            except (OSError, RuntimeError, ValueError):
+                writer = None
             self._runtime = SessionRuntime(
-                self._session, effective_context_window(self.providers[index])
+                self._session,
+                effective_context_window(self.providers[index]),
+                writer=writer,
+                instructions=self._instructions,
+                memory=self._memory,
+                scheduler=self._scheduler,
             )
+            if writer is None:
+                self._append_log(
+                    Text("会话存档不可用，本次对话将继续保存在内存中。", style="dim")
+                )
         if self.state is SessionState.SELECTING:
             await self.query_one("#providers", OptionList).remove()
         self.state = SessionState.IDLE
@@ -243,6 +290,17 @@ class ZhiswayApp(App[None]):
 
     async def submit(self, text: str) -> None:
         if self.state is not SessionState.IDLE or not text.strip():
+            if text.strip() == "/resume":
+                composer = self.query_one("#input", ChatInput)
+                if composer.text == text:
+                    composer.clear()
+                reason = "当前操作进行中"
+                if self._approval:
+                    reason = "正在等待工具审批"
+                    self.query_one("#approval-options").focus()
+                elif self.state is SessionState.RESUMING:
+                    reason = "正在恢复会话"
+                self._append_log(Text(f"{reason}，请稍后恢复会话。", style="dim"))
             return
         self.query_one("#input", ChatInput).clear()
         if text.strip().startswith("/"):
@@ -250,10 +308,122 @@ class ZhiswayApp(App[None]):
         else:
             self._start_turn(text)
 
-    def _start_turn(self, text: str) -> None:
+    def _start_turn(self, text: str, *, origin: Origin = "user") -> None:
         self._begin_streaming()
         self._append_log(user_block(text))
-        self._stream_task = asyncio.create_task(_consume_agent_events(self, text))
+        self._stream_task = asyncio.create_task(
+            _consume_agent_events(self, text, origin)
+        )
+
+    def _show_sessions(self) -> None:
+        if self._session is None:
+            self._append_log(Text("暂无可恢复的会话。", style="dim"))
+            return
+        self.state = SessionState.RESUMING
+        self._resume_cancel = asyncio.Event()
+        self._resume_task = asyncio.create_task(
+            self._scan_sessions(self._session.work_dir, self._resume_cancel)
+        )
+
+    async def _scan_sessions(self, work_dir: Path, cancel: asyncio.Event) -> None:
+        try:
+            sessions = await asyncio.to_thread(list_sessions, work_dir)
+            if cancel.is_set() or not sessions:
+                self._end_picker()
+                self._append_log(
+                    Text(
+                        "已取消恢复。" if cancel.is_set() else "暂无可恢复的会话。",
+                        style="dim",
+                    )
+                )
+                return
+            self.query_one("#composer").display = False
+            self.query_one(ResumePicker).show_items(sessions)
+        except (OSError, RuntimeError):
+            self._end_picker()
+            self._append_log(Text("无法读取会话列表。", style="dim"))
+        finally:
+            self._resume_task = None
+            self._resume_cancel = None
+
+    def _end_picker(self) -> None:
+        self.query_one(ResumePicker).display = False
+        self.query_one("#composer").display = True
+        self.query_one("#input", ChatInput).focus()
+        self.state = SessionState.IDLE
+
+    def _choose_session(self, info: SessionInfo) -> None:
+        if self._session and info.session_id == self._session.session_id:
+            self._end_picker()
+            self._append_log(Text("已在当前会话中。", style="dim"))
+            return
+        self.query_one(ResumePicker).display = False
+        self.query_one("#composer").display = True
+        self.query_one("#input", ChatInput).focus()
+        self._append_log(Text("正在恢复会话 · Esc 取消", style="dim"))
+        self._resume_cancel = asyncio.Event()
+        self._resume_task = asyncio.create_task(
+            self._restore(info, self._resume_cancel)
+        )
+
+    async def _restore(self, info: SessionInfo, cancel: asyncio.Event) -> None:
+        previous = self._runtime
+        assert previous is not None and self.provider is not None
+        try:
+            candidate = await prepare_resume(
+                previous.session.work_dir,
+                info,
+                self.provider,
+                self._tools,
+                context_window=previous.context_window,
+                mode=self.mode,
+                instructions=previous.instructions,
+                memory=previous.memory,
+                cancel=cancel,
+                scheduler=self._scheduler,
+                secrets=self._secrets,
+            )
+            self._runtime = candidate.runtime
+            self._session = candidate.runtime.session
+            self.conv = candidate.conversation
+            self._scheduler.activate(candidate.runtime)
+            await previous.close_writer()
+            self._usage = Usage()
+            self._refresh_status()
+            self._replay_history()
+            for notice in candidate.notices:
+                self._append_log(Text(notice, style="dim"))
+        except asyncio.CancelledError:
+            self._append_log(Text("已取消恢复。", style="dim"))
+        except ResumeError as error:
+            self._append_log(Text(str(error), style="dim"))
+        except (OSError, ValueError, RuntimeError):
+            self._append_log(Text("无法恢复会话，请检查存档和目录权限。", style="dim"))
+        finally:
+            self._resume_task = None
+            self._resume_cancel = None
+            self._end_picker()
+
+    def _replay_history(self) -> None:
+        log = self.query_one("#log", RichLog)
+        log.clear()
+        messages = self.conv.messages()
+        self._append_log(Text(f"已恢复会话，共 {len(messages)} 条消息。", style="dim"))
+        for message in messages:
+            if message.role == "user":
+                self._append_log(user_block(message.content))
+            elif message.role == "assistant":
+                if message.content:
+                    self._append_log(render_markdown(message.content, None))
+                for call in message.tool_calls:
+                    self._append_log(tool_line(call.name, call.input))
+            else:
+                for item in message.tool_results:
+                    result = Result(content=item.content, is_error=item.is_error)
+                    self._append_log(
+                        tool_result_summary(result, log.scrollable_content_region.width)
+                    )
+        log.scroll_end(animate=False)
 
     def _start_compact(self) -> None:
         if self._runtime is None:
@@ -337,23 +507,47 @@ class ZhiswayApp(App[None]):
         driver.set_exit_row(row)
 
     async def action_quit(self) -> None:
-        # Capture the visible history before cancelling the stream changes the layout.
         self._prepare_exit_screen()
-        self._stop_timer()
         try:
-            task = self._stream_task
-            if task is not None and not task.done():
-                task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await task
-            if self.provider is not None:
-                provider, self.provider = self.provider, None
-                await provider.aclose()
+            await self._close_resources()
         finally:
             self.exit()
 
-    def action_cancel_turn(self) -> None:
+    async def _close_resources(self) -> None:
+        self._stop_timer()
         if self._turn_cancel is not None:
+            self._turn_cancel.set()
+        if self._resume_cancel is not None:
+            self._resume_cancel.set()
+        for task in (self._stream_task, self._resume_task):
+            if task is not None:
+                await task
+        if self._scheduler.has_explicit:
+            self._append_log(Text("正在保存长期记忆…", style="dim"))
+        await self._scheduler.shutdown()
+        if self._runtime is not None:
+            await self._runtime.close_writer()
+        if self._cleanup_task is not None:
+            await self._cleanup_task
+        if self.provider is not None:
+            provider, self.provider = self.provider, None
+            await provider.aclose()
+
+    async def _shutdown(self) -> None:
+        # Textual removes every widget before on_unmount. Settle foreground
+        # approvals and consume their final events while the chat is still mounted.
+        try:
+            await self._close_resources()
+        finally:
+            await super()._shutdown()
+
+    def action_cancel_turn(self) -> None:
+        if self.state is SessionState.RESUMING:
+            if self._resume_cancel is not None:
+                self._resume_cancel.set()
+            else:
+                self._end_picker()
+        elif self._turn_cancel is not None:
             self._turn_cancel.set()
 
     def action_cycle_mode(self) -> None:
@@ -362,7 +556,7 @@ class ZhiswayApp(App[None]):
             self._refresh_status()
 
     async def action_interrupt_or_quit(self) -> None:
-        if self.state is SessionState.STREAMING:
+        if self.state in (SessionState.STREAMING, SessionState.RESUMING):
             self.action_cancel_turn()
         else:
             await self.action_quit()

@@ -1,3 +1,7 @@
+# 会话存档与工具结果在启动目录的 .zhisway/sessions/，项目笔记在 .zhisway/memory/。
+# 用户笔记在 ~/.zhisway/memory/。输入 /resume 选择会话，/memory 查看记忆索引。
+# 指令从高到低读取：启动目录 ZHISWAY.local.md，然后从项目内最近目录至 Git 根
+# 的 ZHISWAY.md、AGENTS.md、.zhisway/ZHISWAY.md，最后 ~/.zhisway/ 下的 ZHISWAY.md、AGENTS.md。
 providers:
   - name: Claude
     protocol: anthropic

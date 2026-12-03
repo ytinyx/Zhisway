@@ -5,12 +5,14 @@ from pathlib import Path
 from . import __version__
 from .compact.state import SessionContext
 from .config import ConfigError, ProviderConfig, load
+from .instructions import load_instructions
 from .llm.call_log import ModelCallLog
 from .mcp.config import Config as McpConfig
 from .mcp.config import load_config as load_mcp_config
 from .mcp.config import warn
 from .mcp.manager import Manager
 from .mcp.search import ToolSearch
+from .memory import MemoryManager
 from .permission.engine import new_engine
 from .tool import Registry, new_default_registry
 from .tui.app import ZhiswayApp
@@ -61,6 +63,8 @@ def _app(
         call_log=call_log,
         permission_engine=new_engine(work_dir),
         session=SessionContext.create(work_dir),
+        instructions=load_instructions(work_dir),
+        memory=MemoryManager(work_dir, secrets=tuple(p.api_key for p in providers)),
     )
 
 

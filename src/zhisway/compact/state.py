@@ -26,9 +26,15 @@ def session_path(work_dir: Path, *parts: str) -> Path:
     root = work_dir.resolve()
     path = root / ".zhisway" / "sessions"
     target = path.joinpath(*parts)
-    if not target.is_relative_to(path) or target.resolve() != target:
-        raise PermissionError("会话路径重定向或位于会话目录外")
-    return target
+    if target.is_relative_to(path):
+        resolved = target.resolve()
+        # On Windows, concurrent parent creation may change PATH_NOT_FOUND to
+        # FILE_NOT_FOUND during realpath and leave the extended prefix attached.
+        if resolved != target and str(resolved).startswith("\\\\?\\"):
+            resolved = target.resolve()
+        if resolved == target:
+            return target
+    raise PermissionError("会话路径重定向或位于会话目录外")
 
 
 @dataclass(frozen=True)

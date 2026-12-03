@@ -13,6 +13,7 @@ from .. import __version__
 from ..agent import Agent, Phase
 from ..compact.compact import CompactEvent, TriggerKind
 from ..llm import ProviderError, Usage
+from ..session import Origin
 from .view import (
     error_block,
     render_markdown,
@@ -96,14 +97,21 @@ async def _consume_compact(app: ZhiswayApp) -> None:
         ) as events:
             async for event in events:
                 _show_compact_stage(app, event)
+        if app._runtime and app._runtime.archive_notice:
+            app._append_log(Text(app._runtime.archive_notice, style="dim"))
+            app._runtime.archive_notice = ""
     finally:
         app._finish_streaming()
 
 
-async def _consume_agent_events(app: ZhiswayApp, question: str) -> None:
+async def _consume_agent_events(
+    app: ZhiswayApp, question: str, origin: Origin = "user"
+) -> None:
     try:
         async with aclosing(
-            _agent(app).run(app.conv, question, app.mode, app._turn_cancel)
+            _agent(app).run(
+                app.conv, question, app.mode, app._turn_cancel, origin=origin
+            )
         ) as events:
             async for event in events:
                 if event.compact is not None:

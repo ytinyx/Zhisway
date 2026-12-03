@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
@@ -25,11 +26,23 @@ async def _plan(app: ZhiswayApp) -> None:
 async def _do(app: ZhiswayApp) -> None:
     app.mode = Mode.NORMAL
     app._refresh_status()
-    app._start_turn(EXECUTE_DIRECTIVE)
+    app._start_turn(EXECUTE_DIRECTIVE, origin="command")
 
 
 async def _compact(app: ZhiswayApp) -> None:
     app._start_compact()
+
+
+async def _resume(app: ZhiswayApp) -> None:
+    app._show_sessions()
+
+
+async def _memory(app: ZhiswayApp) -> None:
+    manager = app._memory
+    overview = (
+        await asyncio.to_thread(manager.display_text) if manager else "暂无长期记忆。"
+    )
+    app._append_log(Text(overview))
 
 
 BUILTIN_COMMANDS: dict[str, Callable[[ZhiswayApp], Awaitable[None]]] = {
@@ -37,6 +50,8 @@ BUILTIN_COMMANDS: dict[str, Callable[[ZhiswayApp], Awaitable[None]]] = {
     "/plan": _plan,
     "/do": _do,
     "/compact": _compact,
+    "/resume": _resume,
+    "/memory": _memory,
 }
 
 
