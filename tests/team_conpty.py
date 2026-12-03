@@ -328,6 +328,14 @@ def verify(project, args, label):
             release.set()
             if sys.exc_info()[0] is not None:
                 print("requests:", seen, "errors:", errors, flush=True)
+                if team_path.exists():
+                    print(
+                        "team state:",
+                        team()["status"],
+                        "retained:",
+                        team()["retained"],
+                        flush=True,
+                    )
                 print(terminal.displayed(), flush=True)
             if terminal.process.isalive():
                 terminal.process.terminate()

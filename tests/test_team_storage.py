@@ -111,3 +111,26 @@ time.sleep(30)
         first.id,
         second.id,
     ]
+
+
+def test_atomic_team_write_retries_temporary_windows_sharing_violation(
+    tmp_path, monkeypatch
+):
+    from zhisway.teams import persistence
+
+    original = persistence.atomic_write_text
+    attempts = []
+
+    def replace(path, data):
+        attempts.append(path)
+        if len(attempts) == 1:
+            error = PermissionError("destination is open for reading")
+            error.winerror = 5
+            raise error
+        original(path, data)
+
+    monkeypatch.setattr(persistence, "atomic_write_text", replace)
+    path = tmp_path / "config.json"
+    persistence.write(path, {"state": "cleanup_pending"})
+    assert persistence.read(path) == {"state": "cleanup_pending"}
+    assert attempts == [path, path]

@@ -573,9 +573,14 @@ class TeamManager:
                 for m in team.members.values()
             ):
                 raise TeamError("团队仍有运行中的队员。")
-            self._draining = True
+            previous = team.status
             team.status = "closing"
-            self.store.save(team)
+            try:
+                self.store.save(team)
+            except TeamError:
+                team.status = previous
+                raise
+            self._draining = True
         try:
             await self.backend.stop({member.id for member in team.members.values()})
             results = {}

@@ -50,9 +50,17 @@ def read(path: Path, default: dict | None = None) -> dict:
 
 def write(path: Path, data: dict) -> None:
     try:
-        safe_path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(path, json.dumps(data, ensure_ascii=True, indent=2) + "\n")
+        content = json.dumps(data, ensure_ascii=True, indent=2) + "\n"
+        for attempt in range(11):
+            try:
+                atomic_write_text(safe_path(path), content)
+                return
+            except PermissionError as error:
+                # Windows readers can temporarily prevent an atomic replacement.
+                if attempt == 10 or getattr(error, "winerror", None) not in (5, 32, 33):
+                    raise
+                sleep(0.02)
     except OSError as error:
         raise TeamError("无法保存团队记录。") from error
 
