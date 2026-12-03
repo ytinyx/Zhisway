@@ -266,15 +266,38 @@ uv run --locked zhisway
 
 ## 查看模型调用日志
 
-从启动 Zhisway 的目录查看 `.zhisway/logs/`。每次启动用一个 JSONL 文件，首次写入时创建。一次模型请求对应一行。`purpose` 分别记录 `chat`（主对话）、`compact`（摘要）、`extract`（笔记提取）和 `recall`（相关笔记选择）。同一问题里的工具续答、上下文摘要和重试，各次模型调用都有独立记录。日志目录由 Git 忽略。
+从启动 Zhisway 的目录查看 `.zhisway/logs/`。每次启动为本进程分配一个 JSONL 文件名，首次写入请求记录时才创建文件。一次模型请求对应一行。`purpose` 分别记录 `chat`（主对话）、`compact`（摘要）、`extract`（笔记提取）和 `recall`（相关笔记选择）。同一问题里的工具续答、上下文摘要和重试，各次模型调用都有独立记录。日志目录由 Git 忽略。
 
-用 PowerShell 查看最近一次运行的日志。
+用 PowerShell 查看**最近写入的模型请求日志**。启动后直接输入 `/exit` 不会新建日志，此时读到的可能是上次发起模型请求时的文件。旧版本日志没有 `purpose` 字段。
 
 ```powershell
-$latestLog = Get-ChildItem -LiteralPath '.zhisway/logs' -Filter 'model-calls-*.jsonl' |
+$latestLog = Get-ChildItem -LiteralPath '.zhisway/logs' -File -Filter 'model-calls-*.jsonl' -ErrorAction SilentlyContinue |
     Sort-Object LastWriteTime -Descending |
     Select-Object -First 1
-Get-Content -LiteralPath $latestLog.FullName -Encoding utf8
+if ($latestLog) {
+    Get-Content -LiteralPath $latestLog.FullName -Encoding utf8
+} else {
+    '当前项目没有模型请求日志。'
+}
+```
+
+要核对**某一次启动**的提取或召回，在同一项目、同一个 PowerShell 窗口中，先记下已有文件名。
+
+```powershell
+$previousLogs = @(Get-ChildItem -LiteralPath '.zhisway/logs' -File -Filter 'model-calls-*.jsonl' -ErrorAction SilentlyContinue |
+    Select-Object -ExpandProperty Name)
+```
+
+按上文方式启动一个 Zhisway 进程，完成提问后输入 `/exit`。在此期间只运行这一个实例。回到原窗口后，读取新增文件，再查看每行的 `purpose` 和 `tool_calls`。
+
+```powershell
+$runLogs = @(Get-ChildItem -LiteralPath '.zhisway/logs' -File -Filter 'model-calls-*.jsonl' -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -notin $previousLogs })
+if ($runLogs.Count -eq 0) {
+    '本次启动没有新增模型请求日志。'
+} else {
+    $runLogs | ForEach-Object { Get-Content -LiteralPath $_.FullName -Encoding utf8 }
+}
 ```
 
 ### 怎样读一行日志
