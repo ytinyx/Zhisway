@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import Icon from './Icon.vue'
+import SessionManagementDialog from './SessionManagementDialog.vue'
 import type { ChangeSession, SessionRow } from './protocol'
 import type { PresentedWorkspace } from './workspacePresentation'
 
@@ -15,9 +16,11 @@ const archives = ref<Record<string, SessionRow[]>>({})
 const failed = ref(0)
 const loading = ref(false)
 const restoring = ref('')
+const removal = ref<{ workspace: PresentedWorkspace; session: SessionRow } | null>(null)
 const notice = ref('')
 const error = ref('')
 let loadRevision = 0
+let removalTrigger: HTMLButtonElement | null = null
 
 const search = computed(() => query.value.trim().toLowerCase())
 const hasArchives = computed(() => Object.values(archives.value).some(rows => rows.length > 0))
@@ -49,7 +52,7 @@ async function loadArchived() {
 }
 
 async function restore(workspace: PresentedWorkspace, row: SessionRow) {
-  if (!props.ready || loading.value || restoring.value) return
+  if (!props.ready || loading.value || restoring.value || removal.value) return
   restoring.value = rowKey(workspace, row)
   notice.value = ''
   error.value = ''
@@ -59,9 +62,8 @@ async function restore(workspace: PresentedWorkspace, row: SessionRow) {
       error.value = result.message
       return
     }
-    archives.value[workspace.id] = (archives.value[workspace.id] ?? []).filter(item => item.session_id !== row.session_id)
+    dropArchiveRow(workspace.id, row.session_id)
     notice.value = `已恢复「${row.title}」到「${workspace.label}」。`
-    if (loading.value) void loadArchived()
     await nextTick()
     status.value?.focus()
   } catch {
@@ -75,8 +77,36 @@ async function restore(workspace: PresentedWorkspace, row: SessionRow) {
   }
 }
 
+function dropArchiveRow(workspaceId: string, sessionId: string) {
+  archives.value[workspaceId] = (archives.value[workspaceId] ?? []).filter(row => row.session_id !== sessionId)
+  if (loading.value) void loadArchived()
+}
+
+function requestRemoval(workspace: PresentedWorkspace, session: SessionRow, event: MouseEvent) {
+  if (!props.ready || loading.value || restoring.value || removal.value) return
+  removalTrigger = event.currentTarget as HTMLButtonElement
+  removal.value = { workspace, session }
+}
+
+function onRemoved() {
+  if (!removal.value) return
+  const { workspace, session } = removal.value
+  dropArchiveRow(workspace.id, session.session_id)
+  notice.value = `已移除「${session.title}」。`
+  removalTrigger = null
+}
+
+async function closeRemoval() {
+  const trigger = removalTrigger
+  removalTrigger = null
+  removal.value = null
+  await nextTick()
+  if (trigger?.isConnected && !trigger.disabled) trigger.focus()
+  else status.value?.focus()
+}
+
 function close() {
-  if (restoring.value) return
+  if (restoring.value || removal.value) return
   dialog.value?.close()
   emit('close')
 }
@@ -142,15 +172,21 @@ onMounted(() => {
           <ul class="archive-list">
             <li v-for="row in rows" :key="row.session_id">
               <span class="archive-title">{{ row.title }}</span>
-              <button type="button" class="archive-action" :aria-label="'恢复会话：' + row.title"
-                      :disabled="!ready || loading || !!restoring" @click="restore(workspace, row)">
-                {{ restoring === rowKey(workspace, row) ? '正在恢复…' : '恢复会话' }}
-              </button>
+              <div class="archive-actions">
+                <button type="button" class="archive-action" :aria-label="'恢复会话：' + row.title"
+                        :disabled="!ready || loading || !!restoring" @click="restore(workspace, row)">
+                  {{ restoring === rowKey(workspace, row) ? '正在恢复…' : '恢复会话' }}
+                </button>
+                <button type="button" class="archive-action archive-remove" :aria-label="'移除会话：' + row.title"
+                        :disabled="!ready || loading || !!restoring" @click="requestRemoval(workspace, row, $event)">移除</button>
+              </div>
             </li>
           </ul>
         </section>
       </div>
     </section>
+    <SessionManagementDialog v-if="removal" mode="remove" v-bind="removal" :change-session="changeSession"
+                             @success="onRemoved" @close="closeRemoval" />
   </dialog>
 </template>
 
@@ -191,7 +227,9 @@ onMounted(() => {
 .archive-list li { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 11px; }
 .archive-list li + li { border-top: 1px solid #3d3f44; }
 .archive-title { min-width: 0; overflow-wrap: anywhere; font-size: 13px; }
+.archive-actions { display: flex; flex: none; gap: 6px; align-items: center; }
 .archive-action { flex: none; min-height: 30px; padding: 4px 9px; border: 1px solid #494c53; background: #303237; font-size: 12px; white-space: nowrap; }
+.archive-remove { border-color: transparent; background: transparent; color: #ffb6b2; }
 @media (max-width: 600px) {
   .archive-settings { width: calc(100vw - 20px); height: min(590px, calc(100dvh - 20px)); border-radius: 12px; }
   .archive-settings[open] { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }

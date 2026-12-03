@@ -890,15 +890,19 @@ test('Windows Electron manages saved conversations from hover-only sidebar actio
       })
       assert.equal(exposed, false, 'session actions have no visible ellipsis while idle')
     }
-    async function openActions(title) {
-      await conversation(title).hover()
+    async function openActions(title, pointer = false) {
       const trigger = actions(title)
       await trigger.waitFor({ timeout: 3000 })
       assert.equal(await trigger.getAttribute('aria-haspopup'), 'menu')
-      await trigger.click()
+      if (pointer) {
+        await conversation(title).hover()
+        await trigger.click()
+      } else {
+        await trigger.press('Enter')
+      }
       await menu.waitFor()
     }
-    await openActions(original)
+    await openActions(original, true)
     for (const name of ['重命名', '归档', '删除']) {
       assert.equal(await menu.getByRole('menuitem', { name, exact: true }).count(), 1)
     }
@@ -981,6 +985,32 @@ test('Windows Electron manages saved conversations from hover-only sidebar actio
     await button(archived, '关闭设置').click()
     assert.match(await page.locator('.active-heading').innerText(), new RegExp(openTitle))
     assert.equal(await settings.evaluate(node => document.activeElement === node), true)
+
+    await openActions(otherTitle)
+    await menu.getByRole('menuitem', { name: '归档', exact: true }).click()
+    await conversation(otherTitle).waitFor({ state: 'hidden' })
+    await settings.click()
+    await secondRestore.waitFor()
+    const remove = button(secondGroup, `移除会话：${otherTitle}`)
+    assert.equal(await remove.count(), 1, 'an archived conversation has a separate removal action')
+    const archivedFile = path.join(otherWorkspace, '.zhisway', 'sessions', other.sid, 'conversation.jsonl')
+    const removal = page.getByRole('dialog', { name: '移除会话', exact: true })
+    await remove.click()
+    await removal.getByText(otherTitle, { exact: false }).waitFor()
+    await button(removal, '取消').click()
+    await removal.waitFor({ state: 'hidden' })
+    assert.equal(await remove.evaluate(node => node === document.activeElement), true)
+    await fs.access(archivedFile)
+
+    await remove.click()
+    await button(removal, '永久移除').click()
+    await archived.getByText('暂无已归档会话。', { exact: true }).waitFor()
+    await assert.rejects(fs.access(archivedFile), { code: 'ENOENT' })
+    const archiveAfterRemove = await page.evaluate(id => window.zhisway.listSessions(id, true), other.wid)
+    assert.deepEqual(archiveAfterRemove.value, [])
+    await button(archived, '关闭设置').click()
+    assert.match(await page.locator('.active-heading').innerText(), new RegExp(openTitle))
+
     await button(sidebar, '会话管理样例').click()
     await conversation(renamed).waitFor()
 
