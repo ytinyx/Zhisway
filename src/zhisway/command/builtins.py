@@ -69,7 +69,9 @@ def _permission_kind(args: str) -> Kind:
     return Kind.LOCAL
 
 
-def register_builtins(registry: CommandRegistry) -> None:
+def register_builtins(
+    registry: CommandRegistry, *, include_review: bool = True
+) -> None:
     registry.register(
         Command(
             "help",
@@ -104,16 +106,8 @@ def register_builtins(registry: CommandRegistry) -> None:
             example="/plan 检查当前项目的发布流程",
         )
     )
-    registry.register(
-        Command(
-            "review",
-            "发起代码审查",
-            Kind.PROMPT,
-            partial(_run, "review", accepts_args=True),
-            usage="/review [关注点]",
-            example="/review 重点检查文件版本冲突",
-        )
-    )
+    if include_review:
+        _register_review(registry)
     registry.register(
         Command(
             "session",
@@ -124,6 +118,23 @@ def register_builtins(registry: CommandRegistry) -> None:
             example="/session list",
         )
     )
+    _register_management(registry)
+
+
+def _register_review(registry: CommandRegistry) -> None:
+    registry.register(
+        Command(
+            "review",
+            "发起代码审查",
+            Kind.PROMPT,
+            partial(_run, "review", accepts_args=True),
+            usage="/review [关注点]",
+            example="/review 重点检查文件版本冲突",
+        )
+    )
+
+
+def _register_management(registry: CommandRegistry) -> None:
     registry.register(
         Command(
             "memory",

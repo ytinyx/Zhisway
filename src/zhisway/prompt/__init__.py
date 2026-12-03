@@ -16,5 +16,9 @@ def assemble_system(modules: list[Module]) -> str:
     return "\n\n".join(filter(None, sections))
 
 
-def build_system_prompt(instructions: str = "", memory: str = "") -> str:
-    return assemble_system(fixed_modules() + optional_modules(instructions, memory))
+def build_system_prompt(
+    instructions: str = "", memory: str = "", skills: str = ""
+) -> str:
+    return assemble_system(
+        fixed_modules() + optional_modules(instructions, memory, skills)
+    )

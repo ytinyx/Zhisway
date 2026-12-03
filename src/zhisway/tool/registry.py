@@ -80,6 +80,9 @@ class Registry:
     def get(self, name: str) -> Tool | None:
         return self._tools.get(name)
 
+    def names(self) -> frozenset[str]:
+        return frozenset(self._tools)
+
     def definitions(self) -> list[ToolDefinition]:
         return [
             _definition(tool)

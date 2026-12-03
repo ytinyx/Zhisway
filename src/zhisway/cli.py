@@ -15,6 +15,7 @@ from .mcp.manager import Manager
 from .mcp.search import ToolSearch
 from .memory import MemoryManager
 from .permission.engine import new_engine
+from .skills.service import SkillService
 from .tool import Registry, new_default_registry
 from .tui.app import ZhiswayApp
 from .tui.view import NoAltScreenDriver
@@ -71,6 +72,7 @@ def _app(
         instructions=load_instructions(work_dir),
         memory=MemoryManager(work_dir, secrets=tuple(p.api_key for p in providers)),
         mcp_manager=mcp_manager,
+        skills=SkillService(work_dir, registry),
     )
 
 

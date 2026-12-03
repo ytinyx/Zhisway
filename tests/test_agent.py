@@ -1006,6 +1006,7 @@ def test_cli_injects_default_tools(tmp_path, monkeypatch):
                 "bash",
                 "glob",
                 "grep",
+                "load_skill",
             ]
 
         def run(self):

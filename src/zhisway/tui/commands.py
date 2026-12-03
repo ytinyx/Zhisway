@@ -17,6 +17,7 @@ from ..prompt import EXECUTE_DIRECTIVE
 from ..session import list_sessions
 from ..session.manage import SessionBusy, remove_session
 from ..session.writer import archive_path
+from ..skills import SkillError
 from .dialogs import ConfirmAction, NoteEditor
 from .rewind import RewindCommands
 
@@ -44,6 +45,9 @@ class TerminalCommands:
 
     async def run(self, name: str, args: str) -> None:
         app = self.app
+        if name.startswith("skill:"):
+            self._invoke_skill(name.removeprefix("skill:"), args)
+            return
         match name:
             case "exit":
                 await app.action_quit()
@@ -80,6 +84,56 @@ class TerminalCommands:
                 self._mcp()
             case "rewind":
                 await RewindCommands(app, self.output).run(args)
+            case "skill":
+                self._manage_skills(args)
+
+    def _manage_skills(self, args: str) -> None:
+        service = self.app._skills
+        if service is None:
+            return
+        head, tail = _subcommand(args)
+        if head == "reload" and not tail:
+            service.reload()
+            for issue in service.catalog.issues:
+                self.output(f"技能 {issue.name}（{issue.source}）：{issue.message}")
+            self.output("技能清单已重载。")
+        elif head == "info" and tail:
+            try:
+                skill = service.skill(tail)
+            except SkillError as error:
+                raise CommandError(str(error)) from error
+            self.output(
+                f"/{skill.name}  {skill.description}\n"
+                f"来源 {skill.source} · 模式 {skill.mode} · 背景 {skill.context}\n"
+                f"工具 {', '.join(skill.allowed_tools) or '当前工具范围'}"
+            )
+        elif head in {"", "list"} and not tail:
+            skills = service.catalog.items()
+            if not skills:
+                self.output("没有可用技能。")
+                return
+            width = max(len(skill.name) for skill in skills)
+            lines = [f"可用技能（{len(skills)}）"]
+            lines.extend(
+                f"/{skill.name:<{width}}  {skill.description}" for skill in skills
+            )
+            self.output("\n".join(lines))
+        else:
+            raise CommandUsage
+
+    def _invoke_skill(self, name: str, args: str) -> None:
+        service = self.app._skills
+        if service is None:
+            return
+        try:
+            skill = service.skill(name)
+        except SkillError as error:
+            raise CommandError(str(error)) from error
+        if skill.mode == "fork":
+            raise CommandError("当前技能需要隔离执行。")
+        if skill.model:
+            self.output("技能模型配置只用于 fork，当前使用主会话模型。")
+        self.app._start_turn(skill.render(args), origin="command", skill=skill)
 
     async def _memory(self, args: str) -> None:
         manager = self.app._memory

@@ -1,4 +1,5 @@
 import re
+from collections.abc import Iterable
 
 from .command import Command
 
@@ -13,6 +14,26 @@ class CommandRegistry:
     def __init__(self) -> None:
         self._commands: dict[str, Command] = {}
         self._keys: dict[str, Command] = {}
+        self._sources: dict[str, frozenset[str]] = {}
+
+    def keys(self, *, excluding: str = "") -> frozenset[str]:
+        excluded = self._sources.get(excluding, ())
+        return frozenset(
+            key for key, command in self._keys.items() if command.name not in excluded
+        )
+
+    def replace(self, source: str, commands: Iterable[Command]) -> None:
+        previous = self._sources.get(source, ())
+        candidate = CommandRegistry()
+        for command in self._commands.values():
+            if command.name not in previous:
+                candidate.register(command)
+        names = set()
+        for command in commands:
+            candidate.register(command)
+            names.add(command.name)
+        self._commands, self._keys = candidate._commands, candidate._keys
+        self._sources[source] = frozenset(names)
 
     def register(self, command: Command) -> None:
         keys = (command.name, *command.aliases)

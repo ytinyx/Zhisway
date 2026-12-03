@@ -14,7 +14,9 @@ from zhisway.tool import new_default_registry
 
 def test_stable_prompt_order_and_empty_slots(tmp_path):
     assert [item.priority for item in fixed_modules()] == list(range(10, 71, 10))
-    assert [item.priority for item in optional_modules()] == [80, 90, 100]
+    assert build_system_prompt("规则", "索引", "技能目录").endswith(
+        "规则\n\n索引\n\n技能目录"
+    )
     assert (
         assemble_system(
             [

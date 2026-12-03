@@ -23,6 +23,7 @@ from .view import (
 )
 
 if TYPE_CHECKING:
+    from ..skills import Skill
     from .app import ZhiswayApp
 
 _SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
@@ -65,6 +66,7 @@ def _agent(app: ZhiswayApp) -> Agent:
         secrets=app._secrets,
         permission_engine=app._permission_engine,
         runtime=app._runtime,
+        skills=app._skills,
     )
 
 
@@ -105,12 +107,20 @@ async def _consume_compact(app: ZhiswayApp) -> None:
 
 
 async def _consume_agent_events(
-    app: ZhiswayApp, question: str, origin: Origin = "user"
+    app: ZhiswayApp,
+    question: str,
+    origin: Origin = "user",
+    skill: Skill | None = None,
 ) -> None:
     try:
         async with aclosing(
             _agent(app).run(
-                app.conv, question, app.mode, app._turn_cancel, origin=origin
+                app.conv,
+                question,
+                app.mode,
+                app._turn_cancel,
+                origin=origin,
+                skill=skill,
             )
         ) as events:
             async for event in events:

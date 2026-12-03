@@ -19,6 +19,7 @@ from ..agent import ApprovalRequest, Mode
 from ..agent.runtime import ExtractionScheduler, SessionRuntime
 from ..command import CommandRegistry, dispatch, parse_command
 from ..command.builtins import register_builtins
+from ..command.skills import dynamic_commands, management_command
 from ..compact.state import SessionContext
 from ..config import ProviderConfig, effective_context_window
 from ..conversation import Conversation
@@ -36,6 +37,8 @@ from ..session import (
     cleanup_sessions,
     list_sessions,
 )
+from ..skills import Skill
+from ..skills.service import SkillService
 from ..tool import Registry, Result
 from ..tool.file_history import FileHistory, HistoryError
 from .commands import TerminalCommands
@@ -220,12 +223,20 @@ class ZhiswayApp(App[None]):
         instructions: str = "",
         memory: MemoryManager | None = None,
         mcp_manager: McpManager | None = None,
+        skills: SkillService | None = None,
     ) -> None:
         super().__init__(driver_class=driver_class)
         self.providers = providers
         self._tools = registry if registry is not None else Registry()
         self._commands = CommandRegistry()
-        register_builtins(self._commands)
+        self._skills = skills
+        if skills is None:
+            register_builtins(self._commands)
+        else:
+            register_builtins(self._commands, include_review=False)
+            self._commands.register(management_command())
+            skills.on_reload = self._publish_skills
+            skills.reload(self._commands.keys())
         self._command_ui = TerminalCommands(self)
         self._secrets = tuple(provider.api_key for provider in providers)
         self._call_log = call_log
@@ -298,6 +309,11 @@ class ZhiswayApp(App[None]):
             )
         banner = render_banner(__version__, str(Path.cwd()))
         self.query_one("#log", RichLog).write(Text(banner))
+        if self._skills is not None:
+            for issue in self._skills.catalog.issues:
+                self._command_ui.output(
+                    f"技能 {issue.name}（{issue.source}）：{issue.message}"
+                )
         if self.state is SessionState.SELECTING:
             self.query_one("#chat").display = False
             self.query_one("#providers", OptionList).focus()
@@ -389,14 +405,22 @@ class ZhiswayApp(App[None]):
         if not await dispatch(self._commands, self._command_ui, text):
             self._start_turn(text)
 
-    def _start_turn(self, text: str, *, origin: Origin = "user") -> None:
+    def _publish_skills(self) -> None:
+        if self._skills is not None:
+            self._commands.replace(
+                "skills", dynamic_commands(self._skills.catalog.items())
+            )
+
+    def _start_turn(
+        self, text: str, *, origin: Origin = "user", skill: Skill | None = None
+    ) -> None:
         if self._runtime is not None and self._runtime.rewind_pending:
             self._command_ui.output("回退状态待结算，请先运行 /rewind retry。")
             return
         self._begin_streaming()
         self._append_log(user_block(text))
         self._stream_task = asyncio.create_task(
-            _consume_agent_events(self, text, origin)
+            _consume_agent_events(self, text, origin, skill)
         )
 
     def _show_sessions(self) -> None:

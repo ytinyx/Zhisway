@@ -36,6 +36,8 @@ from ..prompt.reminder import deferred_tool_reminder, plan_reminder
 from ..session import Origin, Record
 from ..session import Outcome as TurnOutcome
 from ..session.rewind import checkpoint_record
+from ..skills import Skill, SkillError
+from ..skills.service import SkillService
 from ..tool import Registry, Result, parse_arguments
 from ..tool.file_history import ACTIVE_HISTORY, FileHistory
 from ..tool.registry import execute_tool
@@ -67,6 +69,7 @@ class Agent:
         secrets: tuple[str, ...] = (),
         permission_engine: Engine | None = None,
         runtime: SessionRuntime | None = None,
+        skills: SkillService | None = None,
     ) -> None:
         self._provider = provider
         self._registry = registry
@@ -74,6 +77,7 @@ class Agent:
         self._version = version
         self._permission_engine = permission_engine
         self._runtime = runtime
+        self._skills = skills
 
     async def run(
         self,
@@ -83,12 +87,19 @@ class Agent:
         cancel: asyncio.Event | None = None,
         *,
         origin: Origin = "user",
+        skill: Skill | None = None,
     ) -> AsyncGenerator[Event, None]:
         guard = self._runtime.lock if self._runtime is not None else nullcontext()
         async with (
             guard,
             aclosing(self._run(conv, question, mode, cancel, origin)) as events,
         ):
+            if self._runtime and self._skills:
+                active = self._runtime.active_skills
+                active.begin_turn()
+                active.refresh(self._skills.versions())
+                if skill is not None:
+                    active.activate(skill, question)
             async for event in events:
                 if self._runtime and self._runtime.archive_notice:
                     notice, self._runtime.archive_notice = (
@@ -150,9 +161,10 @@ class Agent:
             standard = self._request_reminder(mode, iteration)
             reminder = self._with_restore_reminder(standard)
             try:
-                if iteration > 1 and runtime and runtime.memory:
+                if iteration > 1 and runtime and (runtime.memory or self._skills):
                     system = await self._system_with_index(system.environment, cancel)
-                overhead = request_overhead_bytes(system, definitions, reminder)
+                scoped_system = self._skill_system(system)
+                overhead = request_overhead_bytes(scoped_system, definitions, reminder)
                 async with aclosing(
                     self._manage(
                         staged,
@@ -171,10 +183,12 @@ class Agent:
                     messages = staged.messages()
                     reminder = self._with_restore_reminder(standard)
                     reminder = self._fit_recall(
-                        messages, system, definitions, reminder, entries
+                        messages, scoped_system, definitions, reminder, entries
                     )
-                    overhead = request_overhead_bytes(system, definitions, reminder)
-                    request = Request(messages, definitions, system, reminder)
+                    overhead = request_overhead_bytes(
+                        scoped_system, definitions, reminder
+                    )
+                    request = Request(messages, definitions, scoped_system, reminder)
                     if runtime:
                         runtime.restore_reminder = ""
                     pieces: list[str] = []
@@ -280,7 +294,10 @@ class Agent:
             results: list[ToolResult] = []
             for read_only, indices in groupby(
                 positions,
-                key=lambda index: self._registry.is_read_only(calls[index].name),
+                key=lambda index: (
+                    self._registry.is_read_only(calls[index].name)
+                    and calls[index].name != "load_skill"
+                ),
             ):
                 ordered = list(indices)
                 batches = [ordered] if read_only else ([index] for index in ordered)
@@ -358,6 +375,7 @@ class Agent:
                                     executable[index],
                                     refused.get(index),
                                     mode,
+                                    question,
                                 )
                             )
                             for index in batch
@@ -444,9 +462,23 @@ class Agent:
             index = await _interruptible(runtime.memory.request_index(), cancel)
         return System(
             build_system_prompt(
-                instructions=runtime.instructions if runtime else "", memory=index
+                instructions=runtime.instructions if runtime else "",
+                memory=index,
+                skills=mask_credentials(self._skills.catalog_text(), self._secrets)
+                if self._skills
+                else "",
             ),
             environment,
+        )
+
+    def _skill_system(self, system: System) -> System:
+        runtime = self._runtime
+        if not runtime or not self._skills:
+            return system
+        runtime.active_skills.refresh(self._skills.versions())
+        body = mask_credentials(runtime.active_skills.render(), self._secrets)
+        return System(
+            system.stable, "\n\n".join(filter(None, (system.environment, body)))
         )
 
     def _with_restore_reminder(self, standard: str) -> str:
@@ -526,7 +558,9 @@ class Agent:
     ) -> int:
         system = await self._request_system(cancel)
         reminder = self._with_restore_reminder(self._request_reminder(mode, 1))
-        return request_overhead_bytes(system, self._definitions(mode), reminder)
+        return request_overhead_bytes(
+            self._skill_system(system), self._definitions(mode), reminder
+        )
 
     async def run_force_compact(
         self, conv: Conversation, mode: Mode, cancel: asyncio.Event | None = None
@@ -602,6 +636,10 @@ class Agent:
         read_only = self._registry.is_read_only(call.name)
         if mode is Mode.PLAN and not read_only:
             return Decision.DENY, "计划模式仅能使用只读工具"
+        if self._skills and self._runtime and call.name == "load_skill":
+            if invalid := self._registry.argument_error(call.name, call.input):
+                return Decision.DENY, invalid.content
+            return Decision.ALLOW, ""
         if (
             published is not None
             and self._registry.is_deferred(call.name)
@@ -643,7 +681,12 @@ class Agent:
         return True
 
     async def _execute(
-        self, call: ToolCall, bound: ToolCall | None, refused: Result | None, mode: Mode
+        self,
+        call: ToolCall,
+        bound: ToolCall | None,
+        refused: Result | None,
+        mode: Mode,
+        question: str = "",
     ) -> Result:
         if refused is not None:
             return refused
@@ -654,6 +697,18 @@ class Agent:
         ):
             return Result("已确认的文件路径发生变化", is_error=True)
         try:
+            if bound.name == "load_skill" and self._skills and self._runtime:
+                name = parse_arguments(bound.input)["name"]
+                try:
+                    skill = self._skills.skill(name)
+                    if skill.mode == "fork":
+                        raise SkillError("当前技能需要隔离执行。")
+                    self._runtime.active_skills.activate(skill, skill.render(question))
+                    return Result(f"已激活技能 {skill.name}。")
+                except SkillError as error:
+                    return Result(
+                        mask_credentials(str(error), self._secrets), is_error=True
+                    )
             if mode is Mode.PLAN and isinstance(
                 self._registry.get(bound.name), ToolSearch
             ):

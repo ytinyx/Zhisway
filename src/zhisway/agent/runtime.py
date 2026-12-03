@@ -13,6 +13,7 @@ from ..llm import Provider, ToolCall, Usage
 from ..memory import MemoryManager, TurnSnapshot
 from ..permission.sandbox import project_target
 from ..session import LoadedSession, Record, SessionWriter
+from ..skills import ActiveSkills
 from .extraction import ExtractionScheduler
 
 
@@ -33,6 +34,7 @@ class SessionRuntime:
     _tool_ids: set[str] = field(default_factory=set, init=False, repr=False)
 
     writer: SessionWriter | None = None
+    active_skills: ActiveSkills = field(default_factory=ActiveSkills)
     instructions: str = ""
     memory: MemoryManager | None = None
     scheduler: ExtractionScheduler = field(
@@ -56,6 +58,7 @@ class SessionRuntime:
             self.scheduler.activate(self)
 
     def restore_state(self, loaded: LoadedSession) -> None:
+        self.active_skills = ActiveSkills()
         self._tool_ids.update(loaded.tool_ids)
         self.has_real_user = loaded.has_real_user
         self.applied_rewinds.update(loaded.committed_rewinds)
