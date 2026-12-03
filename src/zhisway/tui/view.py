@@ -64,7 +64,8 @@ def tool_line(name: str, args_preview: str) -> Text:
 
 
 def approval_text(request: ApprovalRequest) -> Text:
-    return Text(f"待批准  {request.name}\n{request.reason}\n{request.details}")
+    source = f"  ·  来自子 Agent {request.task_id}" if request.task_id else ""
+    return Text(f"待批准  {request.name}{source}\n{request.reason}\n{request.details}")
 
 
 def tool_result_summary(result: Result, width: int) -> Padding:

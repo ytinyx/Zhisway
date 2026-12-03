@@ -55,6 +55,7 @@ class RewindCommands:
             return
         if args.casefold() == "retry":
             try:
+                await runtime.tasks.cancel_where(lambda task: not task.readonly)
                 await asyncio.to_thread(history.settle)
             except HistoryError as error:
                 raise CommandError(str(error)) from error
@@ -92,6 +93,7 @@ class RewindCommands:
         asks = ()
         if mode != "conversation":
             try:
+                await runtime.tasks.cancel_where(lambda task: not task.readonly)
                 plan = await asyncio.to_thread(history.preview, checkpoint.file_head)
                 asks = self._check_permission(plan)
             except HistoryError as error:
@@ -197,6 +199,7 @@ class RewindCommands:
         app.state = SessionState.MAINTENANCE
         try:
             if plan is not None:
+                await runtime.tasks.cancel_where(lambda task: not task.readonly)
                 current_asks = self._check_permission(plan)
                 if any(path not in asks for path in current_asks):
                     raise HistoryError("权限规则已改变，请重新预览并确认。")
@@ -229,6 +232,7 @@ class RewindCommands:
             runtime.reset_anchor()
             app._tools.invalidate_file_reads()
             if record.rewind_mode != "files":
+                await runtime.tasks.discard_turns(loaded.turn_ids)
                 self._reconcile(runtime, loaded)
             else:
                 runtime.applied_rewinds.update(loaded.committed_rewinds)

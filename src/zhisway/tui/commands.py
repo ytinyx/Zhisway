@@ -276,21 +276,26 @@ class TerminalCommands:
                 ) from error
             if self.app._runtime is not None:
                 await self.app._runtime.hook_state.cancel_tasks(project=True)
+                await self.app._runtime.tasks.cancel_where(
+                    lambda task: task.origin == "hook:project"
+                )
             self.output("已撤销项目钩子授权。")
             return
-        if not any(
-            rule.project and rule.action.kind in {"shell", "http"}
-            for rule in hooks.config.rules
-        ):
+        if not hooks.project_actions():
             raise CommandError("当前没有需要授权的项目钩子。")
         if not hooks.trust.current(hooks.config):
             raise CommandError("项目钩子配置已改变，请重启后确认。")
+        binding = hooks.subagent_binding()
+        if "subagent" in hooks.project_actions() and binding is None:
+            raise CommandError("项目钩子的目标角色缺失或已改变，请重启后确认。")
 
         async def trust(confirmed: bool) -> None:
             if not confirmed:
                 return
             try:
-                await asyncio.to_thread(hooks.trust.grant, hooks.config)
+                if binding != hooks.subagent_binding():
+                    raise ValueError("项目角色已改变")
+                await asyncio.to_thread(hooks.trust.grant, hooks.config, binding)
             except (OSError, TypeError, ValueError):
                 self.output("项目钩子授权失败，请重启后核对当前配置。")
                 return

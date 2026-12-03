@@ -31,8 +31,13 @@ def project_target(root: Path | None, path: str) -> str | None:
 
 
 def is_protected_setting(root: Path | None, target: str) -> bool:
-    if target.casefold() in _LOCAL_SETTINGS:
+    normalized = target.replace("\\", "/").casefold()
+    if normalized in _LOCAL_SETTINGS or normalized.startswith(".zhisway/agents/"):
         return True
+    if root is not None:
+        agents = Path.home().resolve() / ".zhisway" / "agents"
+        if agents.is_relative_to(root) and (root / target).is_relative_to(agents):
+            return True
     return any(
         resolved.casefold() == target.casefold()
         for entry in protected_setting_paths(root)

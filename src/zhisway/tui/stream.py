@@ -36,6 +36,13 @@ def _refresh_streaming(app: ZhiswayApp) -> None:
     follow = area.is_vertical_scroll_end
     frame = _SPINNER_FRAMES[app._spinner_index]
     elapsed_s = int(monotonic() - app.turn_start)
+    activity = app._compact_activity
+    task = app._foreground_task
+    if not activity and task is not None:
+        actions = (
+            "Esc 转后台 · Ctrl+C 取消" if app._subagent_background else "Ctrl+C 取消"
+        )
+        activity = f"前台子 Agent {task.id} · {actions}"
     app.query_one("#streaming", Static).update(
         streaming_block(
             app.cur_reply,
@@ -43,7 +50,7 @@ def _refresh_streaming(app: ZhiswayApp) -> None:
             elapsed_s,
             app._cur_tools,
             app._iteration,
-            activity=app._compact_activity,
+            activity=activity,
         )
     )
     if follow:
@@ -75,8 +82,10 @@ def _agent(app: ZhiswayApp) -> Agent:
             app.providers[app._provider_index],
             lambda config: new_provider(config, call_log=app._call_log),
         )
-        if app._skills is not None
+        if app._skills is not None or app._catalog is not None
         else None,
+        catalog=app._catalog,
+        task_approval=app._show_task_approval,
     )
 
 
@@ -161,6 +170,8 @@ async def _consume_agent_events(
             )
         ) as events:
             async for event in events:
+                if event.foreground_task is not None:
+                    app._foreground_task = event.foreground_task
                 if event.compact is not None:
                     _show_compact_stage(app, event.compact)
                 if event.approval is not None:
@@ -197,6 +208,8 @@ async def _consume_agent_events(
                             app.cur_reply = ""
                         app._cur_tools.append((tool.name, tool.args_preview))
                     else:
+                        if tool.name == "agent":
+                            app._foreground_task = None
                         app._append_log(tool_line(tool.name, tool.args_preview))
                         if tool.result is not None:
                             log = app.query_one("#log", RichLog)

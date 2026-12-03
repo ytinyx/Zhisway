@@ -234,3 +234,16 @@ class TaskManager:
         self._tasks.clear()
         self._finished.clear()
         self.notices = TaskNoticeQueue()
+
+    async def discard_turns(self, surviving: set[str]) -> None:
+        affected = [
+            task
+            for task in self._tasks.values()
+            if task.owner and task.owner not in surviving
+        ]
+        await self.cancel_where(lambda task: task in affected)
+        for task in affected:
+            self.notices.discard(task.id)
+            self._finished.pop(task.id, None)
+            self._tasks.pop(task.id, None)
+            self._dispose(task)

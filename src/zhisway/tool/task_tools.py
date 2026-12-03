@@ -14,8 +14,11 @@ TASKS = {
 @dataclass(frozen=True, slots=True)
 class TaskTool:
     key: str
-    category = "read"
     serial = True
+
+    @property
+    def category(self):
+        return "write" if self.key == "send_message" else "read"
 
     def name(self) -> str:
         return self.key

@@ -1,6 +1,8 @@
 import asyncio
+from collections import deque
 from collections.abc import Awaitable, Callable
 from enum import Enum
+from hashlib import sha256
 from pathlib import Path
 from time import monotonic
 from typing import ClassVar
@@ -28,6 +30,7 @@ from ..config import ProviderConfig, effective_context_window
 from ..conversation import Conversation
 from ..hooks.engine import HookEngine, HookScope
 from ..hooks.events import Event as HookEvent
+from ..hooks.models import HookRule
 from ..llm import Provider, Usage
 from ..llm.call_log import ModelCallLog
 from ..mcp.manager import Manager as McpManager
@@ -45,14 +48,24 @@ from ..session import (
 )
 from ..skills import Skill
 from ..skills.service import SkillService
+from ..subagent.catalog import Catalog, read_role_file
+from ..subagent.runner import ChildRunner
+from ..subagent.tasks import TaskRun
 from ..tool import Registry, Result
+from ..tool.agent_tool import register_subagent_tools
 from ..tool.file_history import FileHistory, HistoryError
 from .commands import TerminalCommands
 from .complete import CompletionMenu
 from .dialogs import ConfirmAction, NoteEditor
 from .resume import ResumeError, ResumePicker, prepare_resume
 from .select import provider_at, provider_options
-from .stream import _consume_agent_events, _consume_compact, _refresh_streaming, _tick
+from .stream import (
+    _agent,
+    _consume_agent_events,
+    _consume_compact,
+    _refresh_streaming,
+    _tick,
+)
 from .view import (
     NoAltScreenDriver,
     approval_text,
@@ -148,7 +161,12 @@ class ZhiswayApp(App[None]):
     TITLE = "Zhisway"
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("ctrl+c", "interrupt_or_quit", "取消或退出", priority=True),
-        Binding("escape", "cancel_or_dismiss_completion", "取消本轮", priority=True),
+        Binding(
+            "escape",
+            "cancel_or_dismiss_completion",
+            "取消／子任务转后台",
+            priority=True,
+        ),
         Binding("shift+tab", "cycle_mode", "切换权限模式", priority=True),
     ]
     CSS = """
@@ -232,6 +250,8 @@ class ZhiswayApp(App[None]):
         mcp_manager: McpManager | None = None,
         skills: SkillService | None = None,
         hooks: HookEngine | None = None,
+        catalog: Catalog | None = None,
+        subagent_background: bool = True,
     ) -> None:
         super().__init__(driver_class=driver_class)
         self.providers = providers
@@ -240,6 +260,14 @@ class ZhiswayApp(App[None]):
         self._commands = CommandRegistry()
         self._skills = skills
         self._hooks = hooks
+        self._catalog = catalog
+        self._subagent_background = subagent_background
+        self._foreground_task: TaskRun | None = None
+        self._queued_approvals: deque[ApprovalRequest] = deque()
+        if catalog is not None:
+            register_subagent_tools(self._tools)
+            if hooks is not None:
+                hooks.bind_subagents(self._start_hook_task, self._role_binding)
         self._mcp_manager = mcp_manager
         self._mcp_definitions: tuple[PromptInfo, ...] = ()
         self._mcp_prompts: dict[str, PromptInfo] = {}
@@ -374,6 +402,7 @@ class ZhiswayApp(App[None]):
                 memory=self._memory,
                 scheduler=self._scheduler,
             )
+            self._runtime.tasks.enabled = self._subagent_background
             if writer is None:
                 self._append_log(
                     Text("会话存档不可用，本次对话将继续保存在内存中。", style="dim")
@@ -652,6 +681,7 @@ class ZhiswayApp(App[None]):
             self._resume_cancel = None
             await self._end_hooks(previous)
             self._runtime = candidate.runtime
+            candidate.runtime.tasks.enabled = self._subagent_background
             self._session = candidate.runtime.session
             self.conv = candidate.conversation
             self._scheduler.activate(candidate.runtime)
@@ -694,6 +724,7 @@ class ZhiswayApp(App[None]):
             memory=previous.memory,
             scheduler=self._scheduler,
         )
+        runtime.tasks.enabled = self._subagent_background
         await self._end_hooks(previous)
         self._runtime, self._session, self.conv = runtime, session, Conversation()
         self._scheduler.activate(runtime)
@@ -722,6 +753,7 @@ class ZhiswayApp(App[None]):
             )
 
     async def _end_hooks(self, runtime: SessionRuntime) -> None:
+        await runtime.tasks.close()
         state = runtime.hook_state
         if self._hooks is None or state.session_ended:
             return
@@ -736,6 +768,53 @@ class ZhiswayApp(App[None]):
             self._command_ui.output("会话结束钩子收尾超时。")
         finally:
             await state.cancel_tasks()
+
+    def _role_binding(self, names: tuple[str, ...]) -> str | None:
+        assert self._catalog is not None
+        fingerprints = []
+        for name in sorted(set(names)):
+            role = self._catalog.find(name)
+            if role is None:
+                return None
+            try:
+                if (
+                    role.path is not None
+                    and sha256(read_role_file(role.path)).hexdigest()
+                    != role.fingerprint
+                ):
+                    return None
+            except (OSError, ValueError, RuntimeError):
+                return None
+            fingerprints.append(
+                f"{role.name}\0{role.source}\0{role.path}\0{role.fingerprint}"
+            )
+        return sha256("\n".join(fingerprints).encode("utf-8")).hexdigest()
+
+    def _start_hook_task(self, rule: HookRule, owner: str) -> None:
+        runtime, catalog = self._runtime, self._catalog
+        if (
+            runtime is None
+            or catalog is None
+            or self.provider is None
+            or runtime.tasks.closed
+        ):
+            raise ValueError("当前会话无法启动子 Agent")
+        role = catalog.find(rule.action.agent_name)
+        if role is None:
+            raise ValueError("未知钩子子 Agent 角色")
+        if not runtime.tasks.enabled:
+            raise ValueError("后台子任务已关闭")
+        worker = ChildRunner(_agent(self), role, Mode.PLAN)
+        runtime.tasks.start(
+            rule.name,
+            worker,
+            rule.action.text,
+            owner=owner,
+            background=True,
+            origin="hook:project" if rule.project else "hook:user",
+            readonly=True,
+            cleanup=worker.close,
+        )
 
     def _replay_history(self) -> None:
         log = self.query_one("#log", RichLog)
@@ -794,7 +873,15 @@ class ZhiswayApp(App[None]):
             )
 
     def _show_approval(self, request: ApprovalRequest) -> None:
+        if request.respond.done():
+            return
+        if self._approval is not None:
+            self._queued_approvals.append(request)
+            return
         self._approval = request
+        request.respond.add_done_callback(
+            lambda _: self.call_next(self._settle_approval, request)
+        )
         self.query_one("#approval-text", Static).update(approval_text(request))
         self.query_one("#approval").display = True
         self.query_one("#approval-detail", VerticalScroll).scroll_home(animate=False)
@@ -803,11 +890,22 @@ class ZhiswayApp(App[None]):
         options.highlighted = 0
         options.focus()
 
+    def _show_task_approval(self, task: TaskRun, request: ApprovalRequest) -> None:
+        self._show_approval(request)
+
+    def _settle_approval(self, request: ApprovalRequest) -> None:
+        if self._approval is request and request.respond.done():
+            self._hide_approval()
+
     def _hide_approval(self) -> None:
         if self._approval is not None:
             self._approval = None
             self.query_one("#approval").display = False
             self.query_one("#input", ChatInput).focus()
+        while self._approval is None and self._queued_approvals:
+            request = self._queued_approvals.popleft()
+            if not request.respond.done():
+                self._show_approval(request)
 
     def _stop_timer(self) -> None:
         if self._timer is not None:
@@ -820,7 +918,11 @@ class ZhiswayApp(App[None]):
         self.cur_reply = ""
         self._compact_activity = ""
         self._cur_tools.clear()
-        self._hide_approval()
+        self._foreground_task = None
+        if self._approval is not None and (
+            not self._approval.task_id or self._approval.respond.done()
+        ):
+            self._hide_approval()
         self._turn_cancel = None
         self._iteration = 0
         self.query_one("#streaming", Static).update("")
@@ -906,10 +1008,21 @@ class ZhiswayApp(App[None]):
         if isinstance(self.screen, (ConfirmAction, NoteEditor)):
             self.screen.action_cancel()
             return
+        if self._approval is not None and self._catalog is not None:
+            if not self._approval.respond.done():
+                self._approval.respond.set_result(Outcome.DENY_ONCE)
+            self._hide_approval()
+            return
         composer = self.query_one("#input", ChatInput)
         menu = self.query_one("#completion", CompletionMenu)
         if menu.display and composer.has_focus:
             menu.dismiss(composer.text)
+        elif (
+            self._foreground_task is not None
+            and self._runtime is not None
+            and self._runtime.tasks.enabled
+        ):
+            self._runtime.tasks.move(self._foreground_task, "moved_to_background")
         else:
             self.action_cancel_turn()
 
@@ -917,6 +1030,8 @@ class ZhiswayApp(App[None]):
         self.mode = mode
         if mode is Mode.PLAN and self._runtime is not None and self._hooks is not None:
             await self._runtime.hook_state.cancel_tasks(execution=True)
+        if mode is Mode.PLAN and self._runtime is not None:
+            await self._runtime.tasks.cancel_where(lambda task: not task.readonly)
         self._refresh_status()
 
     async def action_cycle_mode(self) -> None:
@@ -934,5 +1049,13 @@ class ZhiswayApp(App[None]):
             SessionState.RESUMING,
         ):
             self.action_cancel_turn()
+        elif (
+            self._approval is not None
+            and self._approval.task_id
+            and self._runtime is not None
+        ):
+            await self._runtime.tasks.cancel_where(
+                lambda task: task.id == self._approval.task_id
+            )
         else:
             await self.action_quit()

@@ -1,5 +1,6 @@
 import asyncio
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from itertools import count
 from pathlib import Path
@@ -14,6 +15,15 @@ from .models import HookConfig, HookRule
 from .trust import HookTrust
 
 _EXECUTABLE = {"shell", "http"}
+_SUBAGENT_EVENTS = frozenset(
+    {
+        Event.SESSION_START,
+        Event.SESSION_RESUME,
+        Event.POST_TOOL_USE,
+        Event.POST_COMPACT,
+        Event.STOP,
+    }
+)
 
 
 @dataclass(eq=False)
@@ -99,6 +109,38 @@ class HookEngine:
             for event in Event
         }
         self._stale_reported = False
+        self._start_subagent: Callable[[HookRule, str], None] | None = None
+        self._role_binding: Callable[[tuple[str, ...]], str | None] | None = None
+
+    def bind_subagents(
+        self,
+        start: Callable[[HookRule, str], None],
+        binding: Callable[[tuple[str, ...]], str | None],
+    ) -> None:
+        self._start_subagent = start
+        self._role_binding = binding
+
+    def subagent_binding(self) -> str | None:
+        names = tuple(
+            rule.action.agent_name
+            for rule in self.config.rules
+            if rule.project and rule.action.kind == "subagent"
+        )
+        return self._role_binding(names) if self._role_binding and names else None
+
+    def subagents_authorized(self) -> bool:
+        return self.trust.subagents_authorized(self.config, self.subagent_binding())
+
+    def project_actions(self) -> frozenset[str]:
+        return frozenset(
+            rule.action.kind
+            for rule in self.config.rules
+            if rule.project
+            and (
+                rule.action.kind in _EXECUTABLE
+                or (rule.action.kind == "subagent" and self._start_subagent is not None)
+            )
+        )
 
     @classmethod
     def load(
@@ -113,6 +155,9 @@ class HookEngine:
         scope: HookScope,
         session_id: str,
         mode: str,
+        *,
+        _owner: str = "",
+        _child: bool = False,
         **fields,
     ) -> str | None:
         rules = self.rules[event]
@@ -124,6 +169,14 @@ class HookEngine:
         for rule in rules:
             if rule.once and rule.name in state.seen:
                 continue
+            launch_child = (
+                rule.action.kind == "subagent" and self._start_subagent is not None
+            )
+            if launch_child:
+                if _child or event not in _SUBAGENT_EVENTS:
+                    continue
+                if rule.project and not self.subagents_authorized():
+                    continue
             if rule.action.kind in _EXECUTABLE:
                 if mode == "plan":
                     continue
@@ -141,6 +194,12 @@ class HookEngine:
                 continue
             if rule.once:
                 state.seen.add(rule.name)
+            if launch_child and self._start_subagent is not None:
+                try:
+                    self._start_subagent(rule, _owner)
+                except (ValueError, RuntimeError, OSError) as error:
+                    self._notice(rule, str(error))
+                continue
             seq = next(state.sequence)
             if rule.background:
                 task = asyncio.create_task(self._run(rule, scope, seq, payload))
@@ -219,6 +278,14 @@ class HookEngine:
                     flags.append("[async]")
                 if rule.project and rule.action.kind in _EXECUTABLE:
                     flags.append("[已授权]" if authorized else "[待授权]")
+                elif (
+                    rule.project
+                    and rule.action.kind == "subagent"
+                    and self._start_subagent
+                ):
+                    flags.append(
+                        "[已授权]" if self.subagents_authorized() else "[待授权]"
+                    )
                 elif rule.project:
                     flags.append("[项目]")
                 lines.append(
@@ -235,11 +302,16 @@ class HookEngine:
         lines = [str(self.config.root)]
         for rule in self.config.rules:
             action = rule.action
-            if not rule.project or action.kind not in _EXECUTABLE:
+            if not rule.project or action.kind not in self.project_actions():
                 continue
             if action.kind == "shell":
                 lines.append(
                     f"{rule.name} · Shell · {self._safe(action.command, multiline=True)}"
+                )
+            elif action.kind == "subagent":
+                lines.append(
+                    f"{rule.name} · 只读子 Agent {self._safe(action.agent_name)}"
+                    f"\n  任务指令 {self._safe(action.text, multiline=True)}"
                 )
             else:
                 url = httpx.URL(action.url)

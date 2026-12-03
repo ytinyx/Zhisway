@@ -17,6 +17,7 @@ from .mcp.search import ToolSearch
 from .memory import MemoryManager
 from .permission.engine import new_engine
 from .skills.service import SkillService
+from .subagent.catalog import Catalog
 from .tool import Registry, new_default_registry
 from .tui.app import ZhiswayApp
 from .tui.view import NoAltScreenDriver
@@ -39,10 +40,22 @@ def main() -> None:
     try:
         mcp = load_mcp_config(work_dir)
         if mcp.servers:
-            asyncio.run(_run_with_mcp(config.providers, work_dir, call_log, mcp))
+            asyncio.run(
+                _run_with_mcp(
+                    config.providers,
+                    work_dir,
+                    call_log,
+                    mcp,
+                    subagent_background=config.enable_subagent_background,
+                )
+            )
         else:
             _app(
-                config.providers, work_dir, call_log, new_default_registry(work_dir)
+                config.providers,
+                work_dir,
+                call_log,
+                new_default_registry(work_dir),
+                subagent_background=config.enable_subagent_background,
             ).run()
     except KeyboardInterrupt:
         return
@@ -62,6 +75,8 @@ def _app(
     call_log: ModelCallLog,
     registry: Registry,
     mcp_manager: Manager | None = None,
+    *,
+    subagent_background: bool = True,
 ) -> ZhiswayApp:
     secrets = tuple(p.api_key for p in providers)
     return ZhiswayApp(
@@ -76,6 +91,15 @@ def _app(
         mcp_manager=mcp_manager,
         skills=SkillService(work_dir, registry),
         hooks=HookEngine.load(work_dir, secrets=secrets),
+        catalog=Catalog.load(
+            work_dir,
+            model_names={
+                name
+                for provider in providers
+                for name in (provider.name, provider.model)
+            },
+        ),
+        subagent_background=subagent_background,
     )
 
 
@@ -84,6 +108,8 @@ async def _run_with_mcp(
     work_dir: Path,
     call_log: ModelCallLog,
     config: McpConfig,
+    *,
+    subagent_background: bool = True,
 ) -> None:
     registry = new_default_registry(work_dir)
     async with Manager(config, work_dir) as manager:
@@ -94,4 +120,11 @@ async def _run_with_mcp(
                 warn("跳过与已注册工具同名的 MCP 工具")
         if registry.pending_names():
             registry.register(ToolSearch(registry))
-        await _app(providers, work_dir, call_log, registry, manager).run_async()
+        await _app(
+            providers,
+            work_dir,
+            call_log,
+            registry,
+            manager,
+            subagent_background=subagent_background,
+        ).run_async()

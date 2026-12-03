@@ -21,6 +21,7 @@ class SuccessfulTurn:
 
 @dataclass
 class LoadedSession:
+    turn_ids: set[str] = field(default_factory=set)
     messages: list[Message] = field(default_factory=list)
     tool_ids: set[str] = field(default_factory=set)
     successful_turns: list[SuccessfulTurn] = field(default_factory=list)
@@ -366,6 +367,7 @@ def load_session(
     broken = False
     original = records
     records, activity, rewound, file_boundary = _rewind_records(records, loaded)
+    loaded.turn_ids = {record.turn_id for _, record in records if record.turn_id}
     history_start = next(
         (i for i, r in reversed(records) if r.kind in ("compact", "resume_boundary")), 0
     )

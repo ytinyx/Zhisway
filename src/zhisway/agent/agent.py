@@ -293,6 +293,11 @@ class Agent:
                 owner,
                 runtime.session.session_id,
                 str(mode),
+                **(
+                    {"_owner": self._turn_id, "_child": bool(self._ancestors)}
+                    if self._catalog is not None or self._ancestors
+                    else {}
+                ),
                 **fields,
             ),
             cancel,
@@ -1204,10 +1209,14 @@ class Agent:
         if runtime and runtime.memory:
             index = await _interruptible(runtime.memory.request_index(), cancel)
         role_notes = (
-            f"## 子 Agent 角色指令\n{self._role.body}"
+            f"## 子 Agent 角色指令\n{mask_credentials(self._role.body, self._secrets)}"
             if self._role is not None and self._role.body
             else ""
         )
+        if self._catalog is not None:
+            role_notes = "## 可委派的子 Agent\n" + mask_credentials(
+                self._catalog.describe(), self._secrets
+            )
         return System(
             build_system_prompt(
                 instructions=runtime.instructions if runtime else "",
@@ -1642,6 +1651,8 @@ class Agent:
                 for key in ("path", "command", "pattern", "glob")
                 if key in safe_values
             ]
+            if call.name == "agent" and isinstance(safe_values.get("description"), str):
+                preview_parts.append(safe_values["description"])
             if call.name == "read_file":
                 preview_parts.extend(
                     f"{key}={safe_values[key]}"
