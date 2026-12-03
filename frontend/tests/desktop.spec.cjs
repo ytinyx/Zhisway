@@ -1283,6 +1283,16 @@ test('startup recovers after unavailable Python and rejects another window', {
     await button(page, '重新连接').click()
     await wait(page, '本机服务已连接')
 
+    const welcome = page.locator('.chat-main > .welcome')
+    const wordmark = welcome.getByRole('heading', { name: '知你所想 隧你所托' })
+    assert.equal(await wordmark.count(), 1, 'the welcome page displays the brand wordmark before choosing a workspace')
+    await wordmark.locator('img').evaluate(image => image.decode())
+    const logoBounds = await welcome.locator('.hero-mark').boundingBox()
+    const wordmarkBounds = await wordmark.boundingBox()
+    const actionBounds = await button(welcome, '打开工作区').boundingBox()
+    assert.ok(logoBounds.y + logoBounds.height <= wordmarkBounds.y && wordmarkBounds.y + wordmarkBounds.height <= actionBounds.y,
+      'the wordmark appears between the logo and the workspace action')
+
     const denied = await app.evaluate(async ({ BrowserWindow }, preload) => {
       const other = new BrowserWindow({ show: false, webPreferences: { preload, sandbox: true, contextIsolation: true } })
       try {

@@ -331,6 +331,7 @@ onBeforeUnmount(() => {
       }">
         <section v-if="!workspace" class="welcome">
           <img class="hero-mark" :src="mark" alt="知隧">
+          <h1><img :src="wordmark" alt="知你所想 隧你所托"></h1>
           <div v-if="ready" class="empty-action"><button type="button" class="flat" @click="pickWorkspace">打开工作区</button></div>
           <div v-else-if="!connecting" class="empty-action"><button type="button" class="flat" @click="bootstrap">重新连接</button></div>
           <p v-if="error" class="notice" role="alert">{{ error }}</p>
