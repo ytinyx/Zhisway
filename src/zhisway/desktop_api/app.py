@@ -1,0 +1,166 @@
+import asyncio
+import json
+import secrets
+from contextlib import asynccontextmanager
+from typing import Annotated, Literal
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, Field, field_validator
+
+from .service import DesktopService, RequestError
+
+
+class WorkspaceRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=32767)
+
+
+class KeyedRequest(BaseModel):
+    request_id: str = Field(min_length=1, max_length=128)
+
+
+class StartRequest(KeyedRequest):
+    text: str = Field(min_length=1, max_length=500_000)
+    model_id: int = Field(ge=0)
+    use_original: bool = False
+    discard_unsaved: bool = False
+
+    @field_validator("text")
+    @classmethod
+    def nonblank(cls, text: str) -> str:
+        if not text.strip():
+            raise ValueError("消息不能为空")
+        return text
+
+
+class DecideRequest(BaseModel):
+    decision: Literal["allow", "deny", "always"]
+
+
+def create_app(token: str) -> FastAPI:
+    if not token:
+        raise ValueError("需要本机服务凭据")
+    service = DesktopService()
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        try:
+            yield
+        finally:
+            await service.shutdown()
+
+    async def authenticate(authorization: Annotated[str, Header()] = "") -> None:
+        value = authorization.encode("utf-8")
+        if not secrets.compare_digest(value, f"Bearer {token}".encode()):
+            raise HTTPException(401, "本机服务认证失败。")
+
+    app = FastAPI(
+        lifespan=lifespan,
+        dependencies=[Depends(authenticate)],
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
+
+    @app.exception_handler(RequestError)
+    async def request_error(_request, error: RequestError):
+        return JSONResponse(
+            {"code": error.code, "message": error.message}, error.status
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(_request, _error):
+        return JSONResponse({"code": "invalid_input", "message": "请求参数无效。"}, 422)
+
+    workspace = "/v1/workspaces/{wid}"
+    session = workspace + "/sessions/{sid}"
+    run = session + "/runs/{rid}"
+
+    @app.get("/v1/health")
+    async def health():
+        return {"ready": True, "instance_id": service.id}
+
+    @app.get("/v1/runtime")
+    async def runtime():
+        return service.runtime()
+
+    @app.post("/v1/workspaces")
+    async def register(body: WorkspaceRequest):
+        return await service.register(body.path)
+
+    @app.get(workspace + "/sessions")
+    async def sessions(wid: str):
+        return await service.sessions(wid)
+
+    @app.post(workspace + "/sessions")
+    async def create(wid: str, body: KeyedRequest):
+        return service.create(wid, body.request_id)
+
+    @app.get(session)
+    async def read(wid: str, sid: str):
+        return service.session(wid, sid)
+
+    @app.post(session + "/runs")
+    async def start(wid: str, sid: str, body: StartRequest):
+        return service.start(wid, sid, body)
+
+    @app.get(run)
+    async def snapshot(wid: str, sid: str, rid: str):
+        return service.run(wid, sid, rid).snapshot()
+
+    @app.get(run + "/events")
+    async def events(
+        request: Request,
+        wid: str,
+        sid: str,
+        rid: str,
+        last_event_id: Annotated[int | None, Header(ge=0)] = None,
+        after: Annotated[int, Query(ge=0)] = 0,
+    ):
+        state = service.run(wid, sid, rid)
+        cursor = last_event_id if last_event_id is not None else after
+        if state.expired(cursor) or cursor > state.sequence:
+            raise RequestError(409, "cursor", "事件游标已失效，请重新读取快照。")
+
+        async def replay():
+            nonlocal cursor
+            while not await request.is_disconnected():
+                if state.expired(cursor):
+                    yield "event: reset\ndata: {}\n\n"
+                    return
+                changed = state.changed
+                for event in tuple(state.events):
+                    if event["seq"] > cursor:
+                        cursor = event["seq"]
+                        # A JSON string stays on one SSE line even with multiline source.
+                        yield f"id: {cursor}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
+                if state.status == "finished":
+                    return
+                try:
+                    await asyncio.wait_for(changed.wait(), timeout=10)
+                except TimeoutError:
+                    yield ": heartbeat\n\n"
+
+        return StreamingResponse(
+            replay(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
+
+    @app.post(run + "/approvals/{approval_id}")
+    async def approve(
+        wid: str, sid: str, rid: str, approval_id: str, body: DecideRequest
+    ):
+        return service.decide(service.run(wid, sid, rid), approval_id, body.decision)
+
+    @app.post(run + "/stop")
+    async def stop(wid: str, sid: str, rid: str):
+        return service.stop(service.run(wid, sid, rid))
+
+    @app.post("/v1/shutdown")
+    async def shutdown():
+        await service.shutdown()
+        return {"closed": True}
+
+    return app

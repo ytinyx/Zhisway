@@ -1,0 +1,112 @@
+import asyncio
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any
+
+from ..agent.event import ApprovalRequest
+from ..llm import mask_credentials
+
+
+class TextRedactor:
+    def __init__(self, secrets: tuple[str, ...]) -> None:
+        self.secrets = tuple(secret for secret in secrets if secret)
+        self.tail = ""
+
+    def push(self, text: str) -> str:
+        pending = mask_credentials(self.tail + text, self.secrets)
+        maximum = min(len(pending), max(map(len, self.secrets), default=1) - 1)
+        split = len(pending)
+        for length in range(maximum, 0, -1):
+            if any(secret.startswith(pending[-length:]) for secret in self.secrets):
+                split -= length
+                break
+        self.tail = pending[split:]
+        return pending[:split]
+
+    def flush(self) -> str:
+        text, self.tail = self.tail, ""
+        return text
+
+
+@dataclass
+class Approval:
+    request: ApprovalRequest
+    display: dict[str, Any]
+    decision: str | None = None
+
+
+@dataclass
+class Run:
+    workspace_id: str
+    session_id: str
+    id: str
+    question: str
+    model: int
+    buffer_size: int = 256
+    status: str = "running"
+    outcome: str | None = None
+    model_name: str = ""
+    message: str = ""
+    saved: bool = True
+    cancel: asyncio.Event = field(default_factory=asyncio.Event)
+    changed: asyncio.Event = field(default_factory=asyncio.Event)
+    approvals: dict[str, Approval] = field(default_factory=dict)
+    timeline: list[dict] = field(default_factory=list)
+    history: list[dict] = field(default_factory=list)
+    task: asyncio.Task | None = None
+    sequence: int = 0
+    effects_possible: bool = False
+    events: deque = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.events = deque(maxlen=self.buffer_size)
+
+    def emit(self, kind: str, **payload: Any) -> None:
+        self.sequence += 1
+        event = {
+            "seq": self.sequence,
+            "workspace_id": self.workspace_id,
+            "session_id": self.session_id,
+            "run_id": self.id,
+            "type": kind,
+            **payload,
+        }
+        self.events.append(event)
+        self.project(event)
+        signal, self.changed = self.changed, asyncio.Event()
+        signal.set()
+
+    def project(self, event: dict) -> None:
+        kind = event["type"]
+        if (
+            kind == "assistant.delta"
+            and self.timeline
+            and self.timeline[-1]["type"] == kind
+        ):
+            entry = self.timeline[-1]
+            self.timeline[-1] = {**entry, "text": entry["text"] + event["text"]}
+        elif kind not in {"run.started", "run.stopping", "run.finished", "usage"}:
+            self.timeline.append(event)
+
+    def expired(self, after: int) -> bool:
+        return bool(self.events and after < self.events[0]["seq"] - 1)
+
+    def snapshot(self) -> dict:
+        return {
+            "id": self.id,
+            "workspace_id": self.workspace_id,
+            "session_id": self.session_id,
+            "status": self.status,
+            "outcome": self.outcome,
+            "last_seq": self.sequence,
+            "model": self.model_name,
+            "message": self.message,
+            "saved": self.saved,
+            "effects_possible": self.effects_possible,
+            "timeline": list(self.timeline),
+            "pending": [
+                item.display
+                for item in self.approvals.values()
+                if item.decision is None
+            ],
+        }
