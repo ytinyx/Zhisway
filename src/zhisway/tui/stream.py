@@ -86,6 +86,7 @@ def _agent(app: ZhiswayApp) -> Agent:
         else None,
         catalog=app._catalog,
         task_approval=app._show_task_approval,
+        worktrees=app._worktrees.manager,
     )
 
 

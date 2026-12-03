@@ -13,6 +13,8 @@ from ..skills.executor import endpoint
 from ..tool import Result, parse_arguments
 from ..tool.agent_tool import HandoffResult
 from ..tool.task_tools import task_result
+from ..worktree.models import WorktreeError
+from ..worktree.task import worktree_message
 from .definition import Role
 from .fork import fork_messages
 from .runner import ChildRunner, effective_mode
@@ -63,7 +65,14 @@ async def dispatch_task_call(
                 yield Event(approval=approval)
                 if not await _approved(approval, cancel):
                     raise ValueError("本次续派未获准使用该模型服务")
-            manager.resume(task, args["message"], owner=owner)
+            try:
+                await runner.workspace.prepare()
+                if cancel is not None and cancel.is_set():
+                    raise ValueError("已取消续派")
+                manager.resume(task, args["message"], owner=owner)
+            except BaseException:
+                await runner.workspace.abort()
+                raise
             runner.parent = agent
             runner.mode = mode
             task.readonly = mode is Mode.PLAN
@@ -114,17 +123,26 @@ async def dispatch_task_call(
             model=model,
             approve=lambda task, request: _publish_approval(agent, task, request),
         )
-        task = manager.start(
-            args["description"],
-            runner,
-            args["prompt"],
-            name=alias.strip(),
-            owner=owner,
-            background=background,
-            readonly=runner.mode is Mode.PLAN,
-            cleanup=runner.close,
-            parent_cancel=cancel,
-        )
+        try:
+            await runner.workspace.prime()
+            if cancel is not None and cancel.is_set():
+                raise ValueError("已取消子任务")
+            task = manager.start(
+                args["description"],
+                runner,
+                args["prompt"],
+                name=alias.strip(),
+                owner=owner,
+                background=background,
+                readonly=runner.mode is Mode.PLAN,
+                cleanup=runner.close,
+                finish_round=runner.workspace.finish,
+                parent_cancel=cancel,
+            )
+        except BaseException:
+            await runner.workspace.abort()
+            runner.close()
+            raise
         if background:
             yield task_result({"task_id": task.id, "status": "async_launched"})
             return
@@ -132,7 +150,7 @@ async def dispatch_task_call(
         async with aclosing(_foreground(agent, task, cancel)) as updates:
             async for update in updates:
                 yield update
-    except (KeyError, TypeError, ValueError) as error:
+    except (KeyError, TypeError, ValueError, WorktreeError) as error:
         yield Result(mask_credentials(str(error), agent._secrets), is_error=True)
 
 
@@ -244,7 +262,15 @@ async def _foreground(
         else:
             await manager.wait(task)
             yield Result(
-                task.result or task.error or "子任务已取消",
+                "\n".join(
+                    filter(
+                        None,
+                        (
+                            task.result or task.error or "子任务已取消",
+                            worktree_message(task.workspace),
+                        ),
+                    )
+                ),
                 is_error=task.status != "completed",
             )
     finally:

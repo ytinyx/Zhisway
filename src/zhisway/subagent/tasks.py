@@ -7,6 +7,7 @@ from time import monotonic
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from ..worktree.task import worktree_message
 from .notifications import TaskNoticeQueue
 
 if TYPE_CHECKING:
@@ -30,6 +31,12 @@ class TaskRun:
     origin: str = "user"
     readonly: bool = False
     cleanup: Callable[[], None] | None = field(default=None, repr=False)
+    finish_round: Callable[[TaskRun], Awaitable[None]] | None = field(
+        default=None, repr=False
+    )
+    workspace: dict | None = None
+    started: bool = field(default=False, repr=False)
+    settling: bool = field(default=False, repr=False)
     parent_cancel: asyncio.Event | None = field(default=None, repr=False)
     round: int = 1
     status: str = "running"
@@ -56,6 +63,7 @@ class TaskRun:
             "round": self.round,
             "tool_count": self.tool_count,
             "last_activity": self.last_activity,
+            **({"worktree": self.workspace} if self.workspace is not None else {}),
         }
 
     def detail(self) -> dict:
@@ -98,6 +106,7 @@ class TaskManager:
         origin: str = "user",
         readonly: bool = False,
         cleanup: Callable[[], None] | None = None,
+        finish_round: Callable[[TaskRun], Awaitable[None]] | None = None,
         parent_cancel: asyncio.Event | None = None,
     ) -> TaskRun:
         self._accept()
@@ -114,6 +123,7 @@ class TaskManager:
             origin=origin,
             readonly=readonly,
             cleanup=cleanup,
+            finish_round=finish_round,
             parent_cancel=parent_cancel if not background else None,
         )
         self._tasks[task.id] = task
@@ -123,8 +133,21 @@ class TaskManager:
     def _schedule(self, task: TaskRun, prompt: str) -> None:
         task.cancel = asyncio.Event()
         task.handoff = asyncio.get_running_loop().create_future()
-        task.job = asyncio.create_task(task.worker(task, prompt))
+        task.started = task.settling = False
+        task.job = asyncio.create_task(self._call_worker(task, prompt))
         task.job.add_done_callback(lambda job: self._complete(task, job))
+
+    @staticmethod
+    async def _call_worker(task: TaskRun, prompt: str) -> str:
+        task.started = True
+        try:
+            if task.cancel.is_set():
+                raise asyncio.CancelledError
+            return await task.worker(task, prompt)
+        finally:
+            task.settling = True
+            if task.finish_round is not None:
+                await task.finish_round(task)
 
     def _complete(self, task: TaskRun, job: asyncio.Task[str]) -> None:
         if task.status != "running" or task.job is not job:
@@ -153,7 +176,11 @@ class TaskManager:
             task.id,
             task.round,
             task.status,
-            task.result or task.error,
+            "\n".join(
+                filter(
+                    None, (task.result or task.error, worktree_message(task.workspace))
+                )
+            ),
             owner=task.owner,
         )
         while len(self._finished) > MAX_RETAINED:
@@ -209,7 +236,8 @@ class TaskManager:
             return False
         if not task.cancel.is_set():
             task.cancel.set()
-            task.job.cancel()
+            if task.started and not task.settling:
+                task.job.cancel()
         return True
 
     def resumable(self, name: str) -> TaskRun:

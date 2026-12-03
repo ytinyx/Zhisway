@@ -257,6 +257,7 @@ class ZhiswayApp(App[None]):
         initial_worktree: Path | None = None,
     ) -> None:
         super().__init__(driver_class=driver_class)
+        self._session = session
         self.providers = providers
         self._provider_index = 0
         self._tools = registry if registry is not None else Registry()
@@ -294,7 +295,6 @@ class ZhiswayApp(App[None]):
         self.cur_reply = ""
         self._compact_activity = ""
         self._permission_engine = permission_engine
-        self._session = session
         self._worktrees = WorktreeCommands(self, worktree_config, initial_worktree)
         self._runtime: SessionRuntime | None = None
         self._instructions = instructions
@@ -817,6 +817,7 @@ class ZhiswayApp(App[None]):
             origin="hook:project" if rule.project else "hook:user",
             readonly=True,
             cleanup=worker.close,
+            finish_round=worker.workspace.finish,
         )
 
     def _replay_history(self) -> None:

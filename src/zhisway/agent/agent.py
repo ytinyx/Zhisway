@@ -63,6 +63,7 @@ from ..tool.agent_tool import HandoffResult
 from ..tool.file_history import ACTIVE_HISTORY, FileHistory
 from ..tool.registry import execute_tool
 from ..tool.skill_script import SkillScript
+from ..worktree.manager import Manager as WorktreeManager
 from .event import ApprovalRequest, Event, Phase, ToolEvent
 from .runtime import SessionRuntime
 from .turn import Turn
@@ -104,6 +105,7 @@ class Agent:
         task_background_tools: frozenset[str] = frozenset(),
         catalog: Catalog | None = None,
         task_approval: ApprovalSink | None = None,
+        worktrees: WorktreeManager | None = None,
     ) -> None:
         self._provider = provider
         self._base_registry = registry
@@ -126,6 +128,7 @@ class Agent:
         self._task_background_tools = task_background_tools
         self._catalog = catalog
         self._task_approval = task_approval
+        self._worktrees = worktrees
         self._turn_id = ""
 
     def _spawn_child(
@@ -141,25 +144,29 @@ class Agent:
         role: Role | None = None,
         task: TaskRun | None = None,
         task_background_tools: frozenset[str] = frozenset(),
+        checkout_engine: Engine | None = None,
+        checkout_hooks: HookEngine | None = None,
+        isolated: bool = False,
     ) -> "Agent":
         return Agent(
             provider,
             registry,
             self._version,
             secrets=self._secrets,
-            permission_engine=self._permission_engine,
+            permission_engine=checkout_engine if isolated else self._permission_engine,
             runtime=runtime,
-            skills=self._skills,
+            skills=None if isolated else self._skills,
             fork_profiles=profiles or self._fork_profiles,
-            file_runtime=self._file_runtime,
+            file_runtime=runtime if runtime.session.checkout_id else self._file_runtime,
             ancestors=(*self._ancestors, name),
             scope_limit=scope_limit,
             delegated_args=delegated_args,
-            hooks=self._hooks,
+            hooks=checkout_hooks if isolated else self._hooks,
             hook_scope_parent=self._hook_scope if task is None else None,
             role=role,
             task=task,
             task_background_tools=task_background_tools,
+            worktrees=self._worktrees,
         )
 
     async def run(
@@ -1220,14 +1227,15 @@ class Agent:
         return definitions
 
     async def _request_system(self, cancel: asyncio.Event | None) -> System:
+        location = {}
+        if self._runtime is not None and self._runtime.session.checkout_id:
+            location["root"] = self._runtime.session.operation_root
         environment = await _interruptible(
             asyncio.to_thread(
                 gather_environment,
                 self._version,
                 self._provider.model,
-                self._runtime.session.operation_root
-                if self._runtime is not None and self._runtime.session.checkout_id
-                else None,
+                **location,
             ),
             cancel,
         )

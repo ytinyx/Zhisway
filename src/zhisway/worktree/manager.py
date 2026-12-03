@@ -197,7 +197,13 @@ class Manager:
         return (await git(source, "rev-parse", "--verify", "HEAD^{commit}")).strip()
 
     async def create(
-        self, name: str, source: Path, *, manual: bool = True, base: str = "HEAD"
+        self,
+        name: str,
+        source: Path,
+        *,
+        manual: bool = True,
+        base: str = "HEAD",
+        reuse: bool = True,
     ) -> Worktree:
         try:
             flat = flatten(name)
@@ -208,7 +214,7 @@ class Manager:
         async with self._operations:
             existing = self._trees.get(name.casefold())
             if existing is not None:
-                if existing.name != name or existing.manual != manual:
+                if not reuse or existing.name != name or existing.manual != manual:
                     raise WorktreeError("工作树名称已被占用。")
                 await self.validate(existing)
                 return existing

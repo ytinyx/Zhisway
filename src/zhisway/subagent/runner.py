@@ -9,9 +9,16 @@ from typing import TYPE_CHECKING
 from ..agent.runtime import SessionRuntime
 from ..config import ProviderConfig, effective_context_window
 from ..conversation import Conversation
+from ..hooks.engine import HookEngine
+from ..instructions import load_instructions
 from ..llm import Message, mask_credentials
 from ..permission import Mode, Outcome, parse_mode
+from ..permission.engine import new_engine
 from ..tool import Registry
+from ..worktree.manager import git
+from ..worktree.models import WorktreeError
+from ..worktree.setup import LOCAL_SETTINGS
+from ..worktree.task import TaskWorkspace
 from .definition import Role
 from .fork import FORK_BOILERPLATE
 from .scope import CONTROL_TOOLS, scoped_registry
@@ -59,8 +66,11 @@ class ChildRunner:
         self._last_tools = frozenset()
         self.conversation = Conversation.from_messages(messages or [])
         owner = parent._runtime
+        self.workspace = TaskWorkspace(
+            parent._worktrees, owner.session.fork(), role.isolation == "worktree"
+        )
         self.runtime = SessionRuntime(
-            owner.session.fork(),
+            self.workspace.original,
             effective_context_window(model) if model else owner.context_window,
             instructions=owner.instructions,
             hook_state=owner.hook_state.fork(),
@@ -86,9 +96,11 @@ class ChildRunner:
         if (allowed := parent._allowed_skills()) is not None:
             names &= allowed
         parent_view = parent._registry.scoped(names, keep_load_skill=False)
+        if self.workspace.isolated:
+            parent_view = parent_view.relocated(self.runtime.session.operation_root)
         return scoped_registry(
             parent_view,
-            self.runtime.session.work_dir,
+            self.runtime.session.operation_root,
             self.role,
             background=background,
             readonly=mode is Mode.PLAN,
@@ -102,6 +114,20 @@ class ChildRunner:
 
     async def __call__(self, task: TaskRun, prompt: str) -> str:
         parent = self.parent
+        checkout_hooks = None
+        checkout_engine = None
+        try:
+            context = await self.workspace.begin(task)
+            if context is not None:
+                self.runtime.session = context
+                root = context.operation_root
+                local = await git(root, "ls-files", "--", LOCAL_SETTINGS)
+                base = parent._permission_engine or new_engine(self.workspace.source)
+                checkout_engine = base.in_checkout(root, local_enabled=not local)
+                self.runtime.instructions = load_instructions(root)
+                checkout_hooks = HookEngine.load(root, secrets=parent._secrets)
+        except WorktreeError as error:
+            raise ValueError(mask_credentials(str(error), parent._secrets)) from error
         provider = parent._provider
         owns_provider = self.model is not None
         if self.model is not None:
@@ -124,12 +150,20 @@ class ChildRunner:
                 task=task,
                 task_background_tools=background_tools,
                 role=self.role,
+                checkout_engine=checkout_engine,
+                checkout_hooks=checkout_hooks,
+                isolated=self.workspace.isolated,
             )
             text = (
                 f"{FORK_BOILERPLATE}\n\n{prompt}"
                 if self.fork and task.round == 1
                 else prompt
             )
+            if self.workspace.isolated and task.workspace is not None:
+                text = (
+                    f"当前工作树为 {task.workspace['path']}，分支 {task.workspace['branch']}。"
+                    f"源目录为 {self.workspace.source}。在工作树中完成任务。\n\n{text}"
+                )
             outcome = None
             partial = ""
             async with aclosing(
