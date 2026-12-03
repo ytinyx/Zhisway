@@ -8,7 +8,14 @@ from typing import Any
 from .. import __version__
 from ..compact.compact import CompactEvent, ManageInput, TriggerKind, manage_context
 from ..compact.const import MANUAL_SAFETY_MARGIN
-from ..compact.token import remaining_message_bytes, request_overhead_bytes
+from ..compact.state import SessionContext
+from ..compact.summary_prompt import extract_summary
+from ..compact.token import (
+    estimate_tokens,
+    remaining_message_bytes,
+    request_overhead_bytes,
+)
+from ..config import effective_context_window
 from ..conversation import Conversation
 from ..llm import (
     ROLE_TOOL,
@@ -37,7 +44,9 @@ from ..session import Origin, Record
 from ..session import Outcome as TurnOutcome
 from ..session.rewind import checkpoint_record
 from ..skills import Skill, SkillError
+from ..skills.executor import ForkProfiles, endpoint
 from ..skills.service import SkillService
+from ..skills.summary import history_text, summary_request
 from ..tool import Registry, Result, parse_arguments
 from ..tool.file_history import ACTIVE_HISTORY, FileHistory
 from ..tool.registry import execute_tool
@@ -71,6 +80,11 @@ class Agent:
         permission_engine: Engine | None = None,
         runtime: SessionRuntime | None = None,
         skills: SkillService | None = None,
+        fork_profiles: ForkProfiles | None = None,
+        file_runtime: SessionRuntime | None = None,
+        ancestors: tuple[str, ...] = (),
+        scope_limit: frozenset[str] | None = None,
+        delegated_args: str | None = None,
     ) -> None:
         self._provider = provider
         self._base_registry = registry
@@ -80,6 +94,11 @@ class Agent:
         self._permission_engine = permission_engine
         self._runtime = runtime
         self._skills = skills
+        self._fork_profiles = fork_profiles
+        self._file_runtime = file_runtime or runtime
+        self._ancestors = ancestors
+        self._scope_limit = scope_limit
+        self._delegated_args = delegated_args
 
     async def run(
         self,
@@ -90,27 +109,32 @@ class Agent:
         *,
         origin: Origin = "user",
         skill: Skill | None = None,
+        skill_args: str | None = None,
     ) -> AsyncGenerator[Event, None]:
         guard = self._runtime.lock if self._runtime is not None else nullcontext()
-        async with (
-            guard,
-            aclosing(self._run(conv, question, mode, cancel, origin)) as events,
-        ):
+        async with guard:
+            if skill is not None and skill.mode == "fork":
+                stream = self._run_explicit_fork(
+                    conv, question, skill, skill_args or "", mode, cancel
+                )
+            else:
+                stream = self._run(conv, question, mode, cancel, origin)
             if self._runtime and self._skills:
                 self._registry = self._base_registry
                 active = self._runtime.active_skills
                 active.begin_turn()
                 active.refresh(self._skills.versions())
-                if skill is not None:
+                if skill is not None and skill.mode == "inline":
                     active.activate(skill, question)
-            async for event in events:
-                if self._runtime and self._runtime.archive_notice:
-                    notice, self._runtime.archive_notice = (
-                        self._runtime.archive_notice,
-                        "",
-                    )
-                    yield Event(notice=notice)
-                yield event
+            async with aclosing(stream) as events:
+                async for event in events:
+                    if self._runtime and self._runtime.archive_notice:
+                        notice, self._runtime.archive_notice = (
+                            self._runtime.archive_notice,
+                            "",
+                        )
+                        yield Event(notice=notice)
+                    yield event
 
     async def _run(
         self,
@@ -122,14 +146,7 @@ class Agent:
     ) -> AsyncGenerator[Event, None]:
         runtime = self._runtime
         turn = Turn(conv, runtime, self._provider, question, origin)
-        if runtime is not None and runtime.writer is not None:
-            try:
-                runtime.file_head = await asyncio.to_thread(
-                    FileHistory(runtime.session).head
-                )
-            except (OSError, RuntimeError, ValueError):
-                runtime.file_head = "f" * 32
-            await runtime.archive(checkpoint_record(question, runtime.file_head))
+        await self._checkpoint(question)
         staged = turn.staged
         await turn.append(Message("user", question))
         initial_anchor = (
@@ -192,7 +209,21 @@ class Agent:
                     overhead = request_overhead_bytes(
                         scoped_system, definitions, reminder
                     )
-                    request = Request(messages, definitions, scoped_system, reminder)
+                    if (
+                        self._ancestors
+                        and runtime is not None
+                        and estimate_tokens(0, messages, 0, extra_bytes=overhead)
+                        > runtime.context_window - MANUAL_SAFETY_MARGIN
+                    ):
+                        terminal = StreamEvent(err=PromptTooLongError())
+                        break
+                    request = Request(
+                        messages,
+                        definitions,
+                        scoped_system,
+                        reminder,
+                        purpose="skill_fork" if self._ancestors else "chat",
+                    )
                     if runtime:
                         runtime.restore_reminder = ""
                     pieces: list[str] = []
@@ -375,6 +406,29 @@ class Agent:
                         batch_results = [
                             Result(NOTICE_CANCELLED, is_error=True) for _ in batch
                         ]
+                    elif (
+                        self._skills is not None
+                        and self._runtime is not None
+                        and len(batch) == 1
+                        and calls[batch[0]].name == "load_skill"
+                        and batch[0] not in refused
+                    ):
+                        call = calls[batch[0]]
+                        result = Result("技能调用没有完成", is_error=True)
+                        args = (
+                            self._delegated_args
+                            if self._delegated_args is not None
+                            else question
+                        )
+                        async with aclosing(
+                            self._load_skill(call, args, conv.messages(), mode, cancel)
+                        ) as updates:
+                            async for update in updates:
+                                if isinstance(update, Result):
+                                    result = update
+                                else:
+                                    yield update
+                        batch_results = [result]
                     else:
                         tasks = [
                             asyncio.create_task(
@@ -383,7 +437,6 @@ class Agent:
                                     executable[index],
                                     refused.get(index),
                                     mode,
-                                    question,
                                 )
                             )
                             for index in batch
@@ -449,6 +502,222 @@ class Agent:
         await turn.finish(NOTICE_MAX_ITER, "limit")
         yield Event(notice=NOTICE_MAX_ITER, done=True)
 
+    async def _checkpoint(self, question: str) -> None:
+        runtime = self._runtime
+        if runtime is None or runtime.writer is None:
+            return
+        try:
+            runtime.file_head = await asyncio.to_thread(
+                FileHistory(runtime.session).head
+            )
+        except (OSError, RuntimeError, ValueError):
+            runtime.file_head = "f" * 32
+        await runtime.archive(checkpoint_record(question, runtime.file_head))
+
+    async def _run_explicit_fork(
+        self,
+        conv: Conversation,
+        marker: str,
+        skill: Skill,
+        args: str,
+        mode: Mode,
+        cancel: asyncio.Event | None,
+    ) -> AsyncGenerator[Event, None]:
+        history = conv.messages()
+        turn = Turn(conv, self._runtime, self._provider, marker, "command")
+        await self._checkpoint(marker)
+        await turn.append(Message("user", marker))
+        result = Result("技能调用没有完成", is_error=True)
+        async with aclosing(
+            self._fork(skill, args, history, mode, cancel, live=True)
+        ) as events:
+            async for event in events:
+                if isinstance(event, Result):
+                    result = event
+                else:
+                    yield event
+        if cancel is not None and cancel.is_set():
+            await turn.finish(NOTICE_CANCELLED, "cancelled")
+            yield Event(notice=NOTICE_CANCELLED, done=True)
+        elif result.is_error:
+            await turn.finish(result.content, "error")
+            yield Event(notice=result.content, done=True)
+        else:
+            await turn.finish(result.content, "success")
+            yield Event(done=True)
+
+    async def _load_skill(
+        self,
+        call: ToolCall,
+        args: str,
+        history: list[Message],
+        mode: Mode,
+        cancel: asyncio.Event | None,
+    ) -> AsyncGenerator[Event | Result, None]:
+        assert self._skills is not None and self._runtime is not None
+        try:
+            skill = self._skills.skill(parse_arguments(call.input)["name"])
+            if skill.name in self._ancestors:
+                raise SkillError("检测到技能循环调用")
+            if skill.mode == "inline":
+                self._runtime.active_skills.activate(skill, skill.render(args))
+                suffix = " 技能模型配置只对 fork 生效。" if skill.model else ""
+                yield Result(f"已激活技能 {skill.name}。{suffix}")
+                return
+        except SkillError as error:
+            yield Result(mask_credentials(str(error), self._secrets), is_error=True)
+            return
+        async with aclosing(self._fork(skill, args, history, mode, cancel)) as events:
+            async for event in events:
+                yield event
+
+    async def _fork(
+        self,
+        skill: Skill,
+        args: str,
+        history: list[Message],
+        mode: Mode,
+        cancel: asyncio.Event | None,
+        *,
+        live: bool = False,
+    ) -> AsyncGenerator[Event | Result, None]:
+        runtime, service, profiles = self._runtime, self._skills, self._fork_profiles
+        if runtime is None or service is None:
+            yield Result("技能执行需要会话运行时", is_error=True)
+            return
+        if skill.name in self._ancestors or len(self._ancestors) >= 3:
+            yield Result("技能循环调用或隔离深度超过 3 层", is_error=True)
+            return
+        provider = self._provider
+        child_window = runtime.context_window
+        child_profiles = profiles
+        try:
+            if skill.model is not None:
+                if profiles is None:
+                    raise SkillError("技能模型需要在本机配置中声明")
+                chosen = profiles.resolve(skill.model)
+                if endpoint(chosen) != endpoint(profiles.selected):
+                    scheme, host, port, path = endpoint(chosen)
+                    target = f"{scheme}://{host}:{port}{path}"
+                    respond = asyncio.get_running_loop().create_future()
+                    yield Event(
+                        approval=ApprovalRequest(
+                            "skill_fork",
+                            skill.name,
+                            "技能将使用另一个模型服务",
+                            respond,
+                            mask_credentials(
+                                f"目标 {target}\n背景范围 {skill.context}，以及本次技能指令与参数。",
+                                self._secrets,
+                            ),
+                            allow_forever=False,
+                        )
+                    )
+                    if await _interruptible(respond, cancel) is Outcome.DENY_ONCE:
+                        raise SkillError("用户拒绝向该模型服务发送技能背景")
+                if chosen is not profiles.selected:
+                    provider = profiles.open_provider(chosen)
+                    child_window = effective_context_window(chosen)
+                    child_profiles = ForkProfiles(
+                        profiles.available, chosen, profiles.open_provider
+                    )
+            messages = history_text(history, skill.context)
+            if skill.context == "full":
+                request = summary_request(messages, runtime.context_window)
+                pieces: list[str] = []
+                final = None
+                async with aclosing(self._stream_once(request, cancel)) as stream:
+                    async for update in stream:
+                        pieces.append(update.text)
+                        if update.usage is not None:
+                            yield Event(usage=update.usage)
+                        if update.err or update.done:
+                            final = update
+                            break
+                summary = extract_summary("".join(pieces))
+                if (
+                    final is None
+                    or final.err is not None
+                    or not summary
+                    or final.finish_reason in ("length", "max_tokens")
+                ):
+                    raise SkillError("模型没有返回完整的隔离背景摘要")
+                if estimate_tokens(0, [Message("user", summary)], 0) > (
+                    request.max_output_tokens or 0
+                ):
+                    raise SkillError("隔离背景摘要超过输出预算")
+                messages = [
+                    Message("user", "隔离任务的历史摘要，仅供参考。\n" + summary)
+                ]
+
+            allowed = self._allowed_skills()
+            if skill.allowed_tools:
+                declared = frozenset(
+                    skill.tool_name(name) for name in skill.allowed_tools
+                )
+                allowed = declared if allowed is None else allowed & declared
+            definitions = (
+                SkillScript(skill, spec, runtime.session.work_dir)
+                for spec in skill.tools
+            )
+            view = self._registry.scoped(
+                allowed,
+                definitions,
+                inherit_active=False,
+            )
+            child_runtime = SessionRuntime(
+                SessionContext.create(runtime.session.work_dir),
+                child_window,
+                instructions=runtime.instructions,
+            )
+            child = Agent(
+                provider,
+                view,
+                self._version,
+                secrets=self._secrets,
+                permission_engine=self._permission_engine,
+                runtime=child_runtime,
+                skills=service,
+                fork_profiles=child_profiles,
+                file_runtime=self._file_runtime,
+                ancestors=(*self._ancestors, skill.name),
+                scope_limit=allowed,
+                delegated_args=args,
+            )
+            child_conv = Conversation.from_messages(messages)
+            async with aclosing(
+                child.run(
+                    child_conv, skill.render(args), mode, cancel, origin="command"
+                )
+            ) as stream:
+                async for event in stream:
+                    if event.err is not None:
+                        if isinstance(event.err, PromptTooLongError):
+                            raise SkillError("隔离任务输入超过技能模型的窗口预算")
+                        raise SkillError("隔离技能的模型请求失败")
+                    if event.notice and event.done:
+                        raise SkillError(event.notice)
+                    if not live:
+                        event.text = ""
+                    if not event.done:
+                        yield event
+            if (
+                child_conv.length() <= len(messages)
+                or child_conv.last_role() != "assistant"
+            ):
+                raise SkillError("隔离技能未生成最终结果")
+            text = child_conv.messages()[-1].content
+            if not text.strip():
+                raise SkillError("隔离技能返回空结果")
+            yield Result(mask_credentials(text, self._secrets))
+        except _TurnCancelled:
+            yield Result(NOTICE_CANCELLED, is_error=True)
+        except (SkillError, ProviderError, OSError) as error:
+            yield Result(mask_credentials(str(error), self._secrets), is_error=True)
+        finally:
+            if provider is not self._provider:
+                await provider.aclose()
+
     def _refresh_tool_scope(self) -> None:
         if self._runtime is None or self._skills is None:
             return
@@ -461,9 +730,18 @@ class Agent:
             for skill in active.current()
             for spec in skill.tools
         )
+        allowed = self._allowed_skills()
         self._registry = self._base_registry.scoped(
-            active.allowed, tools, active=self._registry.active_names()
+            allowed, tools, active=self._registry.active_names()
         )
+
+    def _allowed_skills(self) -> frozenset[str] | None:
+        allowed = (
+            self._runtime.active_skills.allowed if self._runtime is not None else None
+        )
+        if self._scope_limit is None:
+            return allowed
+        return self._scope_limit if allowed is None else self._scope_limit & allowed
 
     def _definitions(self, mode: Mode) -> list[ToolDefinition]:
         if mode is Mode.PLAN:
@@ -658,7 +936,9 @@ class Agent:
         self, mode: Mode, call: ToolCall, *, published: set[str] | None = None
     ) -> tuple[Decision, str]:
         tool = self._registry.get(call.name)
-        if tool is None and self._registry is not self._base_registry:
+        if tool is None and (
+            self._ancestors or self._registry is not self._base_registry
+        ):
             return Decision.DENY, "当前技能作用域内没有此工具"
         read_only = self._registry.is_read_only(call.name)
         if mode is Mode.PLAN and not read_only:
@@ -726,7 +1006,6 @@ class Agent:
         bound: ToolCall | None,
         refused: Result | None,
         mode: Mode,
-        question: str = "",
     ) -> Result:
         if refused is not None:
             return refused
@@ -737,18 +1016,6 @@ class Agent:
         ):
             return Result("已确认的文件路径发生变化", is_error=True)
         try:
-            if bound.name == "load_skill" and self._skills and self._runtime:
-                name = parse_arguments(bound.input)["name"]
-                try:
-                    skill = self._skills.skill(name)
-                    if skill.mode == "fork":
-                        raise SkillError("当前技能需要隔离执行。")
-                    self._runtime.active_skills.activate(skill, skill.render(question))
-                    return Result(f"已激活技能 {skill.name}。")
-                except SkillError as error:
-                    return Result(
-                        mask_credentials(str(error), self._secrets), is_error=True
-                    )
             if mode is Mode.PLAN and isinstance(
                 self._registry.get(bound.name), ToolSearch
             ):
@@ -756,7 +1023,7 @@ class Agent:
                     ToolSearch(self._registry, read_only=True), bound.input
                 )
             else:
-                runtime = self._runtime
+                runtime = self._file_runtime
                 if runtime is not None and bound.name in {"write_file", "edit_file"}:
                     track = runtime.writer is not None and not runtime._archive_failed
                     history = FileHistory(

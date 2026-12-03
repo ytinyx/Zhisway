@@ -227,6 +227,7 @@ class ZhiswayApp(App[None]):
     ) -> None:
         super().__init__(driver_class=driver_class)
         self.providers = providers
+        self._provider_index = 0
         self._tools = registry if registry is not None else Registry()
         self._commands = CommandRegistry()
         self._skills = skills
@@ -340,6 +341,7 @@ class ZhiswayApp(App[None]):
             self._choose_session(event.info)
 
     async def _select_provider(self, index: int) -> None:
+        self._provider_index = index
         self.provider = provider_at(self.providers, index, call_log=self._call_log)
         if self._session is not None:
             try:
@@ -415,7 +417,12 @@ class ZhiswayApp(App[None]):
             )
 
     def _start_turn(
-        self, text: str, *, origin: Origin = "user", skill: Skill | None = None
+        self,
+        text: str,
+        *,
+        origin: Origin = "user",
+        skill: Skill | None = None,
+        skill_args: str | None = None,
     ) -> None:
         if self._runtime is not None and self._runtime.rewind_pending:
             self._command_ui.output("回退状态待结算，请先运行 /rewind retry。")
@@ -423,7 +430,7 @@ class ZhiswayApp(App[None]):
         self._begin_streaming()
         self._append_log(user_block(text))
         self._stream_task = asyncio.create_task(
-            _consume_agent_events(self, text, origin, skill)
+            _consume_agent_events(self, text, origin, skill, skill_args)
         )
 
     def _show_sessions(self) -> None:

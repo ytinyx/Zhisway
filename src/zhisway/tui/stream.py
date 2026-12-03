@@ -12,8 +12,9 @@ from textual.widgets import RichLog, Static
 from .. import __version__
 from ..agent import Agent, Phase
 from ..compact.compact import CompactEvent, TriggerKind
-from ..llm import ProviderError, Usage
+from ..llm import ProviderError, Usage, new_provider
 from ..session import Origin, Record
+from ..skills.executor import ForkProfiles
 from .view import (
     error_block,
     render_markdown,
@@ -67,6 +68,13 @@ def _agent(app: ZhiswayApp) -> Agent:
         permission_engine=app._permission_engine,
         runtime=app._runtime,
         skills=app._skills,
+        fork_profiles=ForkProfiles(
+            app.providers,
+            app.providers[app._provider_index],
+            lambda config: new_provider(config, call_log=app._call_log),
+        )
+        if app._skills is not None
+        else None,
     )
 
 
@@ -111,6 +119,7 @@ async def _consume_agent_events(
     question: str,
     origin: Origin = "user",
     skill: Skill | None = None,
+    skill_args: str | None = None,
 ) -> None:
     try:
         async with aclosing(
@@ -121,6 +130,7 @@ async def _consume_agent_events(
                 app._turn_cancel,
                 origin=origin,
                 skill=skill,
+                skill_args=skill_args,
             )
         ) as events:
             async for event in events:

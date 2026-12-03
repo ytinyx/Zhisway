@@ -90,6 +90,7 @@ class Registry:
         extra: Iterable[Tool] = (),
         *,
         active: Collection[str] = (),
+        inherit_active: bool = True,
     ) -> "Registry":
         from ..mcp.search import ToolSearch
 
@@ -104,7 +105,8 @@ class Registry:
                 allowed is None or tool.name() in allowed
             ):
                 view.register(tool)
-        view._active = view._deferred.intersection(self._active | set(active))
+        previously_active = self._active if inherit_active else set()
+        view._active = view._deferred.intersection(previously_active | set(active))
         if view._deferred and isinstance(self.get("tool_search"), ToolSearch):
             view.register(ToolSearch(view))
         return view

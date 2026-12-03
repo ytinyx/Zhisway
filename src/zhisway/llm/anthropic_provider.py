@@ -163,7 +163,7 @@ class AnthropicProvider:
             request_messages = _request_messages(request)
             params = {
                 "model": self.model,
-                "max_tokens": 4096,
+                "max_tokens": request.max_output_tokens or 4096,
                 "system": _system_blocks(request),
                 "messages": request_messages,
             }

@@ -127,6 +127,8 @@ class OpenAIProvider:
                 "stream": True,
                 "stream_options": {"include_usage": True},
             }
+            if request.max_output_tokens is not None:
+                params["max_tokens"] = request.max_output_tokens
             if request.tools:
                 params["tools"] = _to_openai_tools(request.tools)
                 if self._is_deepseek:

@@ -106,6 +106,16 @@ class TerminalCommands:
                 f"/{skill.name}  {skill.description}\n"
                 f"来源 {skill.source} · 模式 {skill.mode} · 背景 {skill.context}\n"
                 f"工具 {', '.join(skill.allowed_tools) or '当前工具范围'}"
+                + (
+                    f"\n模型 {skill.model}"
+                    if skill.model and skill.mode == "fork"
+                    else ""
+                )
+                + (
+                    "\n模型覆盖仅在 fork 模式下生效。"
+                    if skill.model and skill.mode == "inline"
+                    else ""
+                )
             )
         elif head in {"", "list"} and not tail:
             skills = service.catalog.items()
@@ -117,6 +127,7 @@ class TerminalCommands:
             lines.extend(
                 f"/{skill.name:<{width}}  {skill.description}" for skill in skills
             )
+            lines.append("输入 /<技能名> 调用技能")
             self.output("\n".join(lines))
         else:
             raise CommandUsage
@@ -130,7 +141,9 @@ class TerminalCommands:
         except SkillError as error:
             raise CommandError(str(error)) from error
         if skill.mode == "fork":
-            raise CommandError("当前技能需要隔离执行。")
+            marker = f"/{skill.name}" + (f" {args}" if args else "")
+            self.app._start_turn(marker, origin="command", skill=skill, skill_args=args)
+            return
         if skill.model:
             self.output("技能模型配置只用于 fork，当前使用主会话模型。")
         self.app._start_turn(skill.render(args), origin="command", skill=skill)

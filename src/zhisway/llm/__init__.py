@@ -60,6 +60,7 @@ class Request:
     system: System = field(default_factory=System)
     reminder: str = ""
     purpose: RequestPurpose = "chat"
+    max_output_tokens: int | None = None
 
 
 @dataclass

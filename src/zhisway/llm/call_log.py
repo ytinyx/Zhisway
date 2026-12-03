@@ -96,7 +96,9 @@ def _log_tool_arguments(
     }
 
 
-RequestPurpose = Literal["chat", "compact", "extract", "recall"]
+RequestPurpose = Literal[
+    "chat", "compact", "extract", "recall", "skill_summary", "skill_fork"
+]
 
 
 class ModelCallLog:
