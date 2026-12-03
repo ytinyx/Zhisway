@@ -336,9 +336,7 @@ pre { margin: 0; }
   .welcome { padding-bottom: 24px; }
 }
 
-.changes-toggle { margin-left: auto; font-size: 12px; white-space: nowrap; }
-.changes-toggle small { color: #aeb5bf; padding-left: 4px; }
-.topbar:not(:has(.changes-toggle)) .connection { margin-left: auto; }
+.topbar .connection { margin-left: auto; }
 .tool-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .tool-toggle { display: flex; align-items: center; gap: 7px; text-align: left; padding: 0; max-width: 100%; }
 .tool-target { min-width: 0; overflow-wrap: anywhere; }

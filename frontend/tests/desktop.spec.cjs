@@ -61,6 +61,22 @@ async function pick(app, page, directory, cancel = false) {
   if (!cancel) assert.equal(path.normalize(result.filePaths[0]), path.normalize(directory))
 }
 
+async function openChanges(page) {
+  await page.locator('.right-pane-toggle').waitFor()
+  const openSidebar = button(page, '打开右侧栏')
+  if (await openSidebar.isVisible()) await openSidebar.click()
+  const tabs = page.getByRole('tablist', { name: '右侧标签页' })
+  await tabs.waitFor()
+  const changesTab = tabs.getByRole('tab', { name: '变更', exact: true }).first()
+  if (await changesTab.isVisible()) {
+    await changesTab.click()
+    return
+  }
+  const launchChanges = button(page.getByRole('tabpanel', { name: '新标签页' }), '变更')
+  if (!await launchChanges.isVisible()) await button(page, '新建右侧标签页').click()
+  await launchChanges.click()
+}
+
 async function send(page, text) {
   await page.getByRole('textbox', { name: '输入消息' }).fill(text)
   await page.getByRole('textbox', { name: '输入消息' }).press('Enter')
@@ -477,7 +493,7 @@ test('Windows Electron selects, streams, audits, approves, stops, and resumes th
     await chooseListedSession(projectA, sessionA)
     await wait(page, '已处理 README.md。')
     assert.match(await fs.readFile(path.join(workspace, 'README.md'), 'utf8'), /^# 青禾项目/)
-    await button(page, '本轮变更').click()
+    await openChanges(page)
     await page.locator('.actual-file').waitFor()
     assert.equal(await page.locator('.actual-file').count(), 1)
     assert.match(await page.locator('.run-changes .add-line').innerText(), /青禾项目/)
@@ -485,7 +501,7 @@ test('Windows Electron selects, streams, audits, approves, stops, and resumes th
     if (process.env.ZHISWAY_DESKTOP_SCREENSHOTS) await page.screenshot({ path: path.join(process.env.ZHISWAY_DESKTOP_SCREENSHOTS, '本轮实际变更.png') })
     await page.keyboard.press('Escape')
     await page.reload()
-    await button(page, '本轮变更').click()
+    await openChanges(page)
     await page.locator('.actual-file').waitFor()
     await page.keyboard.press('Escape')
     assert.equal(model.requests.filter(request => request.messages.some(message => message.role === 'tool' && message.tool_call_id?.startsWith('edit-'))).length, 1)
@@ -573,7 +589,7 @@ test('Windows Electron selects, streams, audits, approves, stops, and resumes th
     await page.keyboard.press('Escape')
     await button(page, '拒绝本次').click()
     await wait(page, '已保留原文件。')
-    await button(page, '本轮变更').click()
+    await openChanges(page)
     await wait(page, '本轮暂无已确认的文件变更。')
     await page.keyboard.press('Escape')
     await send(page, '输出长内容')
@@ -627,7 +643,7 @@ test('Windows Electron groups actual changes and resizes workbench panes without
     }
     await wait(page, '目录变更已写入。')
     assert.equal(await fs.readFile(path.join(workspace, 'docs/api.md'), 'utf8'), '# 接口说明\n')
-    await button(page, '本轮变更').click()
+    await openChanges(page)
 
     const pane = page.locator('.run-changes')
     const folder = pane.getByRole('button', { name: 'docs 2 个文件', exact: true })
@@ -704,7 +720,7 @@ test('Windows Electron groups actual changes and resizes workbench panes without
     assert.match(await pane.locator('.diff-scroll').innerText(), /enabled = true/)
 
     await page.reload()
-    await button(page, '本轮变更').click()
+    await openChanges(page)
     await list.waitFor()
     assert.ok(Math.abs(await size('.workspace-sidebar') - widerSidebar) < 2)
     assert.ok(Math.abs(await size('.review') - widerReview) < 2)
@@ -894,7 +910,7 @@ test('Windows Electron resizes centered chat content independently of the workbe
     assert.deepEqual(await geometry('.chat-main'), chat)
     assert.equal(await input.inputValue(), '拉伸时保留的草稿')
 
-    await button(page, '本轮变更').click()
+    await openChanges(page)
     const dockedChat = await geometry('.chat-main')
     assert.ok(await contentWidth() < widest, 'docked review limits the available content width')
     const scrollbarStart = await page.locator('.chat-scroll').evaluate(node => {
@@ -1589,6 +1605,7 @@ test('Windows Electron keeps workspace files and changes in separate closable ta
     await pick(app, page, workspace)
     await page.locator('.active-heading').filter({ hasText: path.basename(workspace) }).waitFor()
 
+    assert.equal(await button(page.locator('.topbar'), '本轮变更').count(), 0)
     await button(page, '打开右侧栏').click()
     const tabs = page.getByRole('tablist', { name: '右侧标签页' })
     const tab = name => tabs.getByRole('tab', { name, exact: true })
@@ -1642,7 +1659,7 @@ test('Windows Electron keeps workspace files and changes in separate closable ta
     await files.getByText('next-project.md', { exact: true }).waitFor()
     assert.equal(await insideFile.isVisible(), false)
 
-    await button(page, '本轮变更').click()
+    await tab('变更').click()
     await emptyChanges.waitFor()
     assert.equal(await tab('变更').count(), 1)
     assert.equal(await tab('变更').getAttribute('aria-selected'), 'true')

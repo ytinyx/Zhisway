@@ -15,7 +15,6 @@ import { usePaneSize } from './paneSizePreference'
 import { resolvePaneWidths } from './paneWidths'
 import { useDesktop } from './useDesktop'
 import { useWorkspaceTabs } from './workspaceTabs'
-import type { WorkspaceTabKind } from './workspaceTabs'
 import { proposedDiff } from './fileDiff'
 import { timeline } from './timeline'
 import type { Decision, EditWorkspace } from './protocol'
@@ -149,28 +148,25 @@ const editWorkspace: EditWorkspace = async (workspace, name, token) => {
   }
   return result
 }
-async function openReview(event: MouseEvent, tab?: WorkspaceTabKind) {
+async function openRightPane(event: MouseEvent) {
   reviewTrigger = event.currentTarget as HTMLElement
   followDecision = ''
-  if (tab === 'request' && !rightTabs.value.some(item => item.kind === 'changes')) panel.add('changes')
-  if (tab) panel.open(tab)
-  else panel.reveal()
+  panel.reveal()
   if (narrow.value) sidebar.value = false
   await nextTick()
   document.querySelector<HTMLElement>('.review-close')?.focus()
 }
 function showReview(id: string, event: MouseEvent) {
   reviewId.value = id
-  void openReview(event, 'request')
-}
-function showChanges(event: MouseEvent) {
-  void openReview(event, 'changes')
+  if (!rightTabs.value.some(item => item.kind === 'changes')) panel.add('changes')
+  panel.open('request')
+  void openRightPane(event)
 }
 function toggleRightPane(event: MouseEvent) {
   if (rightOpen.value) {
     reviewTrigger = event.currentTarget as HTMLElement
     void closeReview()
-  } else void openReview(event)
+  } else void openRightPane(event)
 }
 function launchTab(id: string, kind: 'files' | 'changes') {
   const tab = rightTabs.value.find(item => item.id === id)
@@ -336,7 +332,6 @@ onBeforeUnmount(() => {
       <button ref="sidebarButton" type="button" class="icon-button" :aria-label="sidebar ? '收起工作区侧栏' : '展开工作区侧栏'" :aria-expanded="sidebar" @click="toggleSidebar"><Icon name="sidebar" /></button>
       <div class="brand"><img :src="mark" alt=""><strong>知隧</strong></div>
       <div class="active-heading" v-if="workspace" :title="detail?.operation_path || workspace.operation_path">{{ workspacePresentation.label(workspace) }} <span>/</span> {{ title }}</div>
-      <button v-if="workspace" class="flat changes-toggle" type="button" aria-label="本轮变更" @click="showChanges">本轮变更 <small>{{ changes.length }}</small></button>
       <div class="connection"><i :class="{ connected: ready }" />{{ connecting ? '正在连接' : !ready ? '服务未连接' : reconnecting ? '正在重连' : '本机服务已连接' }}</div>
       <button v-if="workspace" type="button" class="icon-button right-pane-toggle" :aria-expanded="rightOpen"
               :aria-label="rightOpen ? '收起右侧栏' : '打开右侧栏'" @click="toggleRightPane"><Icon name="right-sidebar" /></button>
