@@ -73,8 +73,12 @@ class ChildRunner:
         self._last_tools = frozenset()
         self.conversation = Conversation.from_messages(messages or [])
         owner = parent._runtime
+        team = parent._team.team() if parent._team and parent._team.member else None
         self.workspace = TaskWorkspace(
-            parent._worktrees, owner.session.fork(), role.isolation == "worktree"
+            parent._worktrees,
+            owner.session.fork(),
+            role.isolation == "worktree",
+            team_owner=team.id if team else "",
         )
         self.runtime = SessionRuntime(
             self.workspace.original,

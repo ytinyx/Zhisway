@@ -5,7 +5,7 @@ from pathlib import Path
 from . import __version__
 from .command.registry import RegistrationError
 from .compact.state import SessionContext
-from .config import ConfigError, ProviderConfig, WorktreeConfig, load
+from .config import ConfigError, ProviderConfig, TeamConfig, WorktreeConfig, load
 from .hooks.engine import HookEngine
 from .instructions import load_instructions
 from .llm.call_log import ModelCallLog
@@ -59,6 +59,7 @@ def main() -> None:
                     subagent_background=config.enable_subagent_background,
                     worktree_config=config.worktree,
                     initial_worktree=initial_worktree,
+                    team_config=config.teams,
                 )
             )
         else:
@@ -70,6 +71,7 @@ def main() -> None:
                 subagent_background=config.enable_subagent_background,
                 worktree_config=config.worktree,
                 initial_worktree=initial_worktree,
+                team_config=config.teams,
             ).run()
     except KeyboardInterrupt:
         return
@@ -93,6 +95,7 @@ def _app(
     subagent_background: bool = True,
     worktree_config: WorktreeConfig | None = None,
     initial_worktree: Path | None = None,
+    team_config: TeamConfig | None = None,
 ) -> ZhiswayApp:
     secrets = tuple(p.api_key for p in providers)
     return ZhiswayApp(
@@ -118,6 +121,7 @@ def _app(
         subagent_background=subagent_background,
         worktree_config=worktree_config,
         initial_worktree=initial_worktree,
+        team_config=team_config,
     )
 
 
@@ -130,6 +134,7 @@ async def _run_with_mcp(
     subagent_background: bool = True,
     worktree_config: WorktreeConfig | None = None,
     initial_worktree: Path | None = None,
+    team_config: TeamConfig | None = None,
 ) -> None:
     registry = new_default_registry(work_dir)
     launch = {}
@@ -137,6 +142,8 @@ async def _run_with_mcp(
         launch["worktree_config"] = worktree_config
     if initial_worktree is not None:
         launch["initial_worktree"] = initial_worktree
+    if team_config is not None:
+        launch["team_config"] = team_config
     async with Manager(config, work_dir) as manager:
         for tool in manager.tools():
             try:

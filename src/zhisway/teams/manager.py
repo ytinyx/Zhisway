@@ -6,6 +6,8 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from ..compact.state import SessionContext, session_path
+from ..llm import Message
+from ..session import Record, SessionWriter
 from ..session.manage import remove_session
 from ..storage import atomic_write_text
 from ..subagent.tasks import MAX_RUNNING
@@ -69,6 +71,7 @@ class TeamManager:
                 raise TeamError("请先恢复创建团队的 Lead 会话。")
             if team.status in ("closing", "cleanup_pending"):
                 raise TeamError("团队正在关闭或等待清理。")
+            previous = team.status
             acquired = []
             try:
                 for member in team.members.values():
@@ -78,14 +81,22 @@ class TeamManager:
                     acquired.append(member)
                     if member.status in ("running", "starting"):
                         member.status = "interrupted"
+                self.flush(team)
+                self._attempts = {
+                    member.id: {
+                        item.id for item in self.mailbox(team).unread(member.id)
+                    }
+                    for member in acquired
+                }
                 team.status = "active"
+                team.attempted.clear()
                 self.store.save(team)
             except BaseException:
+                team.status = previous
                 for member in acquired:
                     await self._release(member)
                 raise
             self.team = team
-            self.flush(team)
             return team
 
     async def _hold(self, team: Team, member: Member) -> None:
@@ -112,12 +123,18 @@ class TeamManager:
         fingerprint: str = "",
         model: str = "inherit",
         source: Path | None = None,
+        endpoint_key: str = "",
+        messages: tuple[Message, ...] = (),
+        initial: tuple[str, str] | None = None,
+        secrets: tuple[str, ...] = (),
     ) -> Member:
         async with self._gate:
             self._active(team)
             label = slug(name, 24)
             if label == "lead" or label in team.members:
                 raise TeamError("该成员名称已使用。")
+            if initial is not None:
+                self._validate_text(*initial)
             tree = await self.worktrees.create(
                 f"team-{team.slug}/{label}",
                 source or self.worktrees.root,
@@ -138,17 +155,35 @@ class TeamManager:
                 fingerprint,
                 model,
                 plan_required=plan_required,
+                endpoint_key=endpoint_key,
             )
             try:
                 marker = session_path(
                     archive.work_dir, archive.session_id, "team-member"
                 )
                 atomic_write_text(marker, f"{team.id}:{member.id}")
+                if messages:
+                    writer = SessionWriter.open(
+                        self.context(team, member), secrets=secrets
+                    )
+                    if writer is None:
+                        raise TeamError("无法初始化队员对话。")
+                    try:
+                        await writer.append_async(
+                            Record("resume_boundary", messages=messages, origin="team")
+                        )
+                    finally:
+                        await writer.aclose()
                 await self._hold(team, member)
                 team.members[label] = member
+                if initial is not None:
+                    self._record(team, "lead", member.id, "text", *initial)
                 self.store.save(team)
             except BaseException:
                 team.members.pop(label, None)
+                team.outbox[:] = [
+                    entry for entry in team.outbox if entry["recipient"] != member.id
+                ]
                 try:
                     outcome = await self.worktrees.remove(
                         tree.name,
@@ -165,6 +200,8 @@ class TeamManager:
                 except (WorktreeError, OSError, ValueError):
                     await self._release(member)
                 raise
+            self.flush(team)
+            self.drive()
             return member
 
     def context(self, team: Team, member: Member) -> SessionContext:
@@ -223,15 +260,20 @@ class TeamManager:
         box = self.mailbox(team)
         if not team.outbox:
             return
-        while team.outbox:
-            entry = team.outbox[0]
-            box.send(**entry)
-            team.outbox.pop(0)
+        delivered = []
+        for entry in team.outbox:
+            try:
+                box.send(**entry)
+            except TeamError:
+                continue
+            delivered.append(entry)
+        if delivered:
+            team.outbox[:] = [entry for entry in team.outbox if entry not in delivered]
             self.store.save(team)
-        self.notify()
+            self.notify()
 
-    def send(self, team: Team, actor: str, to: str, summary: str, content: str) -> dict:
-        self._sender(team, actor)
+    @staticmethod
+    def _validate_text(summary: str, content: str) -> None:
         if (
             not isinstance(summary, str)
             or not summary.strip()
@@ -241,6 +283,10 @@ class TeamManager:
             raise TeamError("文字消息需要简短摘要和正文。")
         if len(summary) > 256 or len(content) > 8000:
             raise TeamError("团队消息摘要或正文过长。")
+
+    def send(self, team: Team, actor: str, to: str, summary: str, content: str) -> dict:
+        self._sender(team, actor)
+        self._validate_text(summary, content)
         if to == "*":
             receivers = [
                 "lead",
@@ -250,17 +296,36 @@ class TeamManager:
         else:
             receivers = [to if to == "lead" else self.resolve(team, to).id]
         uid = identifier()
+        for receiver in receivers:
+            self._record(team, actor, receiver, "text", summary, content, uid=uid)
+        self.store.save(team)
+        return self.retry(team, actor, uid, empty=not receivers)
+
+    def retry(self, team: Team, actor: str, uid: str, *, empty: bool = False) -> dict:
+        self._sender(team, actor)
+        pending = [
+            entry
+            for entry in team.outbox
+            if entry["kind"] == "text"
+            and entry["message_id"] == uid
+            and entry["sender"] == actor
+        ]
+        if not pending and not empty:
+            raise TeamError("没有该发件人的待重试消息。")
         box = self.mailbox(team)
         delivered = []
         failed = []
-        for receiver in receivers:
+        for entry in pending:
+            receiver = entry["recipient"]
             try:
-                box.send(actor, receiver, "text", summary, content, message_id=uid)
+                box.send(**entry)
             except TeamError as error:
                 failed.append({"recipient": receiver, "error": str(error)})
             else:
+                team.outbox.remove(entry)
                 delivered.append(receiver)
                 self._attempts.pop(receiver, None)
+        self.store.save(team)
         self.drive()
         self.notify()
         return {"id": uid, "delivered_to": delivered, "failed": failed}
@@ -352,6 +417,15 @@ class TeamManager:
         self.store.save(team)
         self.flush(team)
 
+    def delivered(self, team: Team, recipient: str) -> None:
+        if team is not self.team:
+            return
+        if recipient == "lead":
+            team.attempted.clear()
+            self.store.save(team)
+        else:
+            self._attempts.pop(recipient, None)
+
     def drive(self) -> None:
         team = self.team
         if (
@@ -399,7 +473,7 @@ class TeamManager:
             result = await self.runner(team, member)
         except asyncio.CancelledError:
             state = "interrupted"
-        except (TeamError, WorktreeError, OSError) as error:
+        except (TeamError, WorktreeError, OSError, ValueError) as error:
             result = str(error)
             state = "interrupted"
         finally:
@@ -426,6 +500,24 @@ class TeamManager:
                 self.notify()
             asyncio.get_running_loop().call_soon(self.drive)
 
+    async def suspend_rounds(self) -> None:
+        self.runner = None
+        team = self.team
+        if team is None:
+            return
+        self._draining = True
+        try:
+            await self._stop_rounds(team)
+        finally:
+            self._draining = False
+
+    async def _stop_rounds(self, team: Team) -> None:
+        await self.backend.stop({member.id for member in team.members.values()})
+        for member in team.members.values():
+            if member.status == "running":
+                member.status = "interrupted"
+        self.store.save(team)
+
     async def pause(self, team: Team) -> None:
         async with self._gate:
             if team is not self.team:
@@ -434,13 +526,14 @@ class TeamManager:
             team.status = "paused"
             self.store.save(team)
         try:
-            await self.backend.stop({member.id for member in team.members.values()})
+            await self._stop_rounds(team)
             for member in team.members.values():
                 await self._release(member)
         finally:
             self.team = None
             self.runner = None
             self._attempts.clear()
+            self.backend.jobs.clear()
             self._draining = False
 
     async def kill(self, team: Team, address: str) -> Member:
@@ -453,7 +546,9 @@ class TeamManager:
         self.store.save(team)
         return member
 
-    async def _owned_tree(self, team: Team, member: Member) -> Worktree:
+    async def _owned_tree(
+        self, team: Team, member: Member, *, validate: bool = True
+    ) -> Worktree:
         tree = self.worktrees.find(member.tree_name)
         if (
             tree.id != member.tree_id
@@ -461,7 +556,8 @@ class TeamManager:
             or str(tree.path) != member.path
         ):
             raise WorktreeError("成员工作树身份不匹配。")
-        await self.worktrees.validate(tree)
+        if validate:
+            await self.worktrees.validate(tree)
         return tree
 
     async def close(self, team: Team, *, force: bool) -> dict[str, str]:
@@ -469,6 +565,7 @@ class TeamManager:
             if team is not self.team and team.status not in (
                 "cleanup_pending",
                 "paused",
+                "closing",
             ):
                 raise TeamError("团队未绑定。")
             if not force and any(
@@ -502,6 +599,8 @@ class TeamManager:
                             self._holds.discard(member.id)
                     except WorktreeError:
                         pass
+                else:
+                    team.retained.pop(member.id, None)
                 member.status = "retired"
                 self.store.save(team)
             if results:
@@ -517,6 +616,7 @@ class TeamManager:
                 self.team = None
                 self.runner = None
             self._draining = False
+            self.notify()
 
     async def _close_member(self, team: Team, member: Member) -> None:
         path = Path(member.path)
@@ -525,7 +625,7 @@ class TeamManager:
         except WorktreeError:
             registered = None
         if registered is not None:
-            tree = await self._owned_tree(team, member)
+            tree = await self._owned_tree(team, member, validate=False)
             result = await self.worktrees.remove(
                 tree.name,
                 own_hold=member.id in self._holds,

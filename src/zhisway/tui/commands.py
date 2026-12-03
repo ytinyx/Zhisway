@@ -90,6 +90,8 @@ class TerminalCommands:
                 self._mcp()
             case "worktree":
                 await app._worktrees.run(args)
+            case "team":
+                await app._teams.run(args)
             case "rewind":
                 await RewindCommands(app, self.output).run(args)
             case "skill":

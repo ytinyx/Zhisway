@@ -1,3 +1,6 @@
+import subprocess
+import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -19,8 +22,10 @@ def test_team_storage_identity_and_corruption(tmp_path):
     reopened = TeamStore(tmp_path, "git-root")
     assert [team.id for team in reopened.list()] == [a.id]
     assert reopened.errors
-    with pytest.raises(TeamError):
-        store.create("../", "x", tmp_path, "refs/heads/main")
+    for name in ("../victim", "NUL.txt", "path/name", "a" * 129):
+        with pytest.raises(TeamError):
+            store.create(name, "x", tmp_path, "refs/heads/main")
+    assert len(store.create("a" * 40, "x", tmp_path, "refs/heads/main").slug) == 32
 
 
 def test_task_dependencies_ready_and_single_claim(tmp_path):
@@ -29,6 +34,13 @@ def test_task_dependencies_ready_and_single_claim(tmp_path):
     downstream = board.create("Tests", blocked_by=[upstream.id])
     assert board.get(upstream.id).blocks == [downstream.id]
     assert not board.ready(downstream.id)
+    with pytest.raises(TeamError):
+        board.update(downstream.id, "other", status="completed")
+    with pytest.raises(TeamError):
+        board.update(upstream.id, "lead", add_blocked_by=["unknown"])
+    board.update(upstream.id, "lead", remove_blocks=[downstream.id])
+    assert not board.get(downstream.id).blocked_by and not board.get(upstream.id).blocks
+    board.update(downstream.id, "lead", add_blocked_by=[upstream.id])
     with pytest.raises(TeamError):
         board.update(upstream.id, "lead", add_blocked_by=[downstream.id])
     board.update(upstream.id, "lead", status="completed")
@@ -62,3 +74,40 @@ def test_ten_concurrent_messages_and_selective_ack(tmp_path):
     assert not mailbox.unread("alice")
     with pytest.raises(TeamError):
         mailbox.unread("../bob")
+
+
+def test_live_mailbox_lock_releases_on_process_exit(tmp_path):
+    box = Mailbox(tmp_path)
+    first = box.send("lead", "alice", "text", "before", "keep")
+    script = """
+import sys
+import time
+from pathlib import Path
+from zhisway.storage import try_file_lock
+
+lock = try_file_lock(Path(sys.argv[1]))
+assert lock is not None
+print("locked", flush=True)
+time.sleep(30)
+"""
+    with subprocess.Popen(
+        [sys.executable, "-c", script, str(box.directory / "alice.lock")],
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as holder:
+        try:
+            assert holder.stdout.readline().strip() == "locked"
+            time.sleep(10.1)
+            with pytest.raises(TeamError, match="重试"):
+                box.send("lead", "alice", "text", "blocked", "must wait")
+            assert holder.poll() is None
+            assert [item.id for item in box.unread("alice")] == [first.id]
+        finally:
+            if holder.poll() is None:
+                holder.kill()
+            holder.wait(timeout=5)
+    second = box.send("lead", "alice", "text", "after", "keep")
+    assert [item.id for item in Mailbox(tmp_path).unread("alice")] == [
+        first.id,
+        second.id,
+    ]

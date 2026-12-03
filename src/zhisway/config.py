@@ -37,11 +37,18 @@ class WorktreeConfig:
     configure_git_hooks: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class TeamConfig:
+    coordinator_mode: bool = False
+    fork_teammate: bool = False
+
+
 @dataclass
 class Config:
     providers: list[ProviderConfig]
     enable_subagent_background: bool = True
     worktree: WorktreeConfig = field(default_factory=WorktreeConfig)
+    teams: TeamConfig = field(default_factory=TeamConfig)
 
 
 class ConfigError(Exception):
@@ -81,7 +88,18 @@ def _from_dict(data: object) -> Config:
         [_parse_provider(item, index) for index, item in enumerate(providers)],
         background,
         _worktree(data.get("worktree", {})),
+        _teams(data.get("features", {})),
     )
+
+
+def _teams(data: object) -> TeamConfig:
+    if not isinstance(data, dict):
+        raise ConfigError("features 必须是一个配置对象")
+    coordinator = data.get("coordinator_mode", False)
+    fork = data.get("fork_teammate", False)
+    if type(coordinator) is not bool or type(fork) is not bool:
+        raise ConfigError("features 的团队开关必须是布尔值")
+    return TeamConfig(coordinator, fork)
 
 
 def _worktree(data: object) -> WorktreeConfig:

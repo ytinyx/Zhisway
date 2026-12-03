@@ -10,7 +10,7 @@ from uuid import uuid4
 from zhisway.config import WorktreeConfig
 from zhisway.storage import FileLock, atomic_write_text, try_file_lock
 
-from .changes import protected_tip
+from .changes import protect_ref, protected_tip
 from .cleanup import cleanup_error, stale
 from .models import Removal, Worktree, WorktreeError
 from .setup import PreparedRemoval, prepare_tree
@@ -391,9 +391,17 @@ class Manager:
                 raise WorktreeError("工作树身份已变化。")
             if self._holds.get(name.casefold(), 0) > int(own_hold):
                 raise WorktreeError("工作树正在使用。")
-            report = await self._remove(
-                tree, discard, integration_ref if team_owner else ""
-            )
+            if (
+                team_owner
+                and tree.incomplete
+                and tree.removal_tip
+                and not tree.path.exists()
+            ):
+                report = await self._resume_team_removal(tree, integration_ref)
+            else:
+                report = await self._remove(
+                    tree, discard, integration_ref if team_owner else ""
+                )
             if report.directory_removed and own_hold:
                 self._release(name)
             return report
@@ -425,10 +433,12 @@ class Manager:
             else await protected_tip(tree, git, integration_ref)
         )
         tree.incomplete = True
+        tree.removal_tip = tip if tree.team_owner else ""
         try:
             self._save()
         except WorktreeError:
             tree.incomplete = False
+            tree.removal_tip = ""
             raise
 
         preparation = PreparedRemoval(tree)
@@ -450,6 +460,8 @@ class Manager:
             )
             if still_present:
                 tree.incomplete = bool(recovery)
+                if not tree.incomplete:
+                    tree.removal_tip = ""
                 self._save()
             if isinstance(error, asyncio.CancelledError):
                 raise
@@ -465,14 +477,39 @@ class Manager:
         except WorktreeError as error:
             return Removal(True, False, f"{error} {recovery}".strip())
 
+        return self._forget_removal(tree, recovery)
+
+    async def _resume_team_removal(
+        self, tree: Worktree, integration_ref: str
+    ) -> Removal:
+        branches = await checkouts(self.root)
+        ref = f"refs/heads/{tree.branch}"
+        if (
+            tree.path.resolve() != tree.path
+            or tree.path in branches
+            or ref in branches.values()
+            or any(tree.path.parent.glob(f".remove-{tree.id}-*"))
+        ):
+            return Removal(True, False, "仍有工作树登记或恢复产物，需要人工核对。")
+        tip = (
+            await git(self.root, "for-each-ref", "--format=%(objectname)", ref)
+        ).strip()
+        if tip:
+            if tip != tree.removal_tip:
+                return Removal(True, False, "分支在上次清理后发生变化。")
+            await protect_ref(tree, git, self.root, tip, integration_ref)
+            await git(self.root, "update-ref", "-d", ref, tip)
+        return self._forget_removal(tree, "")
+
+    def _forget_removal(self, tree: Worktree, recovery: str) -> Removal:
         key = tree.name.casefold()
         self._trees.pop(key)
         try:
             self._save()
         except WorktreeError as error:
             self._trees[key] = tree
-            return Removal(True, True, f"{error} {recovery}".strip())
-        return Removal(True, True, recovery)
+            return Removal(True, True, f"{error} {recovery}".strip(), settled=False)
+        return Removal(True, True, recovery, settled=not recovery)
 
     async def cleanup(self, expected: Worktree) -> Removal:
         async with self._operations:

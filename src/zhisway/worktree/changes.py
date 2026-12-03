@@ -32,6 +32,13 @@ async def protected_tip(tree: Worktree, git: Git, integration_ref: str = "") -> 
             raise WorktreeError("工作树含用户创建或修改的本地文件。")
     except OSError as error:
         raise WorktreeError("无法核对工作树的本地文件。") from error
+    await protect_ref(tree, git, tree.path, tip, integration_ref)
+    return tip
+
+
+async def protect_ref(
+    tree: Worktree, git: Git, checkout: Path, tip: str, integration_ref: str
+) -> None:
     if tip != tree.base_commit:
         if (
             not integration_ref.startswith("refs/heads/")
@@ -39,12 +46,12 @@ async def protected_tip(tree: Worktree, git: Git, integration_ref: str = "") -> 
         ):
             raise WorktreeError("工作树的提交与创建基准不同。")
         try:
-            await git(tree.path, "merge-base", "--is-ancestor", tip, integration_ref)
+            await git(checkout, "merge-base", "--is-ancestor", tip, integration_ref)
         except WorktreeError as error:
             raise WorktreeError("队员提交尚未安全纳入集成目标。") from error
-        return tip
+        return
     refs = await git(
-        tree.path,
+        checkout,
         "for-each-ref",
         f"--contains={tip}",
         "--format=%(refname)",
@@ -54,4 +61,3 @@ async def protected_tip(tree: Worktree, git: Git, integration_ref: str = "") -> 
     )
     if not set(refs.splitlines()) - {f"refs/heads/{tree.branch}"}:
         raise WorktreeError("创建基准只由当前工作树的分支持有。")
-    return tip

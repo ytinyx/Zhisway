@@ -3,18 +3,20 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from contextlib import aclosing
+from hashlib import sha256
 from pathlib import Path
 
 from ..agent import Agent
 from ..agent.event import ApprovalRequest
 from ..agent.runtime import SessionRuntime
-from ..config import effective_context_window
+from ..config import ProviderConfig, effective_context_window
 from ..conversation import Conversation
 from ..hooks.engine import HookEngine
 from ..instructions import load_instructions
 from ..permission import Mode, Outcome
 from ..permission.engine import new_engine
 from ..session import Record, SessionWriter, load_session
+from ..skills.executor import ForkProfiles, endpoint
 from ..subagent.definition import Role
 from ..subagent.dispatch import _resolve_model
 from ..subagent.runner import effective_mode
@@ -24,6 +26,11 @@ from ..worktree.setup import LOCAL_SETTINGS
 from .context import TeamContext
 from .manager import TeamManager
 from .models import Member, Team, TeamError
+
+
+def endpoint_key(config: ProviderConfig) -> str:
+    identity = (config.protocol, *endpoint(config))
+    return sha256(repr(identity).encode("utf-8")).hexdigest()
 
 
 async def execute_member(
@@ -53,8 +60,16 @@ async def execute_member(
     provider = lead._provider
     owned_provider = False
     request = None
+    runtime = None
     try:
         config = _resolve_model(lead, member.model, "inherit")
+        if member.endpoint_key:
+            profiles = lead._fork_profiles
+            if (
+                profiles is None
+                or endpoint_key(config or profiles.selected) != member.endpoint_key
+            ):
+                raise TeamError("队员绑定的模型服务已变化，请恢复原配置后续派。")
         if config is not None:
             if lead._fork_profiles is None:
                 raise TeamError("队员模型配置已不可用。")
@@ -101,6 +116,9 @@ async def execute_member(
         home = lead._hooks.trust.path.parent.parent if lead._hooks else None
         hooks = HookEngine.load(root, home=home, secrets=lead._secrets)
         scope = TeamContext(manager, runtime, member=member, approve=approve)
+        profiles = lead._fork_profiles
+        if profiles is not None and config is not None:
+            profiles = ForkProfiles(profiles.available, config, profiles.open_provider)
         agent = Agent(
             provider,
             registry,
@@ -113,7 +131,7 @@ async def execute_member(
             catalog=lead._catalog,
             worktrees=manager.worktrees,
             team=scope,
-            fork_profiles=lead._fork_profiles,
+            fork_profiles=profiles,
         )
         level = effective_mode(mode, role)
         if member.plan_required and member.plan.get("state") != "approved":
@@ -140,6 +158,8 @@ async def execute_member(
     finally:
         if request is not None and not request.respond.done():
             request.respond.cancel()
+        if runtime is not None:
+            await runtime.tasks.close()
         await writer.aclose()
         if owned_provider:
             await provider.aclose()

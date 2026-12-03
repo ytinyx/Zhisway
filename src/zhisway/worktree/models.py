@@ -23,6 +23,7 @@ class Worktree:
     prepared: dict[str, str] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
     team_owner: str = ""
+    removal_tip: str = ""
 
     def record(self) -> dict:
         return {**asdict(self), "path": str(self.path), "source": str(self.source)}
@@ -39,7 +40,8 @@ class Removal:
     directory_removed: bool
     branch_removed: bool
     reason: str = ""
+    settled: bool = True
 
     @property
     def removed(self) -> bool:
-        return self.directory_removed and self.branch_removed
+        return self.directory_removed and self.branch_removed and self.settled

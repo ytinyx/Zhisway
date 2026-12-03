@@ -1,3 +1,4 @@
+import asyncio
 import re
 from pathlib import Path
 
@@ -34,7 +35,7 @@ async def head(root: Path) -> str:
     return (await git(root, "rev-parse", "--verify", "HEAD")).strip()
 
 
-async def ready_to_merge(root: Path) -> None:
+async def ready_to_merge(root: Path) -> Path:
     git_dir = Path((await git(root, "rev-parse", "--absolute-git-dir")).strip())
     if any(
         (git_dir / name).exists()
@@ -43,17 +44,23 @@ async def ready_to_merge(root: Path) -> None:
         raise TeamError("已有 Git 操作待结算。")
     if await git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all"):
         raise TeamError("集成目标有未提交的改动。")
+    return git_dir
 
 
 async def merge(root: Path, commit: str) -> str:
     if not HASH.fullmatch(commit):
         raise TeamError("无效的交付提交。")
-    await ready_to_merge(root)
+    git_dir = await ready_to_merge(root)
     try:
         return await git(root, "merge", "--no-edit", "--no-ff", commit)
-    except WorktreeError as error:
-        git_dir = Path((await git(root, "rev-parse", "--absolute-git-dir")).strip())
+    except (WorktreeError, asyncio.CancelledError) as error:
         if (git_dir / "MERGE_HEAD").is_file():
+            paths = (
+                await git(root, "diff", "--name-only", "--diff-filter=U", "-z")
+            ).strip("\0")
             await git(root, "merge", "--abort")
-            raise TeamError(f"本次合并发生冲突，已回退。{error}") from error
+            if isinstance(error, WorktreeError):
+                raise TeamError(
+                    "本次合并发生冲突，已回退。冲突文件 " + ", ".join(paths.split("\0"))
+                ) from error
         raise

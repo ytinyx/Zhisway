@@ -137,6 +137,18 @@ def _register_review(registry: CommandRegistry) -> None:
 def _register_management(registry: CommandRegistry) -> None:
     registry.register(
         Command(
+            "team",
+            "管理团队协作",
+            lambda args: (
+                Kind.LOCAL if args.split()[:1] in (["list"], ["info"]) else Kind.UI
+            ),
+            partial(_run, "team", accepts_args=True),
+            usage="/team list | info <团队> | resume <团队> | kill <成员> | delete <团队> [--force]",
+            example="/team info release",
+        )
+    )
+    registry.register(
+        Command(
             "worktree",
             "管理 Git 工作树",
             lambda args: Kind.LOCAL if args.strip() == "list" else Kind.UI,

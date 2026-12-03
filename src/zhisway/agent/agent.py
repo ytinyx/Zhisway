@@ -577,7 +577,7 @@ class Agent:
                             )
                         )
                         if (notices and not attempt)
-                        or (inbox is not None and inbox.ids)
+                        or (inbox is not None and (inbox.ids or self._team.dispatched))
                         else None,
                     )
                     if runtime:
@@ -1251,6 +1251,8 @@ class Agent:
         return self._scope_limit if allowed is None else self._scope_limit & allowed
 
     def _definitions(self, mode: Mode) -> list[ToolDefinition]:
+        if self._team is not None:
+            mode = self._team.effective_mode(mode)
         definitions = (
             self._registry.read_only_definitions()
             if mode is Mode.PLAN
@@ -1266,6 +1268,8 @@ class Agent:
             definitions = [
                 item for item in definitions if self._team.visible(item.name)
             ]
+        else:
+            definitions = [item for item in definitions if item.name not in TEAM_TOOLS]
         if self._task is not None and self._task.background:
             definitions = [
                 item for item in definitions if item.name in self._task_background_tools
@@ -1320,9 +1324,10 @@ class Agent:
         if self._role is not None and self._role.body:
             role_notes = f"## 子 Agent 角色指令\n{mask_credentials(self._role.body, self._secrets)}"
         if self._catalog is not None:
-            role_notes = "## 可委派的子 Agent\n" + mask_credentials(
+            catalog = "## 可委派的子 Agent\n" + mask_credentials(
                 self._catalog.describe(), self._secrets
             )
+            role_notes = "\n\n".join(filter(None, (role_notes, catalog)))
         body = ""
         if runtime is not None and self._skills is not None:
             runtime.active_skills.refresh(self._skills.versions())
@@ -1570,9 +1575,17 @@ class Agent:
             return Decision.DENY, reason
         if call.name in TEAM_TOOLS and self._team is None:
             return Decision.DENY, "当前会话没有团队权限。"
-        if self._team is not None and (reason := self._team.refusal(call, mode)):
-            return Decision.DENY, reason
         tool = self._registry.get(call.name)
+        if self._team is not None:
+            mode = self._team.effective_mode(mode)
+            if (
+                call.name in TEAM_TOOLS
+                or call.name in ("agent", "bash")
+                and tool is not None
+            ) and (invalid := self._registry.argument_error(call.name, call.input)):
+                return Decision.DENY, invalid.content
+            if reason := self._team.refusal(call, mode):
+                return Decision.DENY, reason
         if (
             self._catalog is not None
             and tool is not None

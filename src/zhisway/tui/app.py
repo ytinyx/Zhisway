@@ -26,7 +26,12 @@ from ..command.markdown import discover_markdown
 from ..command.mcp_prompts import command_name, prompt_command
 from ..command.skills import dynamic_commands, management_command
 from ..compact.state import SessionContext
-from ..config import ProviderConfig, WorktreeConfig, effective_context_window
+from ..config import (
+    ProviderConfig,
+    TeamConfig,
+    WorktreeConfig,
+    effective_context_window,
+)
 from ..conversation import Conversation
 from ..hooks.engine import HookEngine, HookScope
 from ..hooks.events import Event as HookEvent
@@ -66,6 +71,7 @@ from .stream import (
     _refresh_streaming,
     _tick,
 )
+from .teams import TeamCommands
 from .view import (
     NoAltScreenDriver,
     approval_text,
@@ -255,6 +261,7 @@ class ZhiswayApp(App[None]):
         subagent_background: bool = True,
         worktree_config: WorktreeConfig | None = None,
         initial_worktree: Path | None = None,
+        team_config: TeamConfig | None = None,
     ) -> None:
         super().__init__(driver_class=driver_class)
         self._session = session
@@ -296,6 +303,7 @@ class ZhiswayApp(App[None]):
         self._compact_activity = ""
         self._permission_engine = permission_engine
         self._worktrees = WorktreeCommands(self, worktree_config, initial_worktree)
+        self._teams = TeamCommands(self, team_config)
         self._runtime: SessionRuntime | None = None
         self._instructions = instructions
         self._memory = memory
@@ -352,6 +360,7 @@ class ZhiswayApp(App[None]):
     async def on_mount(self) -> None:
         if self._session is not None:
             await self._worktrees.open(self._session)
+            await self._teams.open()
             self._cleanup_task = asyncio.create_task(
                 asyncio.to_thread(cleanup_sessions, self._session.work_dir)
             )
@@ -446,6 +455,9 @@ class ZhiswayApp(App[None]):
             return
         parsed = parse_command(text)
         composer = self.query_one("#input", ChatInput)
+        if parsed is None and self._teams.preempt(text):
+            composer.clear()
+            return
         if self.state is not SessionState.IDLE:
             if parsed is None:
                 return
@@ -764,6 +776,7 @@ class ZhiswayApp(App[None]):
             )
 
     async def _end_hooks(self, runtime: SessionRuntime) -> None:
+        await self._teams.detach(runtime)
         await runtime.tasks.close()
         state = runtime.hook_state
         if self._hooks is None or state.session_ended:
@@ -873,6 +886,7 @@ class ZhiswayApp(App[None]):
                     plan_mode=self.mode is Mode.PLAN
                     and self._permission_engine is None,
                     usage=self._usage,
+                    team=self._teams.status(),
                 )
             )
 
@@ -910,6 +924,7 @@ class ZhiswayApp(App[None]):
             request = self._queued_approvals.popleft()
             if not request.respond.done():
                 self._show_approval(request)
+        self._teams.schedule()
 
     def _stop_timer(self) -> None:
         if self._timer is not None:
@@ -932,6 +947,7 @@ class ZhiswayApp(App[None]):
         self.query_one("#streaming", Static).update("")
         self.query_one("#streaming-area").display = False
         self.state = SessionState.IDLE
+        self._teams.turn_finished()
 
     def _prepare_exit_screen(self) -> None:
         driver = self._driver
@@ -1036,6 +1052,7 @@ class ZhiswayApp(App[None]):
         if mode is Mode.PLAN and self._runtime is not None and self._hooks is not None:
             await self._runtime.hook_state.cancel_tasks(execution=True)
         if mode is Mode.PLAN and self._runtime is not None:
+            await self._teams.enter_plan()
             await self._runtime.tasks.cancel_where(lambda task: not task.readonly)
         self._refresh_status()
 

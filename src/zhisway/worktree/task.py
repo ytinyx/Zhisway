@@ -15,7 +15,12 @@ if TYPE_CHECKING:
 
 class TaskWorkspace:
     def __init__(
-        self, manager: Manager | None, session: SessionContext, isolated: bool
+        self,
+        manager: Manager | None,
+        session: SessionContext,
+        isolated: bool,
+        *,
+        team_owner: str = "",
     ) -> None:
         self.manager = manager
         self.source = session.operation_root
@@ -28,6 +33,7 @@ class TaskWorkspace:
         self.cleaned = False
         self.held = False
         self.source_hold = ""
+        self.team_owner = team_owner
         self.partial = False
 
     async def prime(self) -> None:
@@ -42,8 +48,17 @@ class TaskWorkspace:
             )
             if source is None:
                 raise WorktreeError("原任务的工作树已经失效。")
-            await manager.acquire(source.name, expected_id=self.source_id)
-            self.source_hold = source.name
+            if self.team_owner:
+                if (
+                    source.team_owner != self.team_owner
+                    or source.path != self.source
+                    or not manager.busy(source.name)
+                ):
+                    raise WorktreeError("队员工作树的占用已经失效。")
+                await manager.validate(source)
+            else:
+                await manager.acquire(source.name, expected_id=self.source_id)
+                self.source_hold = source.name
         if self.isolated and self.base is None:
             self.base = await manager.capture(self.source)
 

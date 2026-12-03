@@ -47,7 +47,8 @@ def test_plan_version_and_role_scope(request):
     async def run():
         worktrees = await Manager.open(repo)
         manager = TeamManager(worktrees)
-        team = await manager.create(SessionContext.create(repo), "plans")
+        lead = SessionContext.create(repo)
+        team = await manager.create(lead, "plans")
         member = await manager.add(
             team, "planner", "general-purpose", plan_required=True
         )
@@ -57,12 +58,127 @@ def test_plan_version_and_role_scope(request):
         manager.decide_plan(team, "lead", member.name, first, False, "revise")
         second = manager.submit_plan(team, member.id, "version two")
         assert second != first
+        await manager.pause(team)
+        await worktrees.close()
+        worktrees = await Manager.open(repo)
+        manager = TeamManager(worktrees)
+        with pytest.raises(TeamError):
+            await manager.attach(SessionContext.create(repo), team.slug)
+        team = await manager.attach(lead, team.slug)
+        member = manager.resolve(team, member.id)
+        assert member.plan["id"] == second and member.plan["state"] == "pending"
         with pytest.raises(TeamError):
             manager.decide_plan(team, "lead", member.id, first, True)
         manager.decide_plan(team, "lead", member.id, second, True)
         assert member.plan["state"] == "approved"
+        with pytest.raises(TeamError):
+            manager.decide_plan(team, "lead", member.id, second, False)
         await manager.close(team, force=True)
         assert not git(repo, "branch", "--list", member.branch)
+        await worktrees.close()
+
+    asyncio.run(run())
+
+
+def test_broadcast_retry_is_scoped_and_reuses_delivery_id(request, monkeypatch):
+    repo = request.getfixturevalue("worktree_repo")
+
+    async def run():
+        from zhisway.teams.mailbox import Mailbox
+
+        worktrees = await Manager.open(repo)
+        manager = TeamManager(worktrees)
+        lead = SessionContext.create(repo)
+        other = manager.store.create("other", lead.session_id, repo, "refs/heads/main")
+        team = await manager.create(lead, "messages")
+        alice = await manager.add(team, "alice", "general-purpose")
+        bob = await manager.add(team, "bob", "general-purpose")
+        peer = await manager.add(team, "peer", "general-purpose")
+        original = Mailbox.send
+
+        def flaky(box, sender, recipient, *args, **kwargs):
+            if recipient == bob.id:
+                raise TeamError("mailbox contention")
+            return original(box, sender, recipient, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Mailbox, "send", flaky)
+            receipt = manager.send(team, alice.id, "*", "update", "hello")
+            assert set(receipt["delivered_to"]) == {"lead", peer.id}
+            assert receipt["failed"] == [
+                {"recipient": bob.id, "error": "mailbox contention"}
+            ]
+        uid = receipt["id"]
+        with pytest.raises(TeamError):
+            manager.retry(team, peer.id, uid)
+        with pytest.raises(TeamError):
+            manager.retry(other, "lead", uid)
+        assert manager.retry(team, alice.id, uid)["delivered_to"] == [bob.id]
+        box = manager.mailbox(team)
+        assert all(
+            [item.id for item in box.unread(target)] == [uid]
+            for target in ("lead", bob.id, peer.id)
+        )
+        assert not (box.directory / f"{alice.id}.json").exists()
+        assert not manager.mailbox(other).unread("lead")
+        await manager.close(team, force=True)
+        await worktrees.close()
+
+    asyncio.run(run())
+
+
+def test_close_waits_and_retries_partial_git_cleanup(request, monkeypatch):
+    repo = request.getfixturevalue("worktree_repo")
+
+    async def run():
+        worktrees = await Manager.open(repo)
+        manager = TeamManager(worktrees)
+        lead = SessionContext.create(repo)
+        team = await manager.create(lead, "cleanup")
+        member = await manager.add(team, "alice", "general-purpose")
+        checkout = Path(member.path)
+        archive = manager.context(team, member).session_dir
+        entered = asyncio.Event()
+        stopped = asyncio.Event()
+
+        async def runner(_team, _member):
+            try:
+                entered.set()
+                await asyncio.Future()
+            finally:
+                await asyncio.sleep(0.02)
+                stopped.set()
+
+        manager.runner = runner
+        manager.send(team, "lead", member.id, "start", "start")
+        await asyncio.wait_for(entered.wait(), 2)
+        with pytest.raises(TeamError, match="运行中"):
+            await manager.close(team, force=False)
+        assert (
+            checkout.is_dir() and archive.is_dir() and worktrees.busy(member.tree_name)
+        )
+        original = worktrees._save
+
+        def fail_forget():
+            if not worktrees.list():
+                raise WorktreeError("simulated ledger write failure")
+            original()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(worktrees, "_save", fail_forget)
+            assert member.name in await manager.close(team, force=True)
+        assert stopped.is_set()
+        assert not checkout.exists()
+        assert not git(repo, "branch", "--list", member.branch)
+        assert archive.is_dir()
+        await worktrees.close()
+        worktrees = await Manager.open(repo)
+        manager = TeamManager(worktrees)
+        pending = manager.store.get(team.slug)
+        assert pending.status == "cleanup_pending"
+        assert not await manager.close(pending, force=False)
+        assert not worktrees.list() and not archive.exists()
+        assert lead.session_dir.is_dir()
         await worktrees.close()
 
     asyncio.run(run())

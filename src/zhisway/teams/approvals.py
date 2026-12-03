@@ -1,9 +1,18 @@
+import json
+
 from .models import Member, TeamError, identifier
 
 
 def submit(member: Member, text: str) -> str:
     if not member.plan_required or not isinstance(text, str) or not text.strip():
         raise TeamError("当前成员没有待提交的 Plan，或正文为空。")
+    encoded = (
+        json.dumps(text, ensure_ascii=False)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+    )
+    if len(encoded.encode("utf-8")) > 3600:
+        raise TeamError("计划正文过长，请压缩计划后重新提交。")
     token = identifier()
     member.plan = {
         "id": token,

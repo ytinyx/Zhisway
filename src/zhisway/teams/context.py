@@ -54,6 +54,7 @@ class TeamContext:
         coordinator: bool = False,
         fork: bool = False,
         approve: Callable[[ApprovalRequest], None] | None = None,
+        dispatched: Callable[[], None] | None = None,
     ) -> None:
         self.manager = manager
         self.runtime = runtime
@@ -61,6 +62,7 @@ class TeamContext:
         self.coordinator = coordinator
         self.fork = fork
         self.approve = approve
+        self.dispatched = dispatched
         self.bound_team = (
             manager.team.id if member is not None and manager and manager.team else None
         )
@@ -82,6 +84,15 @@ class TeamContext:
             )
         return team if team.lead_session == self.runtime.session.session_id else None
 
+    def effective_mode(self, mode: Mode) -> Mode:
+        if (
+            self.member is not None
+            and self.member.plan_required
+            and self.member.plan.get("state") != "approved"
+        ):
+            return Mode.PLAN
+        return mode
+
     def visible(self, name: str) -> bool:
         if self.coordinator and name not in COORDINATOR_TOOLS:
             return False
@@ -95,7 +106,7 @@ class TeamContext:
 
     def registry(self, registry: Registry) -> Registry:
         # Overlay the Lead's extended agent declaration without mutating the project registry.
-        names = registry.names() | NAMES
+        names = registry.names() - NAMES
         excluded = (
             {"agent"} if self.member is None and self.manager is not None else set()
         )
@@ -134,6 +145,12 @@ class TeamContext:
                 or not args.get("subagent_type")
             ):
                 return "成员只允许同步委派一个普通角色。"
+        if (
+            self.coordinator
+            and call.name == "agent"
+            and not parse_arguments(call.input).get("team_name")
+        ):
+            return "协调者只通过团队工作树派发任务。"
         if self.coordinator and call.name == "bash":
             try:
                 args = coordinator.command(parse_arguments(call.input).get("command"))
@@ -144,16 +161,16 @@ class TeamContext:
         return None
 
     def confirmation(self, call: ToolCall) -> bool:
-        args = parse_arguments(call.input)
-        return (
-            call.name == "team_delete"
-            or (call.name == "team_task_update" and bool(args.get("prepare_checkout")))
-            or (
-                self.coordinator
-                and call.name == "bash"
-                and coordinator.command(args.get("command"))[0] == "merge"
+        if call.name == "team_delete":
+            return True
+        if call.name == "team_task_update":
+            return bool(parse_arguments(call.input).get("prepare_checkout"))
+        if self.coordinator and call.name == "bash":
+            return (
+                coordinator.command(parse_arguments(call.input).get("command"))[0]
+                == "merge"
             )
-        )
+        return False
 
     def bind(self, agent: Agent, mode: Mode) -> None:
         if self.member is None and self.manager is not None:
@@ -202,6 +219,40 @@ class TeamContext:
             )
             row = row.replace("<", "\\u003c").replace(">", "\\u003e")
             size = len(row.encode("utf-8")) + 1
+            if size > 4500:
+                row = (
+                    json.dumps(
+                        {
+                            "id": item.id,
+                            "from": item.sender,
+                            "type": item.kind,
+                            "summary": item.summary[:160],
+                            "content": item.content[:680],
+                            "payload": item.payload,
+                            "truncated": True,
+                        },
+                        ensure_ascii=True,
+                    )
+                    .replace("<", "\\u003c")
+                    .replace(">", "\\u003e")
+                )
+                if len(row) > 4500:
+                    row = (
+                        json.dumps(
+                            {
+                                "id": item.id,
+                                "from": item.sender,
+                                "type": item.kind,
+                                "content": item.content[:200],
+                                "payload": item.payload,
+                                "truncated": True,
+                            },
+                            ensure_ascii=True,
+                        )
+                        .replace("<", "\\u003c")
+                        .replace(">", "\\u003e")
+                    )
+                size = len(row) + 1
             if used + size > budget:
                 break
             used += size
@@ -216,9 +267,12 @@ class TeamContext:
         )
 
     def confirm(self, inbox: Inbox) -> None:
-        if inbox.team is not None and self.manager is not None:
+        if self.dispatched is not None:
+            self.dispatched()
+        if inbox.ids and inbox.team is not None and self.manager is not None:
             try:
                 self.manager.mailbox(inbox.team).ack(inbox.recipient, list(inbox.ids))
+                self.manager.delivered(inbox.team, inbox.recipient)
             except TeamError:
                 self.manager.notify()
 
@@ -235,6 +289,7 @@ class TeamContext:
         return ""
 
     async def execute(self, call: ToolCall, mode: Mode) -> Result:
+        mode = self.effective_mode(mode)
         try:
             if problem := self.refusal(call, mode):
                 raise TeamError(problem)
@@ -263,8 +318,19 @@ class TeamContext:
         if self.manager is None:
             raise TeamError("当前仓库未启用团队管理。")
         if name == "team_create":
+            backend = args.get("backend", "in-process")
+            if backend in ("tmux", "iterm2", "pane"):
+                raise TeamError("分窗后端尚未启用。")
+            if backend != "in-process":
+                raise TeamError("未知团队后端。")
             team = await self.manager.create(self.runtime.session, args["name"])
-            return {"id": team.id, "name": team.slug, "backend": team.backend}
+            self.manager.notify()
+            return {
+                "id": team.id,
+                "name": team.slug,
+                "backend": team.backend,
+                "status": team.status,
+            }
         team = self.team()
         if team is None:
             raise TeamError("没有已连接团队。")
@@ -291,6 +357,12 @@ class TeamContext:
         if args.get("assignee") and args["assignee"] != "lead":
             args["assignee"] = self.manager.resolve(team, args["assignee"]).name
         if name == "team_task_create":
+            if self.member is not None and args.get("assignee") not in (
+                None,
+                "",
+                self.member.name,
+            ):
+                raise TeamError("成员只能把新任务分配给自己。")
             return asdict(board.create(**args))
         if name != "team_task_update":
             raise TeamError("未知团队操作。")
@@ -323,6 +395,10 @@ class TeamContext:
         target = args["to"]
         kind = args.get("type", "text")
         actor = self.actor
+        if "retry_message_id" in args:
+            if kind != "text":
+                raise TeamError("只能重试文字消息。")
+            return self.manager.retry(team, actor, args["retry_message_id"])
         if kind == "text":
             return self.manager.send(
                 team, actor, target, args.get("summary", ""), args.get("message", "")
@@ -423,7 +499,12 @@ class TeamContext:
             try:
                 for commit in commits:
                     if not await self._commits(team, [commit], member):
-                        await coordinator.merge(tree.path, commit)
+                        try:
+                            await coordinator.merge(tree.path, commit)
+                        except TeamError as error:
+                            raise TeamError(
+                                f"{error} · {tree.branch} · {tree.path}"
+                            ) from error
             finally:
                 member.status = previous
                 self.manager.drive()
@@ -448,4 +529,7 @@ class TeamContext:
             if member is None or member.status not in ("idle", "interrupted"):
                 raise TeamError("只能收敛已空闲的本队成员分支。")
             tree = await self.manager._owned_tree(team, member)
-            return await coordinator.merge(root, await coordinator.head(tree.path))
+            try:
+                return await coordinator.merge(root, await coordinator.head(tree.path))
+            except TeamError as error:
+                raise TeamError(f"{error} · {tree.branch} · {tree.path}") from error

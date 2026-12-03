@@ -13,7 +13,7 @@ TASK_FIELDS = {
     "required_commits": ARRAY,
 }
 SPECS = {
-    "team_create": ("创建团队。", {"name": STRING}, ["name"]),
+    "team_create": ("创建团队。", {"name": STRING, "backend": STRING}, ["name"]),
     "team_delete": ("确认后关闭团队。", {"name": STRING, "force": BOOL}, ["name"]),
     "team_task_create": (
         "创建团队共享任务。",
@@ -58,6 +58,7 @@ SPECS = {
             "summary": STRING,
             "message": STRING,
             "request_id": STRING,
+            "retry_message_id": STRING,
             "approve": BOOL,
             "feedback": STRING,
         },

@@ -130,6 +130,10 @@ class TaskBoard:
             task = _task(items, task_id)
             if actor != "lead" and (
                 task.assignee not in ("", actor)
+                or task.assignee == ""
+                and status != "in_progress"
+                or task.status in ("pending", "blocked")
+                and status == "completed"
                 or assignee not in (None, actor)
                 or (task.status == "completed" and status != "completed")
             ):

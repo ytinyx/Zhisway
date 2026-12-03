@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING
 from ..agent.event import ApprovalRequest, Event
 from ..llm import Message, ToolCall, mask_credentials
 from ..permission import Mode, Outcome
-from ..session import Record, SessionWriter
 from ..skills.executor import endpoint
 from ..teams.models import TeamError
 from ..tool import Result, parse_arguments
@@ -110,6 +109,10 @@ async def dispatch_task_call(
                     raise TeamError("未获准使用该模型服务。")
             if cancel is not None and cancel.is_set():
                 raise TeamError("已取消派员。")
+            from ..teams.member import endpoint_key
+
+            profiles = agent._fork_profiles
+            selected = model or profiles.selected if profiles is not None else None
             member = await scope.manager.add(
                 team,
                 args.get("name") or role.name,
@@ -119,25 +122,13 @@ async def dispatch_task_call(
                 or role.plan_mode_required,
                 fingerprint=role.fingerprint,
                 model=model.name if model else "inherit",
-            )
-            if use_fork:
-                writer = SessionWriter.open(
-                    scope.manager.context(team, member), secrets=agent._secrets
-                )
-                if writer is None:
-                    raise TeamError("无法初始化队员对话。")
-                try:
-                    await writer.append_async(
-                        Record(
-                            "resume_boundary",
-                            messages=tuple(fork_messages(messages)),
-                            origin="team",
-                        )
-                    )
-                finally:
-                    await writer.aclose()
-            scope.manager.send(
-                team, "lead", member.id, args["description"], args["prompt"]
+                endpoint_key=endpoint_key(selected) if selected else "",
+                messages=tuple(fork_messages(messages)) if use_fork else (),
+                initial=(
+                    mask_credentials(args["description"], agent._secrets),
+                    mask_credentials(args["prompt"], agent._secrets),
+                ),
+                secrets=agent._secrets,
             )
             yield task_result(
                 {

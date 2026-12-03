@@ -74,3 +74,38 @@ def test_coordinator_filters_and_only_allows_approved_git(request):
         await worktrees.close()
 
     asyncio.run(run())
+
+
+def test_team_only_scope_backend_and_mail_budget(request):
+    repo = request.getfixturevalue("worktree_repo")
+
+    async def run():
+        worktrees = await Manager.open(repo)
+        manager = TeamManager(worktrees)
+        runtime = SessionRuntime(SessionContext.create(repo), 128000)
+        base = new_default_registry(repo)
+        scope = TeamContext(manager, runtime)
+        request = ToolCall("pane", "team_create", '{"name":"demo","backend":"tmux"}')
+        assert (await scope.execute(request, Mode.NORMAL)).is_error
+        assert manager.store.list() == []
+        assert "team_create" in {
+            tool.name
+            for tool in Agent(None, base, team=scope)._definitions(Mode.NORMAL)
+        }
+        assert "team_task_list" not in {
+            tool.name
+            for tool in Agent(None, scope.registry(base))._definitions(Mode.NORMAL)
+        }
+        team = await manager.create(runtime.session, "demo")
+        member = await manager.add(team, "alice", "general-purpose")
+        receipt = manager.send(team, member.id, "lead", "long", "中" * 8000)
+        second = manager.send(team, member.id, "lead", "short", "tail")
+        snapshot = scope.snapshot(12000)
+        assert snapshot.ids == (receipt["id"], second["id"])
+        assert "truncated" in snapshot.text and "tail" in snapshot.text
+        scope.confirm(snapshot)
+        assert not manager.mailbox(team).unread("lead")
+        await manager.close(team, force=True)
+        await worktrees.close()
+
+    asyncio.run(run())

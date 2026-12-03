@@ -102,12 +102,19 @@ def _token_count(value: int) -> str:
 
 
 def statusbar(
-    name: str, model: str, *, plan_mode: bool = False, usage: Usage | None = None
+    name: str,
+    model: str,
+    *,
+    plan_mode: bool = False,
+    usage: Usage | None = None,
+    team: str = "",
 ) -> Table:
     table = Table.grid(expand=True)
     table.add_column(ratio=1, no_wrap=True, overflow="ellipsis")
     table.add_column(ratio=1, justify="right", no_wrap=True, overflow="ellipsis")
     provider = f"{name} [PLAN]" if plan_mode else name
+    if team:
+        provider = f"{provider} · {team}"
     if usage is not None:
         model = f"{model} ↑{_token_count(usage.input_tokens)} ↓{_token_count(usage.output_tokens)} tok"
     table.add_row(Text(provider), Text(model))

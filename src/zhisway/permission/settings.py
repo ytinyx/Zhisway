@@ -6,6 +6,7 @@ import yaml
 
 from ..llm import ToolCall
 from ..tool import parse_arguments
+from ..tool.team_tools import NAMES as TEAM_TOOLS
 from . import Category
 from .rule import RuleSet, parse_rule
 
@@ -101,6 +102,8 @@ def extract_target(
         value = values.get("query")
         if isinstance(value, str) and value.strip():
             return "", False, True
+    elif call.name in TEAM_TOOLS:
+        return "", False, True
     elif call.name in {"agent", "task_list", "task_get", "task_stop", "send_message"}:
         if call.name == "task_list":
             return "", False, True

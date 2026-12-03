@@ -25,7 +25,13 @@ def key(value: str) -> str:
 
 
 def slug(value: str, limit: int = 32) -> str:
-    if not isinstance(value, str) or len(value) > 128:
+    if (
+        not isinstance(value, str)
+        or len(value) > 128
+        or any(c in value for c in "/\\:")
+        or ".." in value
+        or DEVICE.fullmatch(value.strip().split(".", 1)[0].casefold())
+    ):
         raise TeamError("团队名称无效。")
     return key(re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")[:limit].rstrip("-"))
 
@@ -47,6 +53,7 @@ class Member:
     plan_required: bool = False
     plan: dict = field(default_factory=dict)
     shutdown: str = ""
+    endpoint_key: str = ""
 
 
 @dataclass(slots=True)
