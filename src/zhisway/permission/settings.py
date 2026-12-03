@@ -1,3 +1,4 @@
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -38,21 +39,33 @@ def load_settings(path: Path) -> dict[str, Any]:
     return data
 
 
-def to_rule_set(settings: dict[str, Any]) -> RuleSet:
+def to_rule_set(settings: dict[str, Any], source: Path | None = None) -> RuleSet:
     rules = RuleSet()
+    policy = settings.get("permissions", {})
+    typed = policy.get("match_syntax") == "typed"
     for key, destination in (
         ("allow", rules.allow),
         ("deny", rules.deny),
         ("ask", rules.ask),
     ):
-        names = settings.get("permissions", {}).get(key, [])
+        names = policy.get(key, [])
         if isinstance(names, list):
-            destination.extend(
-                item
-                for raw in names
-                if isinstance(raw, str)
-                and (item := parse_rule(raw, key == "allow")) is not None
-            )
+            for index, raw in enumerate(names, 1):
+                try:
+                    rule = (
+                        parse_rule(raw, key == "allow", typed=typed)
+                        if isinstance(raw, str)
+                        else None
+                    )
+                except ValueError:
+                    rule = None
+                if rule is None:
+                    print(
+                        f"权限配置 {source or '本机规则'} 的 {key} 第 {index} 条规则无效，已跳过。",
+                        file=sys.stderr,
+                    )
+                else:
+                    destination.append(rule)
     return rules
 
 

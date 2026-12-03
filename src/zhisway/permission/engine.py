@@ -7,7 +7,7 @@ from ..tool import parse_arguments
 from . import Category, Decision, Mode, parse_mode
 from .blacklist import hits_blacklist
 from .persist import store_allow, update_settings
-from .rule import RuleSet, exact_pattern, mcp_exact_rule, parse_rule
+from .rule import RuleSet, mcp_exact_rule, parse_rule, persistent_pattern
 from .sandbox import (
     is_protected_setting,
     project_target,
@@ -49,10 +49,14 @@ class Engine:
         return replace(
             self,
             user=to_rule_set(
-                load_settings(self.policy_home / ".zhisway/settings.yaml")
+                load_settings(self.policy_home / ".zhisway/settings.yaml"),
+                self.policy_home / ".zhisway/settings.yaml",
             ),
-            project=to_rule_set(load_settings(self.root / ".zhisway/settings.yaml")),
-            local=to_rule_set(self.local_settings()),
+            project=to_rule_set(
+                load_settings(self.root / ".zhisway/settings.yaml"),
+                self.root / ".zhisway/settings.yaml",
+            ),
+            local=to_rule_set(self.local_settings(), self.local_path),
         )
 
     def check(
@@ -87,7 +91,10 @@ class Engine:
             return Decision.ASK, "未知工具或缺少可验证的命令"
         friendly = friendly_name(call.name)
         for scope in (self.local, self.project, self.user):
-            decision = scope.match(friendly, target, mcp_server=mcp_server)
+            try:
+                decision = scope.match(friendly, target, mcp_server=mcp_server)
+            except TimeoutError:
+                return Decision.DENY, "权限规则匹配超时"
             if decision is Decision.DENY:
                 return decision, "匹配权限拒绝规则"
             if decision is Decision.ASK:
@@ -132,13 +139,16 @@ class Engine:
         rule = (
             mcp_exact_rule(call.name, mcp_server)
             if mcp_server is not None and call.name.startswith("mcp__")
-            else f"{friendly}({exact_pattern(target)})"
+            else f"{friendly}({persistent_pattern(target)})"
         )
 
         def check_local_settings(settings: dict) -> None:
-            current = to_rule_set(settings).match(
-                friendly, target, mcp_server=mcp_server
-            )
+            try:
+                current = to_rule_set(settings, self.local_path).match(
+                    friendly, target, mcp_server=mcp_server
+                )
+            except TimeoutError as error:
+                raise SettingsError("权限规则匹配超时") from error
             if current in (Decision.DENY, Decision.ASK):
                 raise SettingsError("本机规则优先拒绝或要求确认")
 
@@ -157,7 +167,7 @@ class Engine:
         self.local_settings()
         if effect is not None and (
             effect not in {"allow", "deny", "ask"}
-            or parse_rule(rule, effect == "allow") is None
+            or not _valid_rule(expected, effect, rule)
         ):
             raise SettingsError("权限规则或效果无效")
 
@@ -182,6 +192,14 @@ class Engine:
         self.local = to_rule_set(update_settings(self.local_path, change))
 
 
+def _valid_rule(settings: dict, effect: str, rule: str) -> bool:
+    try:
+        typed = settings.get("permissions", {}).get("match_syntax") == "typed"
+        return parse_rule(rule, effect == "allow", typed=typed) is not None
+    except ValueError:
+        return False
+
+
 def new_engine(root: Path, *, user_home: Path | None = None) -> Engine:
     local_path = root / ".zhisway/settings.local.yaml"
     try:
@@ -191,11 +209,12 @@ def new_engine(root: Path, *, user_home: Path | None = None) -> Engine:
     local_path = resolved / ".zhisway/settings.local.yaml"
     home = user_home if user_home is not None else Path.home()
     settings = []
-    for path in (
+    sources = (
         home / ".zhisway/settings.yaml",
         resolved / ".zhisway/settings.yaml",
         local_path,
-    ):
+    )
+    for path in sources:
         try:
             settings.append(load_settings(path))
         except SettingsError:
@@ -207,5 +226,7 @@ def new_engine(root: Path, *, user_home: Path | None = None) -> Engine:
             start, valid = parse_mode(value)
             if valid:
                 break
-    user, project, local = (to_rule_set(entry) for entry in settings)
+    user, project, local = (
+        to_rule_set(entry, path) for entry, path in zip(settings, sources, strict=True)
+    )
     return Engine(resolved, user, project, local, local_path, start, home)

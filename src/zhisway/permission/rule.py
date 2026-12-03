@@ -1,8 +1,8 @@
-import os
 import re
 from dataclasses import dataclass, field
 
 from . import Decision
+from .matcher import Matcher, match_pattern, typed_matcher
 
 _RULE = re.compile(r"([A-Za-z][A-Za-z_0-9]*)(?:\((.*)\))?", re.DOTALL)
 _SKILL_RULE = re.compile(r"skill__[a-z][a-z0-9-]{0,31}__[a-z][a-z0-9_-]{0,22}")
@@ -18,6 +18,7 @@ class Rule:
     pattern: str
     allow: bool
     mcp_server: str | None = None
+    matcher: Matcher | None = field(default=None, repr=False)
 
 
 def _ambiguous_mcp_name(name: str) -> bool:
@@ -32,7 +33,7 @@ def mcp_exact_rule(name: str, server: str) -> str:
     return f"{name}(server={server})" if _ambiguous_mcp_name(name) else name
 
 
-def parse_rule(value: str, allow: bool) -> Rule | None:
+def parse_rule(value: str, allow: bool, *, typed: bool = False) -> Rule | None:
     value = value.strip()
     if _SKILL_RULE.fullmatch(value):
         return Rule(value, "", allow)
@@ -51,38 +52,18 @@ def parse_rule(value: str, allow: bool) -> Rule | None:
     match = _RULE.fullmatch(value)
     if match is None:
         return None
-    return Rule(match[1], match[2] or "", allow)
-
-
-def match_pattern(pattern: str, target: str, *, command: bool = False) -> bool:
-    if not pattern:
-        return True
-    if not command and os.name == "nt":
-        pattern, target = pattern.casefold(), target.casefold()
-    chunks = []
-    index = 0
-    while index < len(pattern):
-        symbol = pattern[index]
-        if symbol == "\\" and index + 1 < len(pattern):
-            index += 1
-            chunks.append(re.escape(pattern[index]))
-        elif symbol == "*":
-            recursive = pattern[index : index + 2] == "**"
-            if recursive:
-                index += 1
-            if not command and recursive and pattern[index + 1 : index + 2] == "/":
-                chunks.append("(?:.*/)?")
-                index += 1
-            else:
-                chunks.append(".*" if command or recursive else "[^/]*")
-        else:
-            chunks.append(re.escape(symbol))
-        index += 1
-    return re.fullmatch("".join(chunks), target, re.DOTALL) is not None
+    pattern = match[2] or ""
+    matcher = typed_matcher(pattern) if typed else None
+    return Rule(match[1], pattern, allow, matcher=matcher)
 
 
 def exact_pattern(value: str) -> str:
     return value.replace("\\", "\\\\").replace("*", "\\*")
+
+
+def persistent_pattern(value: str) -> str:
+    pattern = exact_pattern(value)
+    return "\\" + pattern if value.startswith(("=", "~", "!")) else pattern
 
 
 @dataclass
@@ -112,13 +93,25 @@ class RuleSet:
                     continue
                 if rule.tool.casefold() != friendly.casefold():
                     continue
+                matcher = rule.matcher
                 if (
                     command
                     and decision is Decision.ALLOW
                     and _SHELL_OPERATORS.search(target)
-                    and rule.pattern != exact_pattern(target)
                 ):
-                    continue
-                if match_pattern(rule.pattern, target, command=command):
+                    is_exact = (
+                        matcher.value == target
+                        if matcher is not None and matcher.kind == "exact"
+                        else (matcher is None or matcher.kind == "glob")
+                        and rule.pattern
+                        in (exact_pattern(target), persistent_pattern(target))
+                    )
+                    if not is_exact:
+                        continue
+                if (
+                    matcher.matches(target, command=command)
+                    if matcher is not None
+                    else match_pattern(rule.pattern, target, command=command)
+                ):
                     return decision
         return None

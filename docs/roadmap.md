@@ -18,7 +18,7 @@ Zhisway 当前聚焦终端编程助手，后续将扩展为桌面通用助手。
 | 08 记忆系统 | 加载项目指令，支持会话存档与恢复、自动笔记和主动召回。 | [设计](superpowers/sprint-08-记忆系统/设计.md) · [实施计划](superpowers/sprint-08-记忆系统/实施计划.md) | 会话恢复与正文主动召回已用两种 DeepSeek 协议验收。Windows ConPTY 两入口覆盖 12 个场景，含本机模拟的五轮提取、忙时切换和长档压缩。图形窗口操作待验 · [验收记录](superpowers/sprint-08-记忆系统/验收记录.md) |
 | 09 内置命令 | 统一命令注册、帮助、补全和分发，支持会话与笔记管理，按检查点恢复文件、对话或两者。 | [设计](superpowers/sprint-09-内置命令/设计.md) · [实施计划](superpowers/sprint-09-内置命令/实施计划.md) | 两个终端入口已验收三种回退与重启恢复。两套 DeepSeek 协议完成真实审查回合，图形窗口操作待验 · [验收记录](superpowers/sprint-09-内置命令/验收记录.md) |
 | 10 技能系统 | 三层技能目录、授权安装、两阶段激活、三档隔离背景和 Markdown、MCP 命令。 | [设计](superpowers/sprint-10-技能系统/设计.md) · [实施计划](superpowers/sprint-10-技能系统/实施计划.md) | 两个终端入口通过 ConPTY 验收。两种 DeepSeek 协议均实测自然语言激活和 `full` 隔离。公开 GitHub 和单文件安装已验证，Skills.sh 完整公网安装及图形窗口交互待复验 · [验收记录](superpowers/sprint-10-技能系统/验收记录.md) |
-| 11 生命周期钩子 | 在约定的生命周期事件运行钩子并处理结果。 | — | 待设计 |
+| 11 生命周期钩子 | 在 11 个生命周期事件上运行钩子，支持前置拦截、提示注入、授权的 Shell 与 HTTP 动作。 | [设计](superpowers/sprint-11-生命周期钩子/设计.md) | 设计待确认 |
 | 12 子 Agent | 创建子 Agent，把独立任务的执行结果交还主 Agent。 | — | 待设计 |
 | 13 Worktree | 用 Git 工作树隔离并行开发的变更。 | — | 待设计 |
 | 14 Agent Teams | 组织长期协作的成员、任务及消息。 | — | 待设计 |
