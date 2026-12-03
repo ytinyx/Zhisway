@@ -106,17 +106,23 @@ pre { margin: 0; }
 .empty-action { margin-top: 20px; }
 .chat-transcript { position: relative; display: flex; flex: 1; min-height: 0; flex-direction: column; }
 .chat-width-guides {
-  --chat-content-edge: calc(50% + var(--chat-content-width) / 2);
+  --chat-gutter: calc(50% - var(--chat-content-width) / 2);
+  --chat-content-edge: calc(100% - var(--chat-gutter));
   position: absolute; inset: 0; pointer-events: none;
 }
 .chat-width-guides .pane-resizer { pointer-events: auto; }
+.chat-width-guides .pane-resizer::after { width: 3px; height: 42px; }
 .chat-width-guides .chat-width-left {
   /* Move into the gutter on wide layouts and keep a gap to the sidebar grip on narrow layouts. */
-  right: calc(var(--chat-content-edge) + clamp(0px, 50% - var(--chat-content-width) / 2 - 23px, 16px));
+  right: calc(var(--chat-content-edge) + clamp(0px, var(--chat-gutter) - 23px, 16px));
   width: 16px;
 }
-.chat-width-guides .chat-width-left::after { width: 3px; height: 42px; }
-.chat-width-right { left: var(--chat-content-edge); }
+.chat-width-guides .chat-width-right {
+  /* Keep the transcript scrollbar reachable when there is little room for the grip. */
+  --chat-right-grip-room: calc(var(--chat-gutter) - 16px);
+  left: calc(var(--chat-content-edge) + clamp(0px, var(--chat-right-grip-room) - 16px, 16px));
+  width: clamp(0px, var(--chat-right-grip-room), 16px);
+}
 .chat-scroll { flex: 1; min-height: 0; overflow: auto; scrollbar-gutter: stable both-edges; }
 .messages { width: var(--chat-content-width); margin: 28px auto 16px; }
 .messages > * { margin: 0 0 16px; }

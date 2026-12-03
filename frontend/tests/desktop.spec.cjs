@@ -520,13 +520,22 @@ test('Windows Electron resizes centered chat content independently of the workbe
     assert.equal(await left.count(), 1, 'the transcript has its own left resize handle')
     assert.equal(await right.count(), 1, 'the transcript has its own right resize handle')
     const chatLeftGrip = await left.boundingBox()
+    const chatRightGrip = await right.boundingBox()
     const outerLeftGrip = await page.getByRole('separator', { name: '调整工作区侧栏宽度', exact: true }).boundingBox()
     const messages = await page.locator('.messages').boundingBox()
-    assert.ok(chatLeftGrip.width >= 15, 'the chat grip has a wider pointer target')
+    assert.ok(chatLeftGrip.width >= 15, 'the left chat grip has a wider pointer target')
+    assert.ok(chatRightGrip.width >= 15, 'the right chat grip has a wider pointer target')
     assert.ok(messages.x - chatLeftGrip.x - chatLeftGrip.width >= 12,
-      'the chat grip sits apart from the message column in a wide window')
+      'the left chat grip sits apart from the message column in a wide window')
+    assert.ok(chatRightGrip.x - messages.x - messages.width >= 12,
+      'the right chat grip sits apart from the message column in a wide window')
     assert.ok(chatLeftGrip.x >= outerLeftGrip.x + outerLeftGrip.width,
       'the chat grip does not overlap the workbench splitter')
+    const markerSize = handle => handle.evaluate(node => {
+      const marker = getComputedStyle(node, '::after')
+      return { width: marker.width, height: marker.height }
+    })
+    assert.deepEqual(await markerSize(right), await markerSize(left), 'the chat grips have matching visual markers')
     await page.mouse.move(70, 25)
     assert.deepEqual(await Promise.all([left, right].map(gripOpacity)), [0, 0], 'chat grip markers are hidden at rest')
     await left.hover()
@@ -534,6 +543,11 @@ test('Windows Electron resizes centered chat content independently of the workbe
     assert.equal(await gripOpacity(right), 0, 'hover reveals only the targeted grip')
     await page.mouse.move(70, 25)
     await waitForGrip(page, left, false)
+    await right.hover()
+    await waitForGrip(page, right, true)
+    assert.equal(await gripOpacity(left), 0, 'hovering the right grip leaves the left hidden')
+    await page.mouse.move(70, 25)
+    await waitForGrip(page, right, false)
     await left.press('Tab')
     assert.equal(await right.evaluate(node => node.matches(':focus-visible')), true)
     await waitForGrip(page, right, true)
@@ -568,6 +582,13 @@ test('Windows Electron resizes centered chat content independently of the workbe
     await button(page, '本轮变更').click()
     const dockedChat = await geometry('.chat-main')
     assert.ok(await contentWidth() < widest, 'docked review limits the available content width')
+    const scrollbarStart = await page.locator('.chat-scroll').evaluate(node => {
+      const trackWidth = Math.max(15, (node.offsetWidth - node.clientWidth) / 2)
+      return node.getBoundingClientRect().right - trackWidth
+    })
+    const fittedGrip = await right.boundingBox()
+    assert.ok(fittedGrip.x + fittedGrip.width <= scrollbarStart + 0.5,
+      'the right chat grip leaves the vertical scrollbar usable beside a docked review')
     await button(page, '关闭审阅栏').click()
     assert.ok(Math.abs(await contentWidth() - widest) < 2, 'closing the review restores the requested width')
     await page.reload()
