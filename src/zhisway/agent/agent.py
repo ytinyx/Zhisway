@@ -17,6 +17,8 @@ from ..compact.token import (
 )
 from ..config import effective_context_window
 from ..conversation import Conversation
+from ..hooks.engine import HookEngine, HookScope, HookState
+from ..hooks.events import Event as HookEvent
 from ..llm import (
     ROLE_TOOL,
     Message,
@@ -36,7 +38,9 @@ from ..mcp.search import ToolSearch
 from ..mcp.tool import registered_server
 from ..memory import render_recall
 from ..permission import Decision, Mode, Outcome
+from ..permission.blacklist import hits_blacklist
 from ..permission.engine import Engine
+from ..permission.sandbox import search_pattern_is_relative
 from ..prompt import build_system_prompt
 from ..prompt.environment import gather_environment
 from ..prompt.reminder import deferred_tool_reminder, plan_reminder
@@ -86,6 +90,7 @@ class Agent:
         ancestors: tuple[str, ...] = (),
         scope_limit: frozenset[str] | None = None,
         delegated_args: str | None = None,
+        hooks: HookEngine | None = None,
     ) -> None:
         self._provider = provider
         self._base_registry = registry
@@ -100,6 +105,8 @@ class Agent:
         self._ancestors = ancestors
         self._scope_limit = scope_limit
         self._delegated_args = delegated_args
+        self._hooks = hooks
+        self._hook_scope: HookScope | None = None
 
     async def run(
         self,
@@ -114,6 +121,12 @@ class Agent:
     ) -> AsyncGenerator[Event, None]:
         guard = self._runtime.lock if self._runtime is not None else nullcontext()
         async with guard:
+            scope = (
+                HookScope()
+                if self._hooks is not None and self._runtime is not None
+                else None
+            )
+            self._hook_scope = scope
             if skill is not None and skill.mode == "fork":
                 stream = self._run_explicit_fork(
                     conv, question, skill, skill_args or "", mode, cancel
@@ -127,15 +140,151 @@ class Agent:
                 active.refresh(self._skills.versions())
                 if skill is not None and skill.mode == "inline":
                     active.activate(skill, question)
-            async with aclosing(stream) as events:
-                async for event in events:
-                    if self._runtime and self._runtime.archive_notice:
-                        notice, self._runtime.archive_notice = (
-                            self._runtime.archive_notice,
-                            "",
-                        )
-                        yield Event(notice=notice)
-                    yield event
+            try:
+                iteration = 1
+                async with aclosing(stream) as events:
+                    async for event in events:
+                        if self._runtime and self._runtime.archive_notice:
+                            notice, self._runtime.archive_notice = (
+                                self._runtime.archive_notice,
+                                "",
+                            )
+                            yield Event(notice=notice)
+                        iteration = event.iter or iteration
+                        if not self._ancestors:
+                            await self._observe_hook_event(
+                                event, mode, cancel, iteration
+                            )
+                        if event.approval and cancel is not None and cancel.is_set():
+                            continue
+                        yield event
+            except asyncio.CancelledError:
+                if self._runtime is not None and self._hooks is not None:
+                    await self._runtime.hook_state.cancel_tasks(scope=self._hook_scope)
+                raise
+            finally:
+                if scope is not None:
+                    scope.close()
+                if (
+                    cancel is not None
+                    and cancel.is_set()
+                    and self._runtime is not None
+                    and self._hooks is not None
+                ):
+                    await self._runtime.hook_state.cancel_tasks(scope=self._hook_scope)
+                self._hook_scope = None
+
+    async def _observe_hook_event(
+        self, event: Event, mode: Mode, cancel: asyncio.Event | None, iteration: int
+    ) -> None:
+        try:
+            if event.approval is not None:
+                await self._hook(
+                    HookEvent.NOTIFICATION,
+                    mode,
+                    cancel,
+                    kind="approval",
+                    detail=event.approval.name,
+                )
+            elif event.err is not None:
+                await self._hook(
+                    HookEvent.NOTIFICATION,
+                    mode,
+                    cancel,
+                    kind="stream_error",
+                    detail=str(event.err),
+                )
+            elif event.done and event.outcome == "success":
+                await self._hook(HookEvent.STOP, mode, cancel, iteration=iteration)
+        except _TurnCancelled:
+            return
+
+    async def _hook(
+        self,
+        event: HookEvent,
+        mode: Mode,
+        cancel: asyncio.Event | None,
+        *,
+        scope: HookScope | None = None,
+        **fields: Any,
+    ) -> str | None:
+        runtime, hooks = self._runtime, self._hooks
+        owner = scope or self._hook_scope
+        if runtime is None or hooks is None or owner is None or not hooks.rules[event]:
+            return None
+        return await _interruptible(
+            hooks.dispatch(
+                event,
+                runtime.hook_state,
+                owner,
+                runtime.session.session_id,
+                str(mode),
+                **fields,
+            ),
+            cancel,
+        )
+
+    async def _attempt_hooks(
+        self,
+        question: str,
+        mode: Mode,
+        cancel: asyncio.Event | None,
+        iteration: int,
+        attempt: int,
+    ) -> tuple[str, ...]:
+        if self._hooks is None or self._ancestors:
+            return ()
+        scope = HookScope(parent=self._hook_scope)
+        try:
+            await self._hook(
+                HookEvent.PRE_USER_MESSAGE,
+                mode,
+                cancel,
+                scope=scope,
+                prompt=question,
+                iteration=iteration,
+                attempt=attempt,
+            )
+            await asyncio.sleep(0)
+            return scope.take()
+        finally:
+            scope.close()
+
+    def _take_hook_notes(self, *, session: bool = False) -> tuple[str, ...]:
+        if self._hooks is None or self._runtime is None:
+            return ()
+        notes = self._runtime.hook_state.waiting.take() if session else ()
+        return notes + (self._hook_scope.take() if self._hook_scope is not None else ())
+
+    def _fit_hook_notes(
+        self,
+        standard: str,
+        notes: tuple[str, ...],
+        messages: list[Message],
+        system: System,
+        definitions: list[ToolDefinition],
+    ) -> str:
+        runtime = self._runtime
+        if not notes or runtime is None:
+            return standard
+        budget = remaining_message_bytes(
+            messages, runtime.context_window - MANUAL_SAFETY_MARGIN
+        )
+        budget -= request_overhead_bytes(system, definitions, standard)
+        return self._with_hook_notes(standard, notes, budget)
+
+    @staticmethod
+    def _with_hook_notes(
+        standard: str, notes: tuple[str, ...], budget: int = 65536
+    ) -> str:
+        prefix, suffix = "<hook-reminder>\n", "\n</hook-reminder>"
+        size = budget - len(prefix) - len(suffix) - 2
+        if not notes or size <= 0:
+            return standard
+        body = (
+            "\n\n".join(notes).encode("utf-8")[:size].decode("utf-8", errors="ignore")
+        )
+        return "\n\n".join(filter(None, (standard, prefix + body + suffix)))
 
     async def _run(
         self,
@@ -187,6 +336,20 @@ class Agent:
                 if iteration > 1 and runtime and (runtime.memory or self._skills):
                     system = await self._system_with_index(system.environment, cancel)
                 scoped_system = self._skill_system(system)
+                first = iteration == 1 and not self._ancestors
+                initial_notes = (
+                    runtime.hook_state.waiting.ready()
+                    if first and runtime and self._hooks
+                    else ()
+                )
+                base_notes = self._take_hook_notes()
+                prompt = question if skill_args is None else skill_args
+                attempt_notes = await self._attempt_hooks(
+                    prompt, mode, cancel, iteration, 1
+                )
+                reminder = self._with_hook_notes(
+                    reminder, initial_notes + base_notes + attempt_notes
+                )
                 overhead = request_overhead_bytes(scoped_system, definitions, reminder)
                 async with aclosing(
                     self._manage(
@@ -196,6 +359,7 @@ class Agent:
                         cancel,
                         overhead=overhead,
                         turn_id=turn.id,
+                        mode=mode,
                     )
                 ) as updates:
                     async for update in updates:
@@ -203,8 +367,26 @@ class Agent:
                 for attempt in range(2):
                     if cancel is not None and cancel.is_set():
                         raise _TurnCancelled
+                    if attempt:
+                        base_notes += self._take_hook_notes()
+                        attempt_notes = await self._attempt_hooks(
+                            prompt, mode, cancel, iteration, attempt + 1
+                        )
                     messages = staged.messages()
                     reminder = self._with_restore_reminder(standard)
+                    session_notes = (
+                        runtime.hook_state.waiting.ready()
+                        if first and not attempt and runtime and self._hooks
+                        else ()
+                    )
+                    base_notes = session_notes + base_notes + self._take_hook_notes()
+                    reminder = self._fit_hook_notes(
+                        reminder,
+                        base_notes + attempt_notes,
+                        messages,
+                        scoped_system,
+                        definitions,
+                    )
                     reminder = self._fit_recall(
                         messages, scoped_system, definitions, reminder, entries
                     )
@@ -227,6 +409,8 @@ class Agent:
                         purpose="skill_fork" if self._ancestors else "chat",
                     )
                     if runtime:
+                        if session_notes:
+                            runtime.hook_state.waiting.take()
                         runtime.restore_reminder = ""
                     pieces: list[str] = []
                     calls: list[ToolCall] = []
@@ -262,6 +446,7 @@ class Agent:
                                 system, definitions, standard
                             ),
                             turn_id=turn.id,
+                            mode=mode,
                         )
                     ) as updates:
                         async for update in updates:
@@ -363,6 +548,15 @@ class Agent:
                         call = calls[index]
                         bound = self._bind_call(call)
                         executable[index] = bound
+                        try:
+                            refusal = await self._pre_tool_hook(
+                                bound, published, mode, cancel
+                            )
+                        except _TurnCancelled:
+                            break
+                        if refusal:
+                            refused[index] = Result(refusal, is_error=True)
+                            continue
                         decision, reason = self._check_permission(
                             mode, bound or call, published=published
                         )
@@ -482,6 +676,21 @@ class Agent:
                         results.append(
                             ToolResult(calls[index].id, result.content, result.is_error)
                         )
+                        if (
+                            calls[index].name in published
+                            and result.content != NOTICE_CANCELLED
+                        ):
+                            try:
+                                await self._hook(
+                                    HookEvent.POST_TOOL_USE,
+                                    mode,
+                                    cancel,
+                                    **self._tool_hook_fields(bound or calls[index]),
+                                    tool_result=result.content,
+                                    is_error=result.is_error,
+                                )
+                            except _TurnCancelled:
+                                pass
                         yield Event(tool=ToolEvent(Phase.END, name, args, result))
                 if cancel is not None and cancel.is_set():
                     break
@@ -550,7 +759,7 @@ class Agent:
             yield Event(notice=result.content, done=True)
         else:
             await turn.finish(result.content, "success")
-            yield Event(done=True)
+            yield Event(done=True, outcome="success")
 
     async def _load_skill(
         self,
@@ -647,6 +856,7 @@ class Agent:
             return
         provider = self._provider
         child_session = None
+        child_runtime = None
         child_window = runtime.context_window
         child_profiles = profiles
         try:
@@ -729,6 +939,7 @@ class Agent:
                 child_session,
                 child_window,
                 instructions=runtime.instructions,
+                hook_state=HookState(seen=runtime.hook_state.seen),
             )
             child = Agent(
                 provider,
@@ -743,6 +954,7 @@ class Agent:
                 ancestors=(*self._ancestors, skill.name),
                 scope_limit=allowed,
                 delegated_args=args,
+                hooks=self._hooks,
             )
             child_conv = Conversation.from_messages(messages)
             async with aclosing(
@@ -779,6 +991,8 @@ class Agent:
         except (SkillError, ProviderError, OSError) as error:
             yield Result(mask_credentials(str(error), self._secrets), is_error=True)
         finally:
+            if child_runtime is not None:
+                await child_runtime.hook_state.cancel_tasks()
             if provider is not self._provider:
                 await provider.aclose()
             if child_session is not None:
@@ -939,18 +1153,32 @@ class Agent:
         if self._runtime is None:
             return
         async with self._runtime.lock:
+            state = self._runtime.hook_state
+            scope = HookScope(parent=state.waiting)
             try:
                 overhead = await self.request_overhead(mode, cancel)
                 definitions = self._definitions(mode)
                 async with aclosing(
                     self._manage(
-                        conv, definitions, TriggerKind.MANUAL, cancel, overhead=overhead
+                        conv,
+                        definitions,
+                        TriggerKind.MANUAL,
+                        cancel,
+                        overhead=overhead,
+                        mode=mode,
+                        hook_scope=scope,
                     )
                 ) as updates:
                     async for update in updates:
                         yield update
             except _TurnCancelled:
+                await state.cancel_tasks(scope=scope)
                 yield CompactEvent(TriggerKind.MANUAL, 0, error="已取消压缩")
+            else:
+                await asyncio.sleep(0)
+                state.waiting.pending.extend(scope.pending)
+            finally:
+                scope.close()
 
     async def _manage(
         self,
@@ -961,6 +1189,8 @@ class Agent:
         *,
         overhead: int,
         turn_id: str | None = None,
+        mode: Mode = Mode.DEFAULT,
+        hook_scope: HookScope | None = None,
     ) -> AsyncGenerator[CompactEvent, None]:
         runtime = self._runtime
         if runtime is None:
@@ -984,6 +1214,14 @@ class Agent:
                 change := await _interruptible(anext(updates, None), cancel)
             ) is not None:
                 if isinstance(change, CompactEvent):
+                    if not self._ancestors:
+                        await self._hook(
+                            HookEvent.PRE_COMPACT,
+                            mode,
+                            cancel,
+                            scope=hook_scope,
+                            trigger=trigger.value,
+                        )
                     yield change
                 else:
                     conv.replace_messages(change.messages)
@@ -998,8 +1236,60 @@ class Agent:
                     if change.compacted or change.anchor_invalidated:
                         runtime.reset_anchor()
                     if change.event is not None:
+                        if not self._ancestors:
+                            await self._hook(
+                                HookEvent.POST_COMPACT,
+                                mode,
+                                cancel,
+                                scope=hook_scope,
+                                trigger=trigger.value,
+                                before_tokens=change.before_tokens,
+                                after_tokens=change.after_tokens,
+                                outcome="success" if change.compacted else "error",
+                            )
                         yield change.event
                     return
+
+    @staticmethod
+    def _tool_hook_fields(call: ToolCall) -> dict:
+        try:
+            params = parse_arguments(call.input)
+        except (TypeError, ValueError):
+            params = {}
+        return {"tool_name": call.name, "tool_call_id": call.id, "tool_input": params}
+
+    async def _pre_tool_hook(
+        self,
+        call: ToolCall | None,
+        published: set[str],
+        mode: Mode,
+        cancel: asyncio.Event | None,
+    ) -> str | None:
+        if (
+            self._hooks is None
+            or not self._hooks.rules[HookEvent.PRE_TOOL_USE]
+            or call is None
+            or call.name not in published
+            or self._registry.get(call.name) is None
+            or self._registry.argument_error(call.name, call.input) is not None
+            or (mode is Mode.PLAN and not self._registry.is_read_only(call.name))
+        ):
+            return None
+        fields = self._tool_hook_fields(call)
+        params = fields["tool_input"]
+        if call.name == "bash" and hits_blacklist(params["command"]):
+            return None
+        if call.name in ("glob", "grep"):
+            name = "pattern" if call.name == "glob" else "glob"
+            pattern = params.get(name, "")
+            if not isinstance(pattern, str) or not search_pattern_is_relative(pattern):
+                return None
+        if call.name == "install_skill":
+            try:
+                source_origin(params["source"])
+            except SkillError:
+                return None
+        return await self._hook(HookEvent.PRE_TOOL_USE, mode, cancel, **fields)
 
     def _check_permission(
         self, mode: Mode, call: ToolCall, *, published: set[str] | None = None

@@ -9,6 +9,7 @@ from ..compact.state import (
     SessionContext,
 )
 from ..compact.token import usage_anchor
+from ..hooks.engine import HookState
 from ..llm import Provider, ToolCall, Usage
 from ..memory import MemoryManager, TurnSnapshot
 from ..permission.sandbox import project_target
@@ -35,6 +36,7 @@ class SessionRuntime:
 
     writer: SessionWriter | None = None
     active_skills: ActiveSkills = field(default_factory=ActiveSkills)
+    hook_state: HookState = field(default_factory=HookState, repr=False)
     instructions: str = ""
     memory: MemoryManager | None = None
     scheduler: ExtractionScheduler = field(

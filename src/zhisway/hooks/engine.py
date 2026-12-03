@@ -20,11 +20,15 @@ _EXECUTABLE = {"shell", "http"}
 class HookScope:
     pending: list[tuple[int, str]] = field(default_factory=list)
     closed: bool = False
+    parent: "HookScope | None" = None
 
     def take(self) -> tuple[str, ...]:
-        result = tuple(text for _, text in sorted(self.pending))
+        result = self.ready()
         self.pending.clear()
         return result
+
+    def ready(self) -> tuple[str, ...]:
+        return tuple(text for _, text in sorted(self.pending))
 
     def close(self) -> None:
         self.closed = True
@@ -51,7 +55,7 @@ class HookState:
         selected = [
             task
             for task, (owner, rule) in self.jobs.items()
-            if (scope is None or owner is scope)
+            if (scope is None or owner is scope or owner.parent is scope)
             and (not project or rule.project)
             and (not execution or rule.action.kind in _EXECUTABLE)
         ]
