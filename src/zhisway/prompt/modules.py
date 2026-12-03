@@ -62,9 +62,9 @@ def fixed_modules() -> list[Module]:
     ]
 
 
-def optional_modules() -> list[Module]:
+def optional_modules(instructions: str = "", memory: str = "") -> list[Module]:
     return [
-        Module("自定义指令", 80, ""),
+        Module("自定义指令", 80, instructions),
         Module("已激活 Skill", 90, ""),
-        Module("长期记忆", 100, ""),
+        Module("长期记忆", 100, memory),
     ]

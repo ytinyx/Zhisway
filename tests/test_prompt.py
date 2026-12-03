@@ -1,6 +1,7 @@
 import os
 import platform
 import subprocess
+from hashlib import sha256
 
 import pytest
 
@@ -45,6 +46,28 @@ def test_stable_prompt_accepts_an_additional_ordered_module():
         "结束前核对变更。",
         *sections[4:],
     ]
+
+
+def test_empty_optional_modules_preserve_the_system_prompt_snapshot():
+    snapshot = "d80e726ccf5557d13dfff566461496f7fabfddd216063b0e5229444da4622d91"
+
+    assert sha256(build_system_prompt("", "").encode()).hexdigest() == snapshot
+
+
+def test_custom_instructions_and_memory_use_their_reserved_slots():
+    assigned = {
+        module.name: (module.priority, module.content)
+        for module in optional_modules("项目约定", "长期笔记")
+    }
+    assert assigned["自定义指令"] == (80, "项目约定")
+    assert assigned["长期记忆"] == (100, "长期笔记")
+    original = build_system_prompt()
+
+    assert build_system_prompt("项目约定", "长期笔记") == (
+        original + "\n\n项目约定\n\n长期笔记"
+    )
+    assert build_system_prompt(memory="长期笔记") == original + "\n\n长期笔记"
+    assert build_system_prompt(instructions="项目约定") == original + "\n\n项目约定"
 
 
 @pytest.mark.parametrize(
