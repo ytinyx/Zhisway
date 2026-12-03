@@ -682,6 +682,14 @@ test('Windows Electron previews sidebar entries and keeps workspace actions sepa
     await session.waitFor()
 
     const project = button(page, '侧栏样例')
+    const activeFolder = { color: 'rgb(120, 180, 245)', outline: 'M3 18V6h6l2 3h9v2M3 18h16l2-7H5z' }
+    const inactiveFolder = { color: 'rgb(161, 169, 181)', outline: 'M3 7h7l2 3h9v9H3z' }
+    const folderStyle = name => button(page, name).locator('svg').first().evaluate(svg => ({
+      color: getComputedStyle(svg).color,
+      outline: svg.querySelector('path').getAttribute('d'),
+    }))
+    assert.deepEqual(await folderStyle('侧栏样例'), activeFolder, 'the selected workspace has a blue open folder')
+
     const preview = page.locator('[data-sidebar-overlay="preview"]')
     await page.mouse.move(600, 70)
     const idleProject = await project.boundingBox()
@@ -736,6 +744,20 @@ test('Windows Electron previews sidebar entries and keeps workspace actions sepa
     await session.waitFor()
     await button(page, '工作区操作：侧栏改名').click()
     await menu.getByRole('menuitem', { name: '取消置顶', exact: true }).waitFor()
+
+    await page.keyboard.press('Escape')
+    const other = path.join(temp, '另一工作区')
+    await fixtureWorkspace(other, model.port)
+    await pick(app, page, other)
+    const selectedWorkspace = page.locator('.workspace-row.selected .project')
+    await selectedWorkspace.filter({ hasText: '另一工作区' }).waitFor()
+    assert.deepEqual(await folderStyle('侧栏改名'), inactiveFolder, 'switching away restores the gray closed folder')
+    assert.deepEqual(await folderStyle('另一工作区'), activeFolder)
+    await page.locator('.session-row').filter({ hasText: sessionTitle }).click()
+    await session.waitFor()
+    await selectedWorkspace.filter({ hasText: '侧栏改名' }).waitFor()
+    assert.deepEqual(await folderStyle('侧栏改名'), activeFolder)
+    assert.deepEqual(await folderStyle('另一工作区'), inactiveFolder)
   } finally {
     if (app) await app.evaluate(({ app }) => app.exit(0)).catch(() => {})
     model.close()

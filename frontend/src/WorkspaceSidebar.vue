@@ -216,10 +216,12 @@ onBeforeUnmount(() => {
     <p v-if="error" class="sidebar-error" role="alert">{{ error }}</p>
     <section v-for="item in workspaces" :key="item.id">
       <div class="workspace-row" :class="{ selected: item.id === selectedWorkspace, 'menu-open': overlay?.kind === 'menu' && overlay.workspace.id === item.id }">
-        <button type="button" class="project" :aria-describedby="describedBy(item)" @click="select(item.id)"
+        <button type="button" class="project" :aria-current="item.id === selectedWorkspace ? 'true' : undefined"
+                :aria-describedby="describedBy(item)" @click="select(item.id)"
                 @pointerenter="preview($event, item)" @pointerleave="clearPreview" @focus="preview($event, item)" @blur="clearPreview"
                 @keydown.esc="closePreviewOnEscape">
-          <Icon name="folder" /><span>{{ item.label }}</span><Icon v-if="item.pinned" class="workspace-pin" name="pin" />
+          <Icon :name="item.id === selectedWorkspace ? 'folder-open' : 'folder'" class="workspace-folder" />
+          <span>{{ item.label }}</span><Icon v-if="item.pinned" class="workspace-pin" name="pin" />
         </button>
         <div class="workspace-actions">
           <button type="button" class="icon-button workspace-more" :aria-label="'工作区操作：' + item.label"

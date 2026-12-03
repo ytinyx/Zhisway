@@ -101,8 +101,8 @@ pre { margin: 0; }
 .project .workspace-pin { width: 12px; height: 12px; color: #a9bcd1; }
 .sidebar-error { color: #d3ae86; font-size: 12px; margin: 0 4px 8px; overflow-wrap: anywhere; }
 .project span, .session-row span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.project svg { color: #a1a9b5; }
-.workspace-row.selected .project svg { color: #b4c4d9; }
+.workspace-folder { width: 18px; height: 18px; color: #a1a9b5; }
+.workspace-row.selected .workspace-folder { color: #78b4f5; }
 .workspace-sidebar ul { margin: 3px 0 7px 11px; padding: 0 0 0 10px; border-left: 1px solid #292b2f; list-style: none; }
 .session-row { display: flex; justify-content: space-between; gap: 4px; width: 100%; min-height: 32px; padding: 4px 8px; text-align: left; font-size: 13px; color: #bfc2ca; }
 .session-row.selected { background: #292d34; color: #eff2f7; }
