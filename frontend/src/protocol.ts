@@ -140,6 +140,7 @@ interface Bridge {
   bootstrap(): Response<{ workspaces: Workspace[]; runtime: Runtime }>
   pickWorkspace(): Response<Workspace | null>
   reloadWorkspace(wid: string): Response<Workspace>
+  openWorkspaceFolder(wid: string): Response<null>
   listSessions(wid: string): Response<SessionRow[]>
   createSession(wid: string, key: string): Response<{ id: string }>
   getSession(wid: string, sid: string): Response<SessionDetail>

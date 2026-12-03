@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain } = require('electron')
+const { app, BrowserWindow, dialog, ipcMain, shell } = require('electron')
 const fs = require('node:fs/promises')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
@@ -119,6 +119,14 @@ function handlers() {
     // Reload only paths already selected in this host.
     const directory = selectedPaths.get(identifier(id))
     return directory ? register(directory) : { ok: false, message: '工作区未登记。' }
+  })
+  handle('openWorkspaceFolder', async id => {
+    const directory = selectedPaths.get(identifier(id))
+    if (!directory) return { ok: false, message: '工作区未登记。' }
+    const entry = await fs.stat(directory).catch(() => null)
+    if (!entry?.isDirectory()) return { ok: false, message: '工作区文件夹不可用。' }
+    const failure = await shell.openPath(directory)
+    return failure ? { ok: false, message: '无法打开工作区文件夹。' } : { ok: true, value: null }
   })
   handle('listSessions', wid => backend.request(ws(wid) + '/sessions'))
   handle('createSession', (wid, requestId) =>

@@ -10,6 +10,11 @@ const shapes: Record<string, string> = {
   send: 'M12 19V5m-6.5 6.5L12 5l6.5 6.5', close: 'm6 6 12 12M18 6 6 18',
   shield: 'm12 3 8 3v5c0 4.5-3 7.7-8 10-5-2.3-8-5.5-8-10V6zM8.5 12l2.2 2.3 4.7-5',
   code: 'm9 7-5 5 5 5m6-10 5 5-5 5m-4 4 2-18',
+  more: 'M5 12h.1m6.9 0h.1m6.9 0h.1',
+  chat: 'M5 5h14v10H9l-4 4z',
+  pin: 'm14 3 7 7-3 1-3 4v3l-4-4-5 5-1-1 5-5-4-4h3l4-3z',
+  edit: 'm14 6 4 4M4 16 16 4a2 2 0 0 1 4 4L8 20H4z',
+  'folder-open': 'M3 18V6h6l2 3h9v2M3 18h16l2-7H5z',
 }
 </script>
 

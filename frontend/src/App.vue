@@ -6,6 +6,8 @@ import ReviewPane from './ReviewPane.vue'
 import ApprovalCard from './ApprovalCard.vue'
 import ToolReceipt from './ToolReceipt.vue'
 import PaneResizeHandle from './PaneResizeHandle.vue'
+import WorkspaceSidebar from './WorkspaceSidebar.vue'
+import { useWorkspacePresentation } from './workspacePresentation'
 import { usePaneSize } from './paneSizePreference'
 import { resolvePaneWidths } from './paneWidths'
 import { useDesktop } from './useDesktop'
@@ -22,7 +24,6 @@ const {
 } = useDesktop()
 const md = new MarkdownIt({ html: false, linkify: false, typographer: false })
 md.disable(['image', 'link', 'autolink'])
-const query = ref('')
 const width = ref(innerWidth)
 const sidebar = ref(innerWidth > 760)
 const chat = ref<HTMLElement>()
@@ -36,6 +37,8 @@ const reviewTab = ref<'request' | 'changes' | null>(null)
 const { size: sidebarWidth, save: saveSidebarWidth } = usePaneSize('sidebar-width')
 const { size: reviewWidth, save: saveReviewWidth, reset: resetReviewWidth } = usePaneSize('review-width')
 const { size: chatWidth, save: saveChatWidth, reset: resetChatWidth } = usePaneSize('chat-content-width')
+const workspacePresentation = useWorkspacePresentation()
+const presentedWorkspaces = computed(() => workspacePresentation.present(workspaces.value))
 const fittedReviewWidth = ref<number>()
 const paneWidths = computed(() => resolvePaneWidths({
   viewport: width.value,
@@ -111,12 +114,6 @@ function applyReviewWidth(value: number) {
 function restoreReviewWidth() {
   fittedReviewWidth.value = undefined
   resetReviewWidth()
-}
-function list(id: string) {
-  return (rows.value[id] ?? []).filter(row => row.title.toLowerCase().includes(query.value.trim().toLowerCase()))
-}
-function sessionLabel(row: { model: string | null; size_bytes: number; modified_at: number }) {
-  return [row.model, row.modified_at ? new Date(row.modified_at * 1000).toLocaleString() : '', row.size_bytes + ' B'].filter(Boolean).join(' · ')
 }
 async function select(id: string, session = '') {
   if (narrow.value) sidebar.value = false
@@ -273,7 +270,7 @@ onBeforeUnmount(() => {
     <header class="topbar">
       <button ref="sidebarButton" type="button" class="icon-button" :aria-label="sidebar ? '收起工作区侧栏' : '展开工作区侧栏'" :aria-expanded="sidebar" @click="toggleSidebar"><Icon name="sidebar" /></button>
       <div class="brand"><img :src="mark" alt=""><strong>知隧</strong></div>
-      <div class="active-heading" v-if="workspace" :title="detail?.operation_path || workspace.operation_path">{{ workspace.name }} <span>/</span> {{ title }}</div>
+      <div class="active-heading" v-if="workspace" :title="detail?.operation_path || workspace.operation_path">{{ workspacePresentation.label(workspace) }} <span>/</span> {{ title }}</div>
       <button v-if="workspace" class="flat changes-toggle" type="button" aria-label="本轮变更" @click="showChanges">本轮变更 <small>{{ changes.length }}</small></button>
       <div class="connection"><i :class="{ connected: ready }" />{{ connecting ? '正在连接' : !ready ? '服务未连接' : reconnecting ? '正在重连' : '本机服务已连接' }}</div>
     </header>
@@ -283,26 +280,10 @@ onBeforeUnmount(() => {
       <aside v-if="sidebar" id="workspace-sidebar" class="workspace-sidebar" :class="{ drawer: narrow }" aria-label="工作区"
              :style="{ width: paneWidths.sidebar.width + 'px' }"
              :role="narrow ? 'dialog' : undefined" :aria-modal="narrow || undefined">
-        <div class="workspace-sidebar-content">
-          <header><span>工作区</span><button class="icon-button" type="button" aria-label="打开工作区" title="打开工作区" :disabled="!ready" @click="pick"><Icon name="plus" /></button></header>
-          <div class="search"><Icon name="search" /><input v-model="query" type="search" placeholder="搜索会话" aria-label="搜索会话"></div>
-          <section v-for="item in workspaces" :key="item.id">
-            <div class="workspace-row" :class="{ selected: item.id === wid }">
-              <button type="button" class="project" :title="item.path" @click="select(item.id)"><Icon name="folder" /><span>{{ item.name }}</span></button>
-              <button type="button" class="icon-button" :aria-label="'在' + item.name + '新建会话'" title="新建会话" @click="select(item.id)"><Icon name="compose" /></button>
-            </div>
-            <ul>
-              <li v-for="row in list(item.id)" :key="row.session_id">
-                <button type="button" class="session-row" :class="{ selected: item.id === wid && row.session_id === sid }" :title="sessionLabel(row)" @click="select(item.id, row.session_id)">
-                  <span>{{ row.title }}</span><small v-if="active?.workspace_id === item.id && active.session_id === row.session_id"><i class="amber-dot" />{{ active.pending ? '待审批' : '运行中' }}</small>
-                </button>
-              </li>
-              <li v-if="active?.workspace_id === item.id && !rows[item.id]?.some(row => row.session_id === active?.session_id) && !query">
-                <button type="button" class="session-row" @click="busyLink"><span>新会话</span><small><i class="amber-dot" />{{ active.pending ? '待审批' : '运行中' }}</small></button>
-              </li>
-            </ul>
-          </section>
-        </div>
+        <WorkspaceSidebar :workspaces="presentedWorkspaces" :rows="rows" :selected-workspace="wid"
+                          :selected-session="sid" :active="active" :ready="ready"
+                          @pick="pick" @select="select" @toggle-pin="workspacePresentation.togglePin"
+                          @rename="workspacePresentation.rename" />
         <PaneResizeHandle class="sidebar-divider" label="调整工作区侧栏宽度" orientation="vertical"
                           controls="workspace-sidebar" :value="paneWidths.sidebar.width"
                           :min="paneWidths.sidebar.min" :max="paneWidths.sidebar.max"

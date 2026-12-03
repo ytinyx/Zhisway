@@ -1,6 +1,6 @@
 const { contextBridge, ipcRenderer } = require('electron')
 
-const operations = ['bootstrap', 'pickWorkspace', 'reloadWorkspace', 'listSessions', 'createSession',
+const operations = ['bootstrap', 'pickWorkspace', 'reloadWorkspace', 'openWorkspaceFolder', 'listSessions', 'createSession',
   'getSession', 'startRun', 'getRun', 'subscribe', 'unsubscribe', 'approve', 'stop', 'runtime']
 const bridge = Object.fromEntries(operations.map(name => [name, (...args) =>
   ipcRenderer.invoke('desktop:' + name, ...args)]))

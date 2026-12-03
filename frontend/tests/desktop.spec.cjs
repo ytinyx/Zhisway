@@ -662,6 +662,79 @@ test('Windows Electron resizes centered chat content independently of the workbe
   }
 })
 
+test('Windows Electron previews sidebar entries and keeps workspace actions separate from selection', {
+  timeout: 35000, skip: process.platform !== 'win32',
+}, async () => {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'zhisway-sidebar-'))
+  const workspace = path.join(temp, '侧栏样例')
+  const model = await modelFixture()
+  let app
+  try {
+    await fixtureWorkspace(workspace, model.port)
+    const opened = await pilot(path.join(temp, 'profile'))
+    app = opened.app
+    const page = opened.page
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1280, 820))
+    await pick(app, page, workspace)
+    const sessionTitle = '较长的会话标题在工作区侧栏被截断但完整显示在悬浮预览里'
+    await send(page, sessionTitle)
+    const session = page.locator('.session-row.selected').filter({ hasText: sessionTitle })
+    await session.waitFor()
+
+    const project = button(page, '侧栏样例')
+    const preview = page.locator('[data-sidebar-overlay="preview"]')
+    await project.hover()
+    await preview.waitFor({ timeout: 3000 })
+    assert.equal(await preview.getAttribute('role'), 'tooltip')
+    const workspacePreview = await preview.innerText()
+    assert.match(workspacePreview, /1\s*个会话/)
+    assert.ok(workspacePreview.includes(workspace), 'the workspace preview includes the registered path')
+
+    await session.hover()
+    await preview.getByText(sessionTitle, { exact: true }).waitFor()
+    assert.match(await preview.innerText(), /侧栏样例/)
+    await project.hover()
+    await preview.getByText('侧栏样例', { exact: true }).waitFor()
+
+    const actions = button(page, '工作区操作：侧栏样例')
+    assert.equal(await actions.getAttribute('aria-haspopup'), 'menu')
+    await actions.click()
+    const menu = page.getByRole('menu')
+    await menu.waitFor()
+    await preview.waitFor({ state: 'hidden' })
+    assert.equal(await session.count(), 1, 'opening workspace actions does not leave the session')
+    for (const name of ['置顶工作区', '编辑工作区', '在资源管理器中打开', '新建会话']) {
+      assert.equal(await menu.getByRole('menuitem', { name, exact: true }).count(), 1)
+    }
+    await menu.getByRole('menuitem', { name: '置顶工作区', exact: true }).click()
+    await actions.click()
+    await menu.getByRole('menuitem', { name: '取消置顶', exact: true }).waitFor()
+    await menu.getByRole('menuitem', { name: '编辑工作区', exact: true }).click()
+    const editor = page.getByRole('dialog', { name: '编辑工作区' })
+    const name = editor.getByRole('textbox', { name: '工作区名称' })
+    await name.fill('要取消的名称')
+    await name.press('Escape')
+    await editor.waitFor({ state: 'hidden' })
+    await project.waitFor()
+
+    await actions.click()
+    await menu.getByRole('menuitem', { name: '编辑工作区', exact: true }).click()
+    await name.fill('侧栏改名')
+    await button(editor, '保存').click()
+    await button(page, '侧栏改名').waitFor()
+    assert.equal(await session.count(), 1, 'renaming the workspace does not replace the session')
+    await page.reload()
+    await button(page, '侧栏改名').waitFor()
+    await session.waitFor()
+    await button(page, '工作区操作：侧栏改名').click()
+    await menu.getByRole('menuitem', { name: '取消置顶', exact: true }).waitFor()
+  } finally {
+    if (app) await app.evaluate(({ app }) => app.exit(0)).catch(() => {})
+    model.close()
+    await fs.rm(temp, { recursive: true, force: true, maxRetries: 4, retryDelay: 250 })
+  }
+})
+
 test('startup recovers after unavailable Python and rejects another window', {
   timeout: 50000, skip: process.platform !== 'win32',
 }, async () => {
