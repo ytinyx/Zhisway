@@ -17,8 +17,10 @@ from textual.widgets import OptionList, RichLog, Static, TextArea
 from .. import __version__
 from ..agent import ApprovalRequest, Mode
 from ..agent.runtime import ExtractionScheduler, SessionRuntime
-from ..command import CommandRegistry, dispatch, parse_command
+from ..command import Command, CommandRegistry, dispatch, parse_command
 from ..command.builtins import register_builtins
+from ..command.markdown import discover_markdown
+from ..command.mcp_prompts import command_name, prompt_command
 from ..command.skills import dynamic_commands, management_command
 from ..compact.state import SessionContext
 from ..config import ProviderConfig, effective_context_window
@@ -26,6 +28,7 @@ from ..conversation import Conversation
 from ..llm import Provider, Usage
 from ..llm.call_log import ModelCallLog
 from ..mcp.manager import Manager as McpManager
+from ..mcp.prompts import PromptInfo
 from ..memory import MemoryManager
 from ..permission import Outcome
 from ..permission.engine import Engine
@@ -231,6 +234,12 @@ class ZhiswayApp(App[None]):
         self._tools = registry if registry is not None else Registry()
         self._commands = CommandRegistry()
         self._skills = skills
+        self._mcp_manager = mcp_manager
+        self._mcp_definitions: tuple[PromptInfo, ...] = ()
+        self._mcp_prompts: dict[str, PromptInfo] = {}
+        self._markdown_commands: tuple[Command, ...] = ()
+        self._markdown_issues: tuple[str, ...] = ()
+        self._extension_issues: tuple[str, ...] = ()
         if skills is None:
             register_builtins(self._commands)
         else:
@@ -252,7 +261,6 @@ class ZhiswayApp(App[None]):
         self._runtime: SessionRuntime | None = None
         self._instructions = instructions
         self._memory = memory
-        self._mcp_manager = mcp_manager
         self._scheduler = ExtractionScheduler()
         self._scan_task: asyncio.Task[None] | None = None
         self._resume_task: asyncio.Task[None] | None = None
@@ -315,6 +323,10 @@ class ZhiswayApp(App[None]):
                 self._command_ui.output(
                     f"技能 {issue.name}（{issue.source}）：{issue.message}"
                 )
+        for issue in self._extension_issues:
+            self._command_ui.output(issue)
+        if self._mcp_manager is not None:
+            self.set_interval(1, self._update_prompt_commands)
         if self.state is SessionState.SELECTING:
             self.query_one("#chat").display = False
             self.query_one("#providers", OptionList).focus()
@@ -382,6 +394,7 @@ class ZhiswayApp(App[None]):
         await self.submit(event.text)
 
     async def submit(self, text: str) -> None:
+        self._update_prompt_commands()
         if (
             not text.strip()
             or self.state is SessionState.SELECTING
@@ -411,10 +424,48 @@ class ZhiswayApp(App[None]):
             self._start_turn(text)
 
     def _publish_skills(self) -> None:
-        if self._skills is not None:
-            self._commands.replace(
-                "skills", dynamic_commands(self._skills.catalog.items())
+        catalog = self._skills.catalog if self._skills is not None else None
+        if catalog is not None:
+            self._markdown_commands, self._markdown_issues = discover_markdown(
+                catalog.work_dir, catalog.user_home
             )
+        self._update_prompt_commands(force=True)
+
+    def _update_prompt_commands(self, *, force: bool = False) -> None:
+        manager = self._mcp_manager
+        definitions = manager.prompts() if manager is not None else ()
+        if not force and definitions == self._mcp_definitions:
+            return
+        groups: dict[str, list[PromptInfo]] = {}
+        issues = list(self._markdown_issues)
+        for info in definitions:
+            name = command_name(info)
+            if not name:
+                issues.append(f"MCP {info.server} 提示词名称或参数无效")
+                continue
+            groups.setdefault(name, []).append(info)
+        keys = set(self._commands.keys(excluding="extensions"))
+        commands = (
+            list(dynamic_commands(self._skills.catalog.items())) if self._skills else []
+        )
+        keys.update(command.name for command in commands)
+        for command in self._markdown_commands:
+            candidates = {command.name, *command.aliases}
+            if keys & candidates or len(candidates) != 1 + len(command.aliases):
+                issues.append(f"Markdown 命令 /{command.name} 名称或别名冲突")
+            else:
+                commands.append(command)
+                keys.update(candidates)
+        mapping = {}
+        for name, group in sorted(groups.items()):
+            if len(group) != 1 or name in keys:
+                issues.append(f"MCP 命令 /{name} 名称冲突")
+            else:
+                mapping[name] = group[0]
+                commands.append(prompt_command(name, group[0]))
+        self._commands.replace("extensions", commands)
+        self._mcp_definitions, self._mcp_prompts = definitions, mapping
+        self._extension_issues = tuple(issues)
 
     def _start_turn(
         self,

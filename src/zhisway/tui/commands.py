@@ -9,6 +9,7 @@ from rich.text import Text
 from ..agent import Mode
 from ..command import CommandError, CommandUsage
 from ..command.builtins import REVIEW_DIRECTIVE
+from ..command.mcp_prompts import parse_prompt_args
 from ..compact.state import SessionContext
 from ..llm import mask_credentials
 from ..permission import parse_mode
@@ -48,7 +49,12 @@ class TerminalCommands:
         if name.startswith("skill:"):
             self._invoke_skill(name.removeprefix("skill:"), args)
             return
+        if name.startswith("mcp-prompt:"):
+            await self._invoke_mcp_prompt(name.removeprefix("mcp-prompt:"), args)
+            return
         match name:
+            case "markdown-prompt":
+                app._start_turn(args, origin="command")
             case "exit":
                 await app.action_quit()
             case "plan":
@@ -85,17 +91,21 @@ class TerminalCommands:
             case "rewind":
                 await RewindCommands(app, self.output).run(args)
             case "skill":
-                self._manage_skills(args)
+                await self._manage_skills(args)
 
-    def _manage_skills(self, args: str) -> None:
+    async def _manage_skills(self, args: str) -> None:
         service = self.app._skills
         if service is None:
             return
         head, tail = _subcommand(args)
         if head == "reload" and not tail:
+            if self.app._mcp_manager is not None:
+                await self.app._mcp_manager.refresh_prompts()
             service.reload()
             for issue in service.catalog.issues:
                 self.output(f"技能 {issue.name}（{issue.source}）：{issue.message}")
+            for issue in self.app._extension_issues:
+                self.output(issue)
             self.output("技能清单已重载。")
         elif head == "info" and tail:
             try:
@@ -147,6 +157,23 @@ class TerminalCommands:
         if skill.model:
             self.output("技能模型配置只用于 fork，当前使用主会话模型。")
         self.app._start_turn(skill.render(args), origin="command", skill=skill)
+
+    async def _invoke_mcp_prompt(self, name: str, args: str) -> None:
+        manager = self.app._mcp_manager
+        definition = self.app._mcp_prompts.get(name)
+        if manager is None or definition is None:
+            raise CommandError("MCP 提示词不可用，请重载后重试")
+        values = parse_prompt_args(definition, args)
+        try:
+            body = await manager.get_prompt(definition, values)
+        except Exception as error:
+            self.app._update_prompt_commands()
+            raise CommandError("MCP 提示词获取失败，请检查连接、参数和正文") from error
+        if self.idle:
+            text = f"## MCP 提示词 /{name}\n\n{body}"
+            self.app._start_turn(
+                mask_credentials(text, self.app._secrets), origin="command"
+            )
 
     async def _memory(self, args: str) -> None:
         manager = self.app._memory

@@ -27,6 +27,7 @@ from pydantic import (
 
 from .. import __version__
 from .config import Config, ServerConfig, warn
+from .prompts import PromptInfo, discover_prompts, read_prompt
 from .tool import (
     Caller,
     InvalidToolSchema,
@@ -181,6 +182,8 @@ class _Discovery:
     identity: _Identity | None
     tools: list[McpTool]
     ended: Callable[[], bool]
+    can_prompt: bool = False
+    prompts: tuple[PromptInfo, ...] = ()
 
 
 @dataclass
@@ -209,6 +212,7 @@ class _RegisteredServer:
     connection: _Connection
     identity: _Identity | None = None
     reconnecting: asyncio.Task[None] | None = None
+    can_prompt: bool = False
 
 
 @dataclass(frozen=True)
@@ -253,6 +257,51 @@ class Manager:
 
     def tools(self) -> list[McpTool]:
         return [self._tools[name] for name in sorted(self._tools)]
+
+    def prompts(self) -> tuple[PromptInfo, ...]:
+        return tuple(
+            prompt
+            for name in sorted(self._servers)
+            for connection in (self._servers[name].connection,)
+            if connection.active_session() is not None
+            for discovered in (connection.ready.result(),)
+            if discovered is not None
+            for prompt in discovered.prompts
+        )
+
+    async def refresh_prompts(self) -> None:
+        async def refresh(name: str, server: _RegisteredServer) -> None:
+            try:
+                async with asyncio.timeout(10):
+                    session = await self._session_for(name)
+                    discovered = server.connection.ready.result()
+                    if discovered is not None and isinstance(session, ClientSession):
+                        discovered.prompts = await discover_prompts(
+                            session,
+                            name,
+                            _secrets(server.config),
+                        )
+            except Exception:  # noqa: BLE001
+                if server.connection.ready.done():
+                    discovered = server.connection.ready.result()
+                    if discovered is not None:
+                        discovered.prompts = ()
+                warn(f"{name} 无法刷新 MCP 提示词")
+
+        await asyncio.gather(
+            *(
+                refresh(name, server)
+                for name, server in self._servers.items()
+                if server.can_prompt
+            )
+        )
+
+    async def get_prompt(self, info: PromptInfo, args: dict[str, str]) -> str:
+        async with asyncio.timeout(10):
+            session = await self._session_for(info.server)
+            if not isinstance(session, ClientSession) or info not in self.prompts():
+                raise ConnectionError("MCP 提示词已变化或失联，请重载后重试")
+            return await read_prompt(session, info, args)
 
     def status(self) -> tuple[ServerStatus, ...]:
         statuses = []
@@ -313,6 +362,7 @@ class Manager:
             if discovered is None:
                 continue
             server.identity = discovered.identity
+            server.can_prompt = discovered.can_prompt
             warn(f"{name} 已连接，发现 {len(discovered.tools)} 项工具")
             for tool in discovered.tools:
                 full_name = tool.name()
@@ -373,21 +423,7 @@ class Manager:
     ) -> None:
         failure = "无法建立传输"
         try:
-            secrets = tuple(
-                sorted(
-                    {
-                        value
-                        for value in (
-                            *config.secrets,
-                            *config.env.values(),
-                            *config.headers.values(),
-                        )
-                        if value
-                    },
-                    key=len,
-                    reverse=True,
-                )
-            )
+            secrets = _secrets(config)
             async with (
                 _transport(config, self._work_dir) as streams,
                 _DiscoverySession(
@@ -400,13 +436,17 @@ class Manager:
             ):
                 failure = "无法初始化会话"
                 handshake = await session.initialize()
+                capabilities = getattr(handshake, "capabilities", None)
                 failure = "无法发现工具"
                 caller = _ManagedCaller(self, name)
                 tools: dict[str, McpTool] = {}
                 fingerprints: dict[str, str] = {}
                 seen = set()
                 cursor = None
-                while True:
+                while (
+                    capabilities is None
+                    or getattr(capabilities, "tools", None) is not None
+                ):
                     page = await session.list_tools(cursor=cursor)
                     if isinstance(page, _DiscoveryResult) and page.skipped_tools:
                         warn(f"跳过 {name} 的 {page.skipped_tools} 项格式无效工具")
@@ -422,6 +462,14 @@ class Manager:
                     if cursor in seen:
                         raise ValueError("MCP 工具分页重复")
                     seen.add(cursor)
+                can_prompt = getattr(capabilities, "prompts", None) is not None
+                prompts = ()
+                if can_prompt:
+                    try:
+                        async with asyncio.timeout(5):
+                            prompts = await discover_prompts(session, name, secrets)
+                    except Exception:  # noqa: BLE001
+                        warn(f"{name} 无法发现 MCP 提示词")
                 if ready.done():
                     return
                 discovered_identity = (
@@ -448,6 +496,8 @@ class Manager:
                             _streams_ended(read, write)
                             or any(check() for check in ended)
                         ),
+                        can_prompt,
+                        prompts,
                     )
                 )
                 await stop.wait()
@@ -477,3 +527,20 @@ class Manager:
             for task in pending:
                 if not task.cancelling():
                     task.cancel()
+
+
+def _secrets(config: ServerConfig) -> tuple[str, ...]:
+    return tuple(
+        sorted(
+            {
+                value
+                for value in (
+                    *config.secrets,
+                    *config.env.values(),
+                    *config.headers.values(),
+                )
+                if value
+            },
+            key=lambda value: (-len(value), value),
+        )
+    )
