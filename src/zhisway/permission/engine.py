@@ -66,6 +66,7 @@ class Engine:
         read_only: bool = False,
         *,
         mcp_server: str | None = None,
+        allow_unmatched: bool = False,
     ) -> tuple[Decision, str]:
         target, is_file, valid = extract_target(call, mcp_server=mcp_server)
         category = categorize(call.name, read_only)
@@ -102,6 +103,8 @@ class Engine:
             if decision is Decision.ALLOW:
                 return decision, ""
         decision = mode_fallback(mode, category)
+        if allow_unmatched and mode is not Mode.PLAN and decision is Decision.ASK:
+            return Decision.ALLOW, ""
         return (
             decision,
             f"{mode} 模式下需要确认{'文件写入' if category is Category.WRITE else '命令执行'}"

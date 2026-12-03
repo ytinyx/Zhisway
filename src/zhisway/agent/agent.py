@@ -52,6 +52,9 @@ from ..skills.executor import ForkProfiles, endpoint
 from ..skills.install import InstallStage, fetch_package, source_origin
 from ..skills.service import SkillService
 from ..skills.summary import history_text, summary_request
+from ..subagent.definition import Role
+from ..subagent.scope import CONTROL_TOOLS
+from ..subagent.tasks import TaskRun
 from ..tool import Registry, Result, parse_arguments
 from ..tool.file_history import ACTIVE_HISTORY, FileHistory
 from ..tool.registry import execute_tool
@@ -92,6 +95,9 @@ class Agent:
         delegated_args: str | None = None,
         hooks: HookEngine | None = None,
         hook_scope_parent: HookScope | None = None,
+        role: Role | None = None,
+        task: TaskRun | None = None,
+        task_background_tools: frozenset[str] = frozenset(),
     ) -> None:
         self._provider = provider
         self._base_registry = registry
@@ -109,6 +115,43 @@ class Agent:
         self._hooks = hooks
         self._hook_scope_parent = hook_scope_parent
         self._hook_scope: HookScope | None = None
+        self._role = role
+        self._task = task
+        self._task_background_tools = task_background_tools
+
+    def _spawn_child(
+        self,
+        provider: Provider,
+        registry: Registry,
+        runtime: SessionRuntime,
+        *,
+        name: str,
+        scope_limit: frozenset[str] | None,
+        delegated_args: str | None = None,
+        profiles: ForkProfiles | None = None,
+        role: Role | None = None,
+        task: TaskRun | None = None,
+        task_background_tools: frozenset[str] = frozenset(),
+    ) -> "Agent":
+        return Agent(
+            provider,
+            registry,
+            self._version,
+            secrets=self._secrets,
+            permission_engine=self._permission_engine,
+            runtime=runtime,
+            skills=self._skills,
+            fork_profiles=profiles or self._fork_profiles,
+            file_runtime=self._file_runtime,
+            ancestors=(*self._ancestors, name),
+            scope_limit=scope_limit,
+            delegated_args=delegated_args,
+            hooks=self._hooks,
+            hook_scope_parent=self._hook_scope if task is None else None,
+            role=role,
+            task=task,
+            task_background_tools=task_background_tools,
+        )
 
     async def run(
         self,
@@ -337,10 +380,13 @@ class Agent:
             return
         unknown_run = 0
 
-        for iteration in range(1, MAX_ITERATIONS + 1):
+        iterations = self._role.max_turns if self._role is not None else MAX_ITERATIONS
+        for iteration in range(1, iterations + 1):
             yield Event(iter=iteration)
             self._refresh_tool_scope()
             definitions = self._definitions(mode)
+            if self._task is not None and iteration > 1:
+                definitions = [item for item in definitions if item.name != "agent"]
             published = {definition.name for definition in definitions}
             standard = self._request_reminder(mode, iteration)
             reminder = self._with_restore_reminder(standard)
@@ -725,8 +771,13 @@ class Agent:
                 yield Event(notice=NOTICE_UNKNOWN_TOOLS, done=True)
                 return
 
-        await turn.finish(NOTICE_MAX_ITER, "limit")
-        yield Event(notice=NOTICE_MAX_ITER, done=True)
+        notice = (
+            NOTICE_MAX_ITER
+            if self._role is None
+            else f"（子 Agent 已达最大迭代轮数 {iterations}。）"
+        )
+        await turn.finish(notice, "limit")
+        yield Event(notice=notice, done=True, outcome="limit")
 
     async def _checkpoint(self, question: str) -> None:
         runtime = self._runtime
@@ -783,6 +834,8 @@ class Agent:
         assert self._skills is not None and self._runtime is not None
         try:
             skill = self._skills.skill(parse_arguments(call.input)["name"])
+            if self._task is not None and skill.mode == "fork":
+                raise SkillError("隔离技能须由主 Agent 发起")
             if skill.name in self._ancestors:
                 raise SkillError("检测到技能循环调用")
             if skill.mode == "inline":
@@ -951,21 +1004,14 @@ class Agent:
                 instructions=runtime.instructions,
                 hook_state=runtime.hook_state.fork(),
             )
-            child = Agent(
+            child = self._spawn_child(
                 provider,
                 view,
-                self._version,
-                secrets=self._secrets,
-                permission_engine=self._permission_engine,
-                runtime=child_runtime,
-                skills=service,
-                fork_profiles=child_profiles,
-                file_runtime=self._file_runtime,
-                ancestors=(*self._ancestors, skill.name),
+                child_runtime,
+                name=skill.name,
+                profiles=child_profiles,
                 scope_limit=allowed,
                 delegated_args=args,
-                hooks=self._hooks,
-                hook_scope_parent=self._hook_scope,
             )
             child_conv = Conversation.from_messages(messages)
             async with aclosing(
@@ -1038,9 +1084,16 @@ class Agent:
         return self._scope_limit if allowed is None else self._scope_limit & allowed
 
     def _definitions(self, mode: Mode) -> list[ToolDefinition]:
-        if mode is Mode.PLAN:
-            return self._registry.read_only_definitions()
-        return self._registry.definitions()
+        definitions = (
+            self._registry.read_only_definitions()
+            if mode is Mode.PLAN
+            else self._registry.definitions()
+        )
+        if self._task is not None and self._task.background:
+            definitions = [
+                item for item in definitions if item.name in self._task_background_tools
+            ]
+        return definitions
 
     async def _request_system(self, cancel: asyncio.Event | None) -> System:
         environment = await _interruptible(
@@ -1056,6 +1109,11 @@ class Agent:
         index = ""
         if runtime and runtime.memory:
             index = await _interruptible(runtime.memory.request_index(), cancel)
+        role_notes = (
+            f"## 子 Agent 角色指令\n{self._role.body}"
+            if self._role is not None and self._role.body
+            else ""
+        )
         return System(
             build_system_prompt(
                 instructions=runtime.instructions if runtime else "",
@@ -1064,7 +1122,7 @@ class Agent:
                 if self._skills
                 else "",
             ),
-            environment,
+            "\n\n".join(filter(None, (environment, role_notes))),
         )
 
     def _skill_system(self, system: System) -> System:
@@ -1281,6 +1339,7 @@ class Agent:
             or not self._hooks.rules[HookEvent.PRE_TOOL_USE]
             or call is None
             or call.name not in published
+            or self._task_tool_error(call.name) is not None
             or self._registry.get(call.name) is None
             or self._registry.argument_error(call.name, call.input) is not None
             or (mode is Mode.PLAN and not self._registry.is_read_only(call.name))
@@ -1305,6 +1364,8 @@ class Agent:
     def _check_permission(
         self, mode: Mode, call: ToolCall, *, published: set[str] | None = None
     ) -> tuple[Decision, str]:
+        if reason := self._task_tool_error(call.name):
+            return Decision.DENY, reason
         tool = self._registry.get(call.name)
         if tool is None and (
             self._ancestors or self._registry is not self._base_registry
@@ -1348,6 +1409,11 @@ class Agent:
                 call,
                 read_only,
                 mcp_server=registered_server(self._registry, call.name),
+                allow_unmatched=bool(
+                    self._role is not None
+                    and self._role.source == "user"
+                    and self._role.permission_mode == "dontAsk"
+                ),
             )
             if engine is not None
             else (Decision.ALLOW, "")
@@ -1355,6 +1421,15 @@ class Agent:
         if one_time and decision is not Decision.DENY:
             return Decision.ASK, "此调用只允许批准当前来源或脚本版本"
         return decision, reason
+
+    def _task_tool_error(self, name: str) -> str | None:
+        if self._task is None:
+            return None
+        if name in CONTROL_TOOLS:
+            return "子 Agent 不能再委派或管理其他子任务"
+        if self._task.background and name not in self._task_background_tools:
+            return "后台子 Agent 未获准使用此工具"
+        return None
 
     def _bind_call(self, call: ToolCall) -> ToolCall | None:
         if self._permission_engine is None:

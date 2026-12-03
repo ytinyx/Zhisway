@@ -30,6 +30,7 @@ class ApprovalRequest:
     respond: Future[Outcome]
     details: str = ""
     allow_forever: bool = True
+    task_id: str = ""
 
 
 @dataclass
