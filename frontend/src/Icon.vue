@@ -1,8 +1,9 @@
 <script setup lang="ts">
 defineProps<{ name: string }>()
 const shapes: Record<string, string> = {
-  sidebar: 'M3 5h18v14H3zM9 5v14', plus: 'M12 5v14M5 12h14',
+  sidebar: 'M3 5h18v14H3zM9 5v14',
   folder: 'M3 7h7l2 3h9v9H3z',
+  'folder-add': 'M13 6h-2L9 4H4a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h15a1 1 0 0 0 1-1v-7M18 4v6m-3-3h6',
   doc: 'M5 3h9l5 5v13H5zM14 3v6h5M8 13h8m-8 4h6',
   'doc-add': 'M5 3h9l5 5v13H5zM14 3v6h5M9 15h6m-3-3v6',
   checked: 'm4.5 12 4.5 4.5L19 6.5', search: 'M20 20l-4-4m2-5a7 7 0 1 1-14 0 7 7 0 0 1 14 0z',
@@ -11,6 +12,7 @@ const shapes: Record<string, string> = {
   shield: 'm12 3 8 3v5c0 4.5-3 7.7-8 10-5-2.3-8-5.5-8-10V6zM8.5 12l2.2 2.3 4.7-5',
   code: 'm9 7-5 5 5 5m6-10 5 5-5 5m-4 4 2-18',
   chat: 'M5 5h14v10H9l-4 4z',
+  'chat-add': 'M21 11.5a9 9 0 0 1-9 9 8.95 8.95 0 0 1-4.2-1L3 21l1.5-4.7A9 9 0 1 1 21 11.5ZM12 8v7m-3.5-3.5h7',
   pin: 'm14 3 7 7-3 1-3 4v3l-4-4-5 5-1-1 5-5-4-4h3l4-3z',
   edit: 'm14 6 4 4M4 16 16 4a2 2 0 0 1 4 4L8 20H4z',
   'folder-open': 'M3 18V6h6l2 3h9v2M3 18h16l2-7H5z',

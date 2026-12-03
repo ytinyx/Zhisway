@@ -37,6 +37,7 @@ type SessionDialog = {
   workspace: PresentedWorkspace
   session: SessionRow
 }
+const searchOpen = ref(false)
 const query = ref('')
 const search = computed(() => query.value.trim().toLowerCase())
 const listedWorkspaces = computed(() => search.value
@@ -49,6 +50,7 @@ const editing = shallowRef<PresentedWorkspace | null>(null)
 const sessionDialog = shallowRef<SessionDialog | null>(null)
 const workspaceToRemove = shallowRef<PresentedWorkspace | null>(null)
 const pickButton = ref<HTMLButtonElement>()
+const searchButton = ref<HTMLButtonElement>()
 const searchField = ref<HTMLInputElement>()
 const error = ref('')
 const notice = ref('')
@@ -86,6 +88,26 @@ function dismiss(restoreFocus = false) {
   if (restoreFocus && anchor?.isConnected) anchor.focus()
 }
 
+async function toggleSearch() {
+  dismiss()
+  searchOpen.value = !searchOpen.value
+  if (!searchOpen.value) {
+    query.value = ''
+    searchButton.value?.focus()
+    return
+  }
+  await nextTick()
+  searchField.value?.focus()
+}
+
+function closeSearchOnEscape(event: KeyboardEvent) {
+  if (!searchOpen.value) return
+  event.stopPropagation()
+  if (event.isComposing) return
+  event.preventDefault()
+  void toggleSearch()
+}
+
 function clearPreview() {
   clearTimeout(previewTimer)
   if (overlay.value?.kind === 'preview') overlay.value = null
@@ -103,12 +125,12 @@ async function openOverlay(next: SidebarOverlay) {
   const menu = next.kind === 'menu'
   const sessionMenu = menu && !!next.session
   const beside = (sidebar?.right ?? anchor.right) + 12
-  const fitsBeside = !sessionMenu && beside + box.width <= innerWidth - 10
+  const fitsBeside = beside + box.width <= innerWidth - 10
   const x = fitsBeside ? beside : anchor.right - box.width
   const rowTop = next.anchor.closest('.workspace-row')?.getBoundingClientRect().top ?? anchor.top
   const below = anchor.bottom + (sessionMenu ? 3 : 7)
-  const y = sessionMenu && below + box.height > innerHeight - 8
-    ? anchor.top - box.height - 3 : fitsBeside ? rowTop : below
+  const fallbackTop = sessionMenu && below + box.height > innerHeight - 8 ? anchor.top - box.height - 3 : below
+  const y = fitsBeside ? rowTop : fallbackTop
   position.value = {
     left: Math.max(8, Math.min(x, innerWidth - box.width - 8)) + 'px',
     top: Math.max(8, Math.min(y, innerHeight - box.height - 8)) + 'px',
@@ -216,7 +238,8 @@ async function restoreActionFocus(workspace: string, anchor?: HTMLElement) {
   await nextTick()
   const fallback = document.getElementById('workspace-sessions-' + workspace)
     ?.closest('section')?.querySelector<HTMLButtonElement>('.project')
-  const target = anchor?.isConnected && anchor.offsetParent ? anchor : fallback ?? searchField.value
+  const searchControl = searchOpen.value ? searchField.value : searchButton.value
+  const target = anchor?.isConnected && anchor.offsetParent ? anchor : fallback ?? searchControl
   target?.focus()
 }
 
@@ -297,9 +320,19 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="workspace-sidebar-content" @scroll.passive="dismiss()">
-    <header><span>工作区</span><button ref="pickButton" class="icon-button" type="button" aria-label="打开工作区" title="打开工作区" :disabled="!ready" @click="emit('pick')"><Icon name="plus" /></button></header>
-    <div class="search"><Icon name="search" /><input ref="searchField" v-model="query" type="search" placeholder="搜索会话" aria-label="搜索会话" @input="dismiss()"></div>
+  <div class="workspace-sidebar-content" @scroll.passive="dismiss()" @keydown.esc="closeSearchOnEscape">
+    <header>
+      <span>工作区</span>
+      <div class="workspace-header-actions">
+        <button ref="searchButton" class="icon-button" type="button" aria-label="搜索会话" title="搜索会话"
+                aria-controls="workspace-session-search" :aria-expanded="searchOpen" @click="toggleSearch"><Icon name="search" /></button>
+        <button ref="pickButton" class="icon-button" type="button" aria-label="打开工作区" title="打开工作区"
+                :disabled="!ready" @click="emit('pick')"><Icon name="folder-add" /></button>
+      </div>
+    </header>
+    <div v-show="searchOpen" id="workspace-session-search" class="workspace-search">
+      <input ref="searchField" v-model="query" type="search" placeholder="搜索会话" aria-label="搜索会话" @input="dismiss()">
+    </div>
     <p v-if="error" class="sidebar-error" role="alert">{{ error }}</p>
     <p v-if="notice" class="workspace-search-label" role="status">{{ notice }}</p>
     <p v-if="search && !listedWorkspaces.length" class="workspace-search-label" role="status">未找到匹配会话</p>
@@ -318,7 +351,7 @@ onBeforeUnmount(() => {
           <button type="button" class="icon-button workspace-more" :aria-label="'工作区操作：' + item.label"
                   aria-haspopup="menu" :aria-expanded="overlay?.kind === 'menu' && !overlay.session && overlay.workspace.id === item.id"
                   @click="toggleMenu($event, item)"><Icon name="more" /></button>
-          <button type="button" class="icon-button" :aria-label="'在' + item.label + '新建会话'" title="新建会话" @click="select(item.id)"><Icon name="plus" /></button>
+          <button type="button" class="icon-button" :aria-label="'在' + item.label + '新建会话'" title="新建会话" @click="select(item.id)"><Icon name="chat-add" /></button>
         </div>
       </div>
       <p v-else class="workspace-search-label" :title="item.path">{{ item.label }}</p>
