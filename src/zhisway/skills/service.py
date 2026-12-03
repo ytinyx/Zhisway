@@ -4,6 +4,7 @@ from collections.abc import Callable, Collection
 from pathlib import Path
 
 from ..tool import Registry
+from ..tool.install_skill import InstallSkillTool
 from ..tool.load_skill import LoadSkillTool
 from .catalog import Catalog
 from .parser import Skill, SkillError
@@ -16,6 +17,7 @@ class SkillService:
         self.catalog = Catalog(work_dir, user_home=user_home)
         self.registry = registry
         registry.register(LoadSkillTool())
+        registry.register(InstallSkillTool())
         self._reserved: frozenset[str] = frozenset()
         self.on_reload: Callable[[], None] | None = None
 
@@ -37,6 +39,10 @@ class SkillService:
 
     def versions(self) -> dict[str, str]:
         return {skill.name: skill.version for skill in self.catalog.items()}
+
+    def check_install_name(self, name: str) -> None:
+        if name in self._reserved:
+            raise SkillError("安装技能名与现有命令冲突")
 
     def catalog_text(self) -> str:
         skills = self.catalog.items()

@@ -45,6 +45,7 @@ from ..session import Outcome as TurnOutcome
 from ..session.rewind import checkpoint_record
 from ..skills import Skill, SkillError
 from ..skills.executor import ForkProfiles, endpoint
+from ..skills.install import InstallStage, fetch_package, source_origin
 from ..skills.service import SkillService
 from ..skills.summary import history_text, summary_request
 from ..tool import Registry, Result, parse_arguments
@@ -410,7 +411,7 @@ class Agent:
                         self._skills is not None
                         and self._runtime is not None
                         and len(batch) == 1
-                        and calls[batch[0]].name == "load_skill"
+                        and calls[batch[0]].name in ("load_skill", "install_skill")
                         and batch[0] not in refused
                     ):
                         call = calls[batch[0]]
@@ -420,9 +421,12 @@ class Agent:
                             if self._delegated_args is not None
                             else question
                         )
-                        async with aclosing(
+                        operation = (
                             self._load_skill(call, args, conv.messages(), mode, cancel)
-                        ) as updates:
+                            if call.name == "load_skill"
+                            else self._install_skill(call, cancel)
+                        )
+                        async with aclosing(operation) as updates:
                             async for update in updates:
                                 if isinstance(update, Result):
                                     result = update
@@ -570,6 +574,57 @@ class Agent:
         async with aclosing(self._fork(skill, args, history, mode, cancel)) as events:
             async for event in events:
                 yield event
+
+    async def _install_skill(
+        self, call: ToolCall, cancel: asyncio.Event | None
+    ) -> AsyncGenerator[Event | Result, None]:
+        service = self._skills
+        assert service is not None
+        source = parse_arguments(call.input)["source"]
+        stage = None
+        try:
+            package = await _interruptible(fetch_package(source), cancel)
+            stage = InstallStage(
+                service.catalog.user_directory, package, service.registry.names()
+            )
+            prepared = stage.prepare()
+            name = prepared.skill.name
+            service.check_install_name(name)
+            if prepared.previous is not None:
+                respond = asyncio.get_running_loop().create_future()
+                yield Event(
+                    approval=ApprovalRequest(
+                        "install_skill",
+                        name,
+                        "用户目录已安装同名技能",
+                        respond,
+                        f"覆盖用户技能 /{name}。新版本会替换该目录内的文件。",
+                        allow_forever=False,
+                    )
+                )
+                if await _interruptible(respond, cancel) is Outcome.DENY_ONCE:
+                    raise SkillError("用户拒绝覆盖已安装技能")
+            if cancel is not None and cancel.is_set():
+                raise _TurnCancelled
+            stage.publish(prepared)
+            service.reload()
+            winner = service.catalog.find(name)
+            suffix = (
+                " 当前项目仍使用同名项目技能。"
+                if winner and winner.source == "project"
+                else ""
+            )
+            yield Result(f"已安装 /{name}。{suffix}")
+        except _TurnCancelled:
+            yield Result(NOTICE_CANCELLED, is_error=True)
+        except (OSError, RuntimeError, ValueError) as error:
+            message = (
+                str(error) if isinstance(error, SkillError) else "技能包无法安全安装"
+            )
+            yield Result(mask_credentials(message, self._secrets), is_error=True)
+        finally:
+            if stage is not None:
+                stage.close()
 
     async def _fork(
         self,
@@ -959,6 +1014,11 @@ class Agent:
             return Decision.ALLOW, ""
         if invalid := self._registry.argument_error(call.name, call.input):
             return Decision.DENY, invalid.content
+        if call.name == "install_skill":
+            try:
+                source_origin(parse_arguments(call.input)["source"])
+            except SkillError as error:
+                return Decision.DENY, str(error)
         decision, reason = (
             engine.check(
                 mode,

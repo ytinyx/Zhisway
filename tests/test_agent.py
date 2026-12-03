@@ -1007,6 +1007,7 @@ def test_cli_injects_default_tools(tmp_path, monkeypatch):
                 "glob",
                 "grep",
                 "load_skill",
+                "install_skill",
             ]
 
         def run(self):
