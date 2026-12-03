@@ -46,8 +46,11 @@ class Engine:
     checkout_local: bool = True
 
     def in_checkout(self, root: Path, *, local_enabled: bool = True) -> "Engine":
+        root = root.resolve()
+        local = root / ".zhisway" / "settings.local.yaml"
+        local_enabled = local_enabled and local.resolve() == local
         return replace(
-            new_engine(root, user_home=self.policy_home),
+            new_engine(root, user_home=self.policy_home, read_local=local_enabled),
             inherited=self,
             checkout_local=local_enabled,
             start_mode=self.start_mode,
@@ -63,7 +66,7 @@ class Engine:
                 results.add(scope.match(friendly, target, mcp_server=mcp_server))
             parent = parent.inherited
         for scope in (
-            self.local,
+            self.local if self.checkout_local else RuleSet(),
             RuleSet(deny=self.project.deny, ask=self.project.ask),
         ):
             results.add(scope.match(friendly, target, mcp_server=mcp_server))
@@ -223,7 +226,9 @@ class Engine:
             raise SettingsError("当前工作树没有可用的本地权限文件")
         if self.root is None or project_target(self.root, str(self.local_path)) is None:
             raise SettingsError("本机权限文件需要位于项目内")
-        if self.local_path.is_symlink():
+        if self.local_path.is_symlink() or (
+            self.inherited is not None and self.local_path.resolve() != self.local_path
+        ):
             raise SettingsError("本机权限文件需要为普通文件")
         return load_settings(self.local_path)
 
@@ -264,7 +269,9 @@ def _valid_rule(settings: dict, effect: str, rule: str) -> bool:
         return False
 
 
-def new_engine(root: Path, *, user_home: Path | None = None) -> Engine:
+def new_engine(
+    root: Path, *, user_home: Path | None = None, read_local: bool = True
+) -> Engine:
     local_path = root / ".zhisway/settings.local.yaml"
     try:
         resolved = resolve_root(root)
@@ -280,7 +287,9 @@ def new_engine(root: Path, *, user_home: Path | None = None) -> Engine:
     )
     for path in sources:
         try:
-            settings.append(load_settings(path))
+            settings.append(
+                load_settings(path) if path != local_path or read_local else {}
+            )
         except SettingsError:
             settings.append({})
     start = Mode.DEFAULT

@@ -132,6 +132,11 @@ async def _run_with_mcp(
     initial_worktree: Path | None = None,
 ) -> None:
     registry = new_default_registry(work_dir)
+    launch = {}
+    if worktree_config is not None:
+        launch["worktree_config"] = worktree_config
+    if initial_worktree is not None:
+        launch["initial_worktree"] = initial_worktree
     async with Manager(config, work_dir) as manager:
         for tool in manager.tools():
             try:
@@ -147,6 +152,5 @@ async def _run_with_mcp(
             registry,
             manager,
             subagent_background=subagent_background,
-            worktree_config=worktree_config,
-            initial_worktree=initial_worktree,
+            **launch,
         ).run_async()

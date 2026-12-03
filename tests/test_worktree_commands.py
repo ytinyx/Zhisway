@@ -33,6 +33,10 @@ def test_worktree_commands_use_distinct_checkout_and_keep_archive(request, monke
             assert app._runtime.session.operation_root == repo
             assert not tree.exists()
             assert not git(repo, "branch", "--list", "worktree-release+fix")
+            await app.submit("/worktree create disposable")
+            await app.submit("/worktree remove disposable")
+            assert not (repo / ".zhisway" / "worktrees" / "disposable").exists()
+            assert not git(repo, "branch", "--list", "worktree-disposable")
             await app.submit("/worktree create ../etc")
             assert "无效" in displayed(app)
             assert not app.conv.messages()
@@ -65,5 +69,13 @@ def test_resume_keeps_selection_and_recovers_missing_tree(request, monkeypatch):
             assert app._session.operation_root == repo
             assert not (original.session_dir / "worktree.json").exists()
             assert "已回到原工作目录" in displayed(app)
+            await app.submit("/clear")
+            (original.session_dir / "worktree.json").write_text("{", encoding="utf-8")
+            await app.submit(f"/session resume {original.session_id}")
+            assert app._resume_task is not None, displayed(app)
+            await asyncio.wait_for(app._resume_task, 5)
+            assert app._session.operation_root == repo
+            assert not (original.session_dir / "worktree.json").exists()
+            assert "已损坏" in displayed(app)
 
     asyncio.run(scenario())

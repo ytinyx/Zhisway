@@ -93,3 +93,29 @@ def test_opt_in_dependency_symlink(request):
             await manager.close()
 
     asyncio.run(run())
+
+
+def test_local_settings_does_not_overwrite_tracked_target(request):
+    repo = request.getfixturevalue("worktree_repo")
+
+    async def run():
+        settings = repo / ".zhisway" / "settings.local.yaml"
+        settings.parent.mkdir()
+        settings.write_text("permissions: {}\n")
+        git(repo, "add", "-f", ".zhisway/settings.local.yaml")
+        git(repo, "commit", "-m", "tracked local fixture")
+        base = git(repo, "rev-parse", "HEAD")
+        git(repo, "rm", "--cached", ".zhisway/settings.local.yaml")
+        git(repo, "commit", "-m", "ignore local fixture")
+        settings.write_text("permissions:\n  allow: ['Read']\n")
+        manager = await Manager.open(repo)
+        try:
+            tree = await manager.create("older", repo, base=base)
+            assert (
+                tree.path / ".zhisway" / "settings.local.yaml"
+            ).read_text() == "permissions: {}\n"
+            assert any("目标文件已存在" in issue for issue in tree.warnings)
+        finally:
+            await manager.close()
+
+    asyncio.run(run())

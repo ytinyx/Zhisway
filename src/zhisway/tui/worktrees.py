@@ -9,7 +9,7 @@ from ..agent.runtime import SessionRuntime
 from ..command import CommandError, CommandUsage
 from ..compact.state import RecoveryState, SessionContext
 from ..config import WorktreeConfig
-from ..hooks.engine import HookEngine, HookState
+from ..hooks.engine import HookEngine
 from ..instructions import load_instructions
 from ..permission.engine import Engine, new_engine
 from ..skills import ActiveSkills
@@ -99,9 +99,18 @@ class WorktreeCommands:
         permissions = await worktree_permission(
             base.permissions, tree.path, tree.source
         )
-        skills = SkillService(tree.path, registry) if base.skills is not None else None
+        skills = None
+        if base.skills is not None:
+            skills = SkillService(
+                tree.path, registry, user_home=base.skills.catalog.user_home
+            )
+            skills.reload(app._commands.keys(excluding="extensions"))
         hooks = (
-            HookEngine.load(tree.path, secrets=app._secrets)
+            HookEngine.load(
+                tree.path,
+                home=base.hooks.trust.path.parent.parent,
+                secrets=app._secrets,
+            )
             if base.hooks is not None
             else None
         )
@@ -123,7 +132,6 @@ class WorktreeCommands:
         runtime.instructions = bindings.instructions
         runtime.active_skills = ActiveSkills()
         runtime.recovery = RecoveryState()
-        runtime.hook_state = HookState()
         runtime.reset_anchor()
         self.current = tree
         app._session = runtime.session
@@ -206,6 +214,7 @@ class WorktreeCommands:
         except BaseException:
             await self.manager.release(tree.name)
             raise
+        await runtime.hook_state.cancel_tasks()
         self._apply(runtime, tree, bindings)
         return tree
 
@@ -285,6 +294,7 @@ class WorktreeCommands:
             if not remove:
                 raise
             self.app._command_ui.output("工作树已经删除，下次恢复时会清理失效选择。")
+        await runtime.hook_state.cancel_tasks()
         await self.detach()
         self._apply(runtime, None, self._base)
         self.app._command_ui.output(f"已回到原工作目录 {runtime.session.work_dir}")

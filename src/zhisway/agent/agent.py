@@ -4,11 +4,13 @@ import shutil
 from collections.abc import AsyncGenerator, Awaitable
 from contextlib import aclosing, nullcontext, suppress
 from itertools import groupby
+from pathlib import Path
 from typing import Any
 
 from .. import __version__
 from ..compact.compact import CompactEvent, ManageInput, TriggerKind, manage_context
 from ..compact.const import MANUAL_SAFETY_MARGIN
+from ..compact.state import SessionContext
 from ..compact.summary_prompt import extract_summary
 from ..compact.token import (
     estimate_tokens,
@@ -61,6 +63,7 @@ from ..subagent.tasks import TaskRun
 from ..tool import Registry, Result, parse_arguments
 from ..tool.agent_tool import HandoffResult
 from ..tool.file_history import ACTIVE_HISTORY, FileHistory
+from ..tool.read_file import ReadFileTool
 from ..tool.registry import execute_tool
 from ..tool.skill_script import SkillScript
 from ..worktree.manager import Manager as WorktreeManager
@@ -95,6 +98,7 @@ class Agent:
         skills: SkillService | None = None,
         fork_profiles: ForkProfiles | None = None,
         file_runtime: SessionRuntime | None = None,
+        file_session: SessionContext | None = None,
         ancestors: tuple[str, ...] = (),
         scope_limit: frozenset[str] | None = None,
         delegated_args: str | None = None,
@@ -117,6 +121,7 @@ class Agent:
         self._skills = skills
         self._fork_profiles = fork_profiles
         self._file_runtime = file_runtime or runtime
+        self._file_session = file_session
         self._ancestors = ancestors
         self._scope_limit = scope_limit
         self._delegated_args = delegated_args
@@ -146,22 +151,28 @@ class Agent:
         task_background_tools: frozenset[str] = frozenset(),
         checkout_engine: Engine | None = None,
         checkout_hooks: HookEngine | None = None,
-        isolated: bool = False,
+        checkout_skills: SkillService | None = None,
+        bound_checkout: bool = False,
+        file_runtime: SessionRuntime | None = None,
+        file_session: SessionContext | None = None,
     ) -> "Agent":
         return Agent(
             provider,
             registry,
             self._version,
             secrets=self._secrets,
-            permission_engine=checkout_engine if isolated else self._permission_engine,
+            permission_engine=checkout_engine
+            if bound_checkout
+            else self._permission_engine,
             runtime=runtime,
-            skills=None if isolated else self._skills,
+            skills=checkout_skills if bound_checkout else self._skills,
             fork_profiles=profiles or self._fork_profiles,
-            file_runtime=runtime if runtime.session.checkout_id else self._file_runtime,
+            file_runtime=file_runtime or self._file_runtime,
+            file_session=file_session or self._file_session,
             ancestors=(*self._ancestors, name),
             scope_limit=scope_limit,
             delegated_args=delegated_args,
-            hooks=checkout_hooks if isolated else self._hooks,
+            hooks=checkout_hooks if bound_checkout else self._hooks,
             hook_scope_parent=self._hook_scope if task is None else None,
             role=role,
             task=task,
@@ -1611,6 +1622,22 @@ class Agent:
             return False
         return True
 
+    def _checkout_spill_tool(self, call: ToolCall) -> ReadFileTool | None:
+        if self._runtime is None or call.name != "read_file":
+            return None
+        session = self._runtime.session
+        if not session.checkout_id:
+            return None
+        raw = parse_arguments(call.input).get("path")
+        if not isinstance(raw, str):
+            return None
+        path = session.work_dir / Path(raw)
+        if path.parent != session.spill_dir:
+            return None
+        if path.resolve() != path or (path.is_file() and path.stat().st_nlink != 1):
+            raise PermissionError("工具结果路径不是独立普通文件")
+        return ReadFileTool(session.work_dir)
+
     async def _execute(
         self,
         call: ToolCall,
@@ -1627,7 +1654,10 @@ class Agent:
         ):
             return Result("已确认的文件路径发生变化", is_error=True)
         try:
-            if mode is Mode.PLAN and isinstance(
+            spill = self._checkout_spill_tool(bound)
+            if spill is not None:
+                result = await execute_tool(spill, bound.input)
+            elif mode is Mode.PLAN and isinstance(
                 self._registry.get(bound.name), ToolSearch
             ):
                 result = await execute_tool(
@@ -1638,7 +1668,7 @@ class Agent:
                 if runtime is not None and bound.name in {"write_file", "edit_file"}:
                     track = runtime.writer is not None and not runtime._archive_failed
                     history = FileHistory(
-                        runtime.session,
+                        self._file_session or runtime.session,
                         tracked=track,
                         writer_owned=runtime.writer is not None,
                     )

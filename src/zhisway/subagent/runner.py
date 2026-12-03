@@ -55,6 +55,13 @@ class ChildRunner:
         if parent._runtime is None:
             raise ValueError("子 Agent 需要父会话运行时")
         self.parent = parent
+        self.origin_permissions = parent._permission_engine
+        self.origin_hooks = parent._hooks
+        self.origin_skills = parent._skills
+        self.file_owner = parent._file_runtime
+        self.file_session = parent._file_session or (
+            self.file_owner.session if self.file_owner else None
+        )
         self.role = role
         self.mode = effective_mode(mode, role)
         self.fork = fork
@@ -114,18 +121,25 @@ class ChildRunner:
 
     async def __call__(self, task: TaskRun, prompt: str) -> str:
         parent = self.parent
-        checkout_hooks = None
-        checkout_engine = None
+        checkout_hooks = self.origin_hooks
+        checkout_engine = self.origin_permissions
         try:
             context = await self.workspace.begin(task)
             if context is not None:
                 self.runtime.session = context
                 root = context.operation_root
                 local = await git(root, "ls-files", "--", LOCAL_SETTINGS)
-                base = parent._permission_engine or new_engine(self.workspace.source)
+                base = self.origin_permissions or new_engine(self.workspace.source)
                 checkout_engine = base.in_checkout(root, local_enabled=not local)
                 self.runtime.instructions = load_instructions(root)
-                checkout_hooks = HookEngine.load(root, secrets=parent._secrets)
+                home = (
+                    self.origin_hooks.trust.path.parent.parent
+                    if self.origin_hooks
+                    else None
+                )
+                checkout_hooks = HookEngine.load(
+                    root, home=home, secrets=parent._secrets
+                )
         except WorktreeError as error:
             raise ValueError(mask_credentials(str(error), parent._secrets)) from error
         provider = parent._provider
@@ -152,7 +166,14 @@ class ChildRunner:
                 role=self.role,
                 checkout_engine=checkout_engine,
                 checkout_hooks=checkout_hooks,
-                isolated=self.workspace.isolated,
+                checkout_skills=None if self.workspace.isolated else self.origin_skills,
+                bound_checkout=True,
+                file_runtime=self.runtime
+                if self.workspace.isolated
+                else self.file_owner,
+                file_session=self.runtime.session
+                if self.workspace.isolated
+                else self.file_session,
             )
             text = (
                 f"{FORK_BOILERPLATE}\n\n{prompt}"

@@ -117,3 +117,58 @@ def test_worktree_permissions_cannot_loosen_parent(request, tmp_path):
             await manager.close()
 
     asyncio.run(run())
+
+
+def test_tracked_checkout_rules_do_not_authorize_first_call(request):
+    repo = request.getfixturevalue("worktree_repo")
+    settings = repo / ".zhisway" / "settings.local.yaml"
+    settings.parent.mkdir()
+    settings.write_text(
+        "permissions:\n  allow: ['Write(granted.txt)']\n", encoding="utf-8"
+    )
+    origin = repo / "origin"
+    origin.mkdir()
+    parent = new_engine(origin, user_home=repo / "fake-home")
+    isolated = parent.in_checkout(repo, local_enabled=False)
+    call = ToolCall("1", "write_file", '{"path":"granted.txt","content":"x"}')
+    assert isolated.check(Mode.DEFAULT, call)[0] is Decision.ASK
+
+
+def test_active_worktree_reads_only_its_archived_spill(request):
+    from test_subagent_runner import Scripted
+
+    from zhisway.agent import Agent
+    from zhisway.agent.runtime import SessionRuntime
+    from zhisway.compact.layer1 import spill_single
+
+    repo = request.getfixturevalue("worktree_repo")
+
+    async def run():
+        manager = await Manager.open(repo)
+        try:
+            tree = await manager.create("local", repo)
+            own = SessionContext.create(repo).in_checkout(tree.path, tree.id)
+            other = SessionContext.create(repo)
+            agent = Agent(
+                Scripted(),
+                new_default_registry(tree.path),
+                runtime=SessionRuntime(own, 128_000),
+                permission_engine=new_engine(repo).in_checkout(tree.path),
+            )
+            for context, text, expect_error in (
+                (own, "own spill", False),
+                (other, "private other spill", True),
+            ):
+                spill = spill_single(context, "probe", text)
+                path = spill.relative_to(repo).as_posix()
+                call = ToolCall("test", "read_file", json.dumps({"path": path}))
+                result = await agent._execute(
+                    call, agent._bind_call(call), None, Mode.DEFAULT
+                )
+                assert result.is_error is expect_error
+                if not expect_error:
+                    assert text in result.content
+        finally:
+            await manager.close()
+
+    asyncio.run(run())

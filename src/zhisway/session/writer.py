@@ -184,10 +184,15 @@ def archive_path(session: SessionContext) -> Path:
     return _managed_file(session, session.session_id, "conversation.jsonl")
 
 
-def workspace_pending_owner(work_dir: Path) -> str | None:
+def workspace_lock_path(work_dir: Path, checkout: str, name: str) -> Path:
+    parts = (".locks", "worktrees", checkout) if checkout else (".locks",)
+    return session_path(work_dir, *parts, name)
+
+
+def workspace_pending_owner(work_dir: Path, checkout: str = "") -> str | None:
     try:
         owner = (
-            session_path(work_dir, ".locks", "workspace.pending")
+            workspace_lock_path(work_dir, checkout, "workspace.pending")
             .read_text(encoding="ascii")
             .strip()
         )
@@ -196,6 +201,22 @@ def workspace_pending_owner(work_dir: Path) -> str | None:
     if not SESSION_ID.fullmatch(owner):
         raise OSError("待结算会话标识无效")
     return owner
+
+
+def has_pending_workspace(session: SessionContext) -> bool:
+    if workspace_pending_owner(session.work_dir) == session.session_id:
+        return True
+    journal = session_path(session.work_dir, session.session_id, "worktree-checkpoints")
+    return journal.exists() and any(
+        session_path(
+            session.work_dir,
+            session.session_id,
+            "worktree-checkpoints",
+            entry.name,
+            "pending.json",
+        ).exists()
+        for entry in journal.iterdir()
+    )
 
 
 def lock_session(session: SessionContext) -> FileLock | None:

@@ -326,3 +326,148 @@ def test_two_background_trees_and_rejected_resume_keep_old_result(request, monke
             )
 
     asyncio.run(run())
+
+
+def test_ordinary_child_stays_in_origin_after_parent_switches_tree(
+    request, monkeypatch
+):
+    from zhisway.tool.file_history import FileHistory
+
+    repo = request.getfixturevalue("worktree_repo")
+    put_role(repo, "writer", "tools: [write_file]\n")
+    (repo / ".zhisway" / "settings.local.yaml").write_text(
+        "permissions:\n  allow: ['Write(origin-only.txt)']\n", encoding="utf-8"
+    )
+
+    class Provider(Scripted):
+        async def stream(self, request):
+            request.mark_dispatched()
+            last = request.messages[-1]
+            if request.purpose == "subagent":
+                if last.content == "continue":
+                    yield StreamEvent(
+                        tool_calls=[
+                            ToolCall(
+                                "origin-write",
+                                "write_file",
+                                '{"path":"origin-only.txt","content":"in origin"}',
+                            )
+                        ],
+                        done=True,
+                        finish_reason="tool_calls",
+                    )
+                else:
+                    yield StreamEvent(
+                        text="worker complete", done=True, finish_reason="stop"
+                    )
+            elif last.content == "launch":
+                yield StreamEvent(
+                    tool_calls=[
+                        ToolCall(
+                            "dispatch",
+                            "agent",
+                            '{"description":"fixture","prompt":"initial","subagent_type":"writer","run_in_background":true,"name":"writer"}',
+                        )
+                    ],
+                    done=True,
+                    finish_reason="tool_calls",
+                )
+            elif last.content == "resume":
+                yield StreamEvent(
+                    tool_calls=[
+                        ToolCall(
+                            "resend",
+                            "send_message",
+                            '{"name":"writer","message":"continue"}',
+                        )
+                    ],
+                    done=True,
+                    finish_reason="tool_calls",
+                )
+            else:
+                yield StreamEvent(text="main", done=True, finish_reason="stop")
+
+    async def run():
+        app = make_app(repo, monkeypatch, Provider())
+        async with app.run_test(size=(120, 32)):
+            await app.submit("/worktree create origin")
+            await app.submit("/worktree create destination")
+            await app.submit("/worktree enter origin")
+            origin = app._session
+            await app.submit("launch")
+            await wait_idle(app)
+            (task,) = app._runtime.tasks.list()
+            await app._runtime.tasks.wait(task)
+            await app.submit("/worktree exit")
+            await app.submit("/worktree enter destination")
+            await app.submit("resume")
+            await wait_idle(app)
+            await app._runtime.tasks.wait(task)
+            assert (
+                origin.operation_root / "origin-only.txt"
+            ).read_text() == "in origin"
+            assert not (app._session.operation_root / "origin-only.txt").exists()
+            assert FileHistory(origin).head()
+
+    asyncio.run(run())
+
+
+def test_background_disabled_and_creation_failure(request, monkeypatch):
+    from zhisway.worktree.models import WorktreeError
+
+    repo = request.getfixturevalue("worktree_repo")
+    put_role(repo, "reader", "tools: [read_file]\nisolation: worktree\n")
+    child_requests = []
+    tool_results = []
+
+    class Provider(Scripted):
+        async def stream(self, request):
+            request.mark_dispatched()
+            last = request.messages[-1]
+            if request.purpose == "subagent":
+                child_requests.append(request)
+                yield StreamEvent(
+                    text="completed isolated child", done=True, finish_reason="stop"
+                )
+            elif last.content in {"launch", "failing"}:
+                yield StreamEvent(
+                    tool_calls=[
+                        ToolCall(
+                            last.content,
+                            "agent",
+                            '{"description":"fixture","prompt":"read","subagent_type":"reader","run_in_background":true}',
+                        )
+                    ],
+                    done=True,
+                    finish_reason="tool_calls",
+                )
+            else:
+                tool_results.extend(last.tool_results)
+                yield StreamEvent(text="main", done=True, finish_reason="stop")
+
+    async def run():
+        app = make_app(repo, monkeypatch, Provider())
+        app._subagent_background = False
+        async with app.run_test(size=(120, 32)):
+            await app.submit("launch")
+            await wait_idle(app)
+            assert not app._runtime.tasks.list()
+            (successful,) = tool_results
+            assert (
+                successful.tool_call_id == "launch"
+                and "completed isolated child" in successful.content
+            )
+
+            async def fail(*_args, **_kwargs):
+                raise WorktreeError("synthetic checkout failure")
+
+            monkeypatch.setattr(app._worktrees.manager, "create", fail)
+            await app.submit("failing")
+            await wait_idle(app)
+            assert len(child_requests) == 1
+            assert any(
+                result.tool_call_id == "failing" and result.is_error
+                for result in tool_results
+            )
+
+    asyncio.run(run())

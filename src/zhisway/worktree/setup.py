@@ -4,6 +4,7 @@ import shutil
 from collections.abc import Awaitable, Callable
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
+from tempfile import mkdtemp
 
 from zhisway.config import WorktreeConfig
 from zhisway.permission.settings import SettingsError, load_settings
@@ -162,3 +163,49 @@ async def prepare_tree(tree: Worktree, config: WorktreeConfig, git: Git) -> None
             await step
         except (OSError, UnicodeError, SettingsError, WorktreeError) as error:
             tree.warnings.append(f"准备 {name} 失败。{error}")
+
+
+class PreparedRemoval:
+    def __init__(self, tree: Worktree) -> None:
+        self.tree = tree
+        self.directory: Path | None = None
+        self.moved: list[tuple[str, Path]] = []
+
+    def stage(self) -> None:
+        if not self.tree.prepared:
+            return
+        self.directory = Path(
+            mkdtemp(prefix=f".remove-{self.tree.id}-", dir=self.tree.path.parent)
+        )
+        for number, (key, expected) in enumerate(self.tree.prepared.items()):
+            source = local_path(self.tree.path, key, leaf_link=True)
+            if proof(self.tree.path, key) != expected:
+                raise WorktreeError("准备产物在删除前发生变更。")
+            backup = self.directory / str(number)
+            source.rename(backup)
+            self.moved.append((key, backup))
+            if proof(self.directory, backup.name) != expected:
+                raise WorktreeError("准备产物在移动时发生变更。")
+
+    def finish(self, *, restore: bool) -> str:
+        if self.directory is None:
+            return ""
+        errors = []
+        for key, backup in reversed(self.moved):
+            try:
+                if restore:
+                    target = local_path(self.tree.path, key, leaf_link=True)
+                    if target.exists() or target.is_symlink():
+                        raise WorktreeError("目标已有新文件")
+                    backup.rename(target)
+                else:
+                    backup.unlink(missing_ok=True)
+            except (OSError, WorktreeError):
+                errors.append(key)
+        if not errors:
+            try:
+                self.directory.rmdir()
+                return ""
+            except OSError:
+                pass
+        return f"准备产物仍保存在 {self.directory}。"

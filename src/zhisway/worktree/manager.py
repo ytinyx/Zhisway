@@ -13,7 +13,7 @@ from zhisway.storage import FileLock, atomic_write_text, try_file_lock
 from .changes import protected_tip
 from .cleanup import cleanup_error, stale
 from .models import Removal, Worktree, WorktreeError
-from .setup import local_path, prepare_tree
+from .setup import PreparedRemoval, prepare_tree
 from .slug import TEMPORARY, flatten
 
 
@@ -102,7 +102,11 @@ class Manager:
             raise WorktreeError("当前目录不是 Git 工作区。")
         common = await common_dir(source)
         root = next(iter(await checkouts(source)), None)
-        if root is None or not root.is_dir():
+        if (
+            root is None
+            or not root.is_dir()
+            or (await git(root, "rev-parse", "--is-bare-repository")).strip() == "true"
+        ):
             raise WorktreeError("找不到 Git 主工作区。")
         local = common / "zhisway"
         try:
@@ -171,6 +175,16 @@ class Manager:
             raise WorktreeError("找不到该受管工作树。")
         return tree
 
+    async def _owner_marker(self, path: Path) -> Path:
+        raw = await git(path, "rev-parse", "--absolute-git-dir")
+        administrative = Path(raw.rstrip("\n")).resolve()
+        if administrative.parent != self.common / "worktrees":
+            raise WorktreeError("工作树 Git 管理身份无效。")
+        marker = administrative / "zhisway-owner"
+        if marker.resolve() != marker:
+            raise WorktreeError("工作树身份文件指向外部位置。")
+        return marker
+
     async def validate(self, tree: Worktree) -> None:
         if (
             tree.incomplete
@@ -190,6 +204,13 @@ class Manager:
             or await common_dir(tree.path) != self.common
         ):
             raise WorktreeError("Git 工作树不属于当前仓库。")
+        marker = await self._owner_marker(tree.path)
+        try:
+            matches = marker.read_bytes() == tree.id.encode("ascii")
+        except OSError as error:
+            raise WorktreeError("工作树身份记录缺失或不可读。") from error
+        if not matches:
+            raise WorktreeError("工作树身份与登记不符。")
 
     async def capture(self, source: Path) -> str:
         if await common_dir(source) != self.common:
@@ -281,9 +302,15 @@ class Manager:
                 moment,
                 manual,
             )
-            self._trees[name.casefold()] = tree
             try:
+                marker = await self._owner_marker(path)
+                atomic_write_text(marker, tree.id)
+                self._trees[name.casefold()] = tree
                 self._save()
+            except OSError as error:
+                raise WorktreeError(
+                    f"工作树已在 {path} 创建，但无法保存身份。"
+                ) from error
             except WorktreeError as error:
                 self._trees.pop(name.casefold(), None)
                 raise WorktreeError(f"工作树已在 {path} 创建。{error}") from error
@@ -349,25 +376,55 @@ class Manager:
             if discard
             else await protected_tip(tree, git)
         )
-        if not discard:
-            for key in tree.prepared:
-                try:
-                    local_path(tree.path, key, leaf_link=True).unlink(missing_ok=True)
-                except OSError as error:
-                    raise WorktreeError("无法移除准备产物，保留工作树。") from error
-        flags = ("--force",) if discard else ()
-        await git(self.root, "worktree", "remove", *flags, str(tree.path))
         tree.incomplete = True
+        try:
+            self._save()
+        except WorktreeError:
+            tree.incomplete = False
+            raise
+
+        preparation = PreparedRemoval(tree)
+        try:
+            if not discard:
+                preparation.stage()
+            flags = ("--force",) if discard else ()
+            await git(self.root, "worktree", "remove", *flags, str(tree.path))
+        except (WorktreeError, OSError, asyncio.CancelledError) as error:
+            still_present = tree.path.exists()
+            # Git can fail after moving some files. Preserve a recoverable copy if
+            # the checkout itself disappeared before the operation finished.
+            recovery = (
+                preparation.finish(restore=True)
+                if still_present
+                else f"准备产物仍保存在 {preparation.directory}。"
+                if preparation.directory
+                else ""
+            )
+            if still_present:
+                tree.incomplete = bool(recovery)
+                self._save()
+            if isinstance(error, asyncio.CancelledError):
+                raise
+            if not still_present:
+                return Removal(True, False, f"{error} {recovery}".strip())
+            raise WorktreeError(f"{error} {recovery}".strip()) from error
+
+        recovery = preparation.finish(restore=False)
         try:
             if ref in (await checkouts(self.root)).values():
                 raise WorktreeError("分支仍供另一工作树使用。")
             await git(self.root, "update-ref", "-d", ref, tip)
         except WorktreeError as error:
+            return Removal(True, False, f"{error} {recovery}".strip())
+
+        key = tree.name.casefold()
+        self._trees.pop(key)
+        try:
             self._save()
-            return Removal(True, False, str(error))
-        self._trees.pop(tree.name.casefold())
-        self._save()
-        return Removal(True, True)
+        except WorktreeError as error:
+            self._trees[key] = tree
+            return Removal(True, True, f"{error} {recovery}".strip())
+        return Removal(True, True, recovery)
 
     async def cleanup(self, expected: Worktree) -> Removal:
         async with self._operations:

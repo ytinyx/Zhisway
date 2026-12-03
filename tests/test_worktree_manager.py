@@ -89,11 +89,22 @@ def test_temp_sweep_keeps_occupied_and_changed(repo):
             busy = await manager.create("agent-a0000002", repo, manual=False)
             dirty = await manager.create("agent-a0000003", repo, manual=False)
             manual = await manager.create("agent-a0000004", repo)
+            recent = await manager.create("agent-a0000005", repo, manual=False)
+            pinned = await manager.create("agent-a0000007", repo, manual=False)
+            foreign = manager.directory / "agent-a0000006"
+            git(repo, "worktree", "add", "-b", "outside-zsw", str(foreign))
+            await manager.acquire(pinned.name, retain=True)
+            await manager.release(pinned.name)
             await manager.acquire(busy.name)
             (dirty.path / "server.py").write_text("edited", encoding="utf-8")
-            removed = await manager.sweep(now=datetime.now(UTC) + timedelta(days=2))
+            when = datetime.now(UTC) + timedelta(days=2)
+            recent.touched = when.isoformat()
+            removed = await manager.sweep(now=when)
             assert removed == [clean.name]
-            assert all(item.path.exists() for item in (busy, dirty, manual))
+            assert all(
+                item.path.exists() for item in (busy, dirty, manual, recent, pinned)
+            )
+            assert foreign.is_dir()
             await manager.release(busy.name)
         finally:
             await manager.close()
@@ -113,6 +124,149 @@ def test_keeps_new_commits_and_detached_branch(repo):
             with pytest.raises(WorktreeError):
                 await manager.remove(tree.name, discard=True)
             assert tree.path.exists()
+        finally:
+            await manager.close()
+
+    asyncio.run(run())
+
+
+def test_an_external_replacement_cannot_claim_original_identity(repo):
+    async def run():
+        manager = await Manager.open(repo)
+        try:
+            tree = await manager.create("identity", repo)
+            git(repo, "worktree", "remove", str(tree.path))
+            git(repo, "worktree", "add", str(tree.path), tree.branch)
+            with pytest.raises(WorktreeError, match="身份"):
+                await manager.acquire(tree.name)
+            with pytest.raises(WorktreeError, match="身份"):
+                await manager.remove(tree.name, discard=True)
+            assert tree.path.exists()
+        finally:
+            await manager.close()
+
+    asyncio.run(run())
+
+
+def test_after_removal_ledger_failure_reports_physical_result(repo, monkeypatch):
+    async def run():
+        manager = await Manager.open(repo)
+        try:
+            tree = await manager.create("agent-a0000001", repo, manual=False)
+            original = manager._save
+
+            def save():
+                if not tree.path.exists():
+                    raise WorktreeError("fixture: ledger unavailable after deletion")
+                original()
+
+            monkeypatch.setattr(manager, "_save", save)
+            report = await manager.cleanup(tree)
+            assert report.directory_removed and report.branch_removed
+            assert "ledger unavailable" in report.reason
+            assert not tree.path.exists() and not git(
+                repo, "branch", "--list", tree.branch
+            )
+            assert manager.find(tree.name).incomplete
+        finally:
+            await manager.close()
+
+    asyncio.run(run())
+
+
+def test_failed_git_removal_preserves_prepared_files(repo):
+    async def run():
+        settings = repo / ".zhisway" / "settings.local.yaml"
+        settings.parent.mkdir()
+        settings.write_text("permissions: {}\n")
+        manager = await Manager.open(repo)
+        try:
+            tree = await manager.create("locked", repo)
+            prepared = tree.path / ".zhisway" / "settings.local.yaml"
+            assert prepared.exists()
+            git(repo, "worktree", "lock", str(tree.path))
+            with pytest.raises(WorktreeError):
+                await manager.remove(tree.name)
+            assert prepared.read_text() == "permissions: {}\n"
+        finally:
+            await manager.close()
+
+    asyncio.run(run())
+
+
+def test_same_content_write_does_not_make_clean_tree_dirty(repo):
+    from zhisway.compact.state import SessionContext
+    from zhisway.tool.file_history import FileHistory
+
+    async def run():
+        manager = await Manager.open(repo)
+        try:
+            tree = await manager.create("agent-a0000004", repo, manual=False)
+            archive = SessionContext.create(repo).in_checkout(tree.path, tree.id)
+            path = tree.path / "server.py"
+            data = path.read_bytes()
+            history = FileHistory(archive, tracked=False)
+            history.track_write(path, data, lambda: path.write_bytes(data))
+            assert (await manager.cleanup(tree)).removed
+        finally:
+            await manager.close()
+
+    asyncio.run(run())
+
+
+def test_git_failure_and_unique_base_block_cleanup(repo, monkeypatch):
+    from zhisway.worktree import manager as module
+
+    async def run():
+        old = git(repo, "rev-parse", "HEAD")
+        git(repo, "commit", "--allow-empty", "-m", "unique")
+        manager = await Manager.open(repo)
+        try:
+            tree = await manager.create("alice", repo)
+            with pytest.raises(WorktreeError, match="另一"):
+                await Manager.open(repo)
+            original = module.git
+
+            async def status_fails(cwd, *args):
+                if args[0] == "status":
+                    raise WorktreeError("synthetic git status failure")
+                return await original(cwd, *args)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(module, "git", status_fails)
+                with pytest.raises(WorktreeError, match="status failure"):
+                    await manager.remove(tree.name)
+            git(repo, "update-ref", "refs/heads/main", old, tree.base_commit)
+            with pytest.raises(WorktreeError, match="基准"):
+                await manager.remove(tree.name)
+            assert tree.path.exists()
+            assert git(repo, "rev-parse", tree.branch) == tree.base_commit
+        finally:
+            await manager.close()
+
+    asyncio.run(run())
+
+
+def test_ref_failure_reports_partial_removal(repo, monkeypatch):
+    from zhisway.worktree import manager as module
+
+    async def run():
+        manager = await Manager.open(repo)
+        try:
+            tree = await manager.create("alice", repo)
+            original = module.git
+
+            async def refuse_ref(cwd, *args):
+                if args[0] == "update-ref":
+                    raise WorktreeError("synthetic ref update failure")
+                return await original(cwd, *args)
+
+            monkeypatch.setattr(module, "git", refuse_ref)
+            result = await manager.remove(tree.name)
+            assert result.directory_removed and not result.branch_removed
+            assert "ref update failure" in result.reason
+            assert manager.find(tree.name).incomplete
+            assert git(repo, "rev-parse", tree.branch) == tree.base_commit
         finally:
             await manager.close()
 

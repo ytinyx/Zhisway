@@ -6,7 +6,7 @@ from pathlib import Path
 
 from ..compact.state import SESSION_ID, SessionContext, session_path
 from .load import load_session
-from .writer import session_lock, workspace_pending_owner
+from .writer import has_pending_workspace, session_lock
 
 
 class SessionBusy(OSError):
@@ -25,7 +25,7 @@ def remove_session(session: SessionContext) -> bool:
             if load_session(session).title is None:
                 raise ValueError("找不到可删除的会话。")
             if (
-                workspace_pending_owner(session.work_dir) == session.session_id
+                has_pending_workspace(session)
                 or session_path(
                     session.work_dir, session.session_id, "checkpoints", "pending.json"
                 ).exists()

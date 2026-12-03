@@ -17,7 +17,7 @@ from uuid import uuid4
 
 from ..compact.state import SessionContext, session_path
 from ..session.load import load_session
-from ..session.writer import session_lock, workspace_pending_owner
+from ..session.writer import session_lock, workspace_lock_path, workspace_pending_owner
 from ..storage import try_file_lock
 
 MAX_VERSION_BYTES = 16 * 1024**2
@@ -135,7 +135,9 @@ class FileHistory:
         )
         self.directory = session_path(session.work_dir, *self._parts)
         self.pending = self.directory / "pending.json"
-        self.pointer = session_path(self.root, ".locks", "workspace.pending")
+        self.pointer = workspace_lock_path(
+            session.work_dir, session.checkout_id, "workspace.pending"
+        )
         self.coverage_gap = False
         self.tracked = tracked
         self.writer_owned = writer_owned
@@ -207,7 +209,9 @@ class FileHistory:
 
     @contextmanager
     def _locked(self) -> Iterator[None]:
-        path = session_path(self.root, ".locks", "workspace.lock")
+        path = workspace_lock_path(
+            self.session.work_dir, self.session.checkout_id, "workspace.lock"
+        )
         path.parent.mkdir(parents=True, exist_ok=True)
         lock = try_file_lock(path)
         if lock is None:
@@ -302,7 +306,7 @@ class FileHistory:
         self._prune_unused_images()
 
     def _settle_workspace(self) -> None:
-        owner = workspace_pending_owner(self.root)
+        owner = workspace_pending_owner(self.session.work_dir, self.session.checkout_id)
         if owner is None:
             if self._local("pending.json").exists():
                 if self.writer_owned:
