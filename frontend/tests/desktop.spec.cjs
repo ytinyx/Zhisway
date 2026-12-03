@@ -77,6 +77,22 @@ async function dragSeparator(page, separator, dx, dy) {
   await page.mouse.up()
 }
 
+function gripOpacity(handle) {
+  return handle.evaluate(node => Number(getComputedStyle(node, '::after').opacity))
+}
+
+async function waitForGrip(page, handle, visible) {
+  const element = await handle.elementHandle()
+  try {
+    await page.waitForFunction(({ element, visible }) => {
+      const opacity = Number(getComputedStyle(element, '::after').opacity)
+      return visible ? opacity > 0.99 : opacity < 0.01
+    }, { element, visible })
+  } finally {
+    await element.dispose()
+  }
+}
+
 async function state(page) {
   return page.evaluate(async () => {
     const boot = await window.zhisway.bootstrap()
@@ -384,12 +400,31 @@ test('Windows Electron groups actual changes and resizes workbench panes without
     for (const [separator, orientation] of [[left, 'vertical'], [right, 'vertical'], [list, 'horizontal']]) {
       assert.equal(await separator.getAttribute('aria-orientation'), orientation)
     }
+    await page.mouse.move(70, 25)
+    assert.deepEqual(await Promise.all([left, right, list].map(gripOpacity)), [0, 0, 0],
+      'workbench grip markers are hidden at rest')
+    for (const handle of [left, right, list]) {
+      await handle.hover()
+      await waitForGrip(page, handle, true)
+      await page.mouse.move(70, 25)
+      await waitForGrip(page, handle, false)
+    }
 
     const size = (selector, dimension = 'width') =>
       page.locator(selector).evaluate((node, property) => node.getBoundingClientRect()[property], dimension)
     const initialSidebar = await size('.workspace-sidebar')
     const initialChat = await size('.chat-main')
-    await dragSeparator(page, left, 80, 0)
+    const sidebarGrip = await left.boundingBox()
+    const pointerX = sidebarGrip.x + sidebarGrip.width / 2
+    await page.mouse.move(pointerX, sidebarGrip.y + sidebarGrip.height / 2)
+    await page.mouse.down()
+    try {
+      await page.mouse.move(pointerX + 80, 25, { steps: 6 })
+      await waitForGrip(page, left, true)
+    } finally {
+      await page.mouse.up()
+    }
+    await waitForGrip(page, left, false)
     const widerSidebar = await size('.workspace-sidebar')
     const narrowerChat = await size('.chat-main')
     assert.ok(widerSidebar >= initialSidebar + 74)
@@ -484,29 +519,24 @@ test('Windows Electron resizes centered chat content independently of the workbe
     const right = page.getByRole('separator', { name: '调整聊天内容宽度（右侧）', exact: true })
     assert.equal(await left.count(), 1, 'the transcript has its own left resize handle')
     assert.equal(await right.count(), 1, 'the transcript has its own right resize handle')
-    const gripOpacities = async () => Promise.all([left, right].map(handle =>
-      handle.evaluate(node => Number(getComputedStyle(node, '::after').opacity))))
-    async function waitForGrip(handle, visible) {
-      const element = await handle.elementHandle()
-      try {
-        await page.waitForFunction(({ element, visible }) => {
-          const opacity = Number(getComputedStyle(element, '::after').opacity)
-          return visible ? opacity > 0.99 : opacity < 0.01
-        }, { element, visible })
-      } finally {
-        await element.dispose()
-      }
-    }
+    const chatLeftGrip = await left.boundingBox()
+    const outerLeftGrip = await page.getByRole('separator', { name: '调整工作区侧栏宽度', exact: true }).boundingBox()
+    const messages = await page.locator('.messages').boundingBox()
+    assert.ok(chatLeftGrip.width >= 15, 'the chat grip has a wider pointer target')
+    assert.ok(messages.x - chatLeftGrip.x - chatLeftGrip.width >= 12,
+      'the chat grip sits apart from the message column in a wide window')
+    assert.ok(chatLeftGrip.x >= outerLeftGrip.x + outerLeftGrip.width,
+      'the chat grip does not overlap the workbench splitter')
     await page.mouse.move(70, 25)
-    assert.deepEqual(await gripOpacities(), [0, 0], 'chat grip markers are hidden at rest')
+    assert.deepEqual(await Promise.all([left, right].map(gripOpacity)), [0, 0], 'chat grip markers are hidden at rest')
     await left.hover()
-    await waitForGrip(left, true)
-    assert.equal((await gripOpacities())[1], 0, 'hover reveals only the targeted grip')
+    await waitForGrip(page, left, true)
+    assert.equal(await gripOpacity(right), 0, 'hover reveals only the targeted grip')
     await page.mouse.move(70, 25)
-    await waitForGrip(left, false)
+    await waitForGrip(page, left, false)
     await left.press('Tab')
     assert.equal(await right.evaluate(node => node.matches(':focus-visible')), true)
-    await waitForGrip(right, true)
+    await waitForGrip(page, right, true)
 
     const geometry = selector => page.locator(selector).evaluate(node => {
       const { x, width } = node.getBoundingClientRect()
