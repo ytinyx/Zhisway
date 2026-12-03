@@ -3,13 +3,15 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import MarkdownIt from 'markdown-it'
 import Icon from './Icon.vue'
 import ReviewPane from './ReviewPane.vue'
+import ApprovalCard from './ApprovalCard.vue'
+import ToolReceipt from './ToolReceipt.vue'
 import { useDesktop } from './useDesktop'
-import { pathname, replacement, timeline } from './timeline'
+import { timeline } from './timeline'
 import mark from '../../docs/superpowers/sprint-15-桌面版基础/品牌素材/银色标志.png'
 import wordmark from '../../docs/superpowers/sprint-15-桌面版基础/品牌素材/手写字标.png'
 
 const {
-  workspaces, rows, wid, sid, detail, run, active, ready, connecting, reconnecting,
+  workspaces, rows, wid, sid, detail, run, activity, submittingApproval, active, ready, connecting, reconnecting,
   error, submitBusy, archiveUnsaved, workspace, draft, model, viewKey, runningHere,
   runningElsewhere, bootstrap, pick, reload, send, openSession, approve, stop, retryDraft,
 } = useDesktop()
@@ -23,14 +25,18 @@ const input = ref<HTMLTextAreaElement>()
 const sidebarButton = ref<HTMLButtonElement>()
 const follow = ref(true)
 const reviewId = ref('')
+const reviewTab = ref<'request' | 'changes' | null>(null)
+const activeApproval = computed(() => run.value?.pending[0])
+const changes = computed(() => activity.value?.changes ?? [])
+const changesAvailable = computed(() => !!activity.value || !detail.value?.history.length)
 let reviewTrigger: HTMLElement | null = null
 const scrollPositions = new Map<string, number>()
 let pendingScroll: string | null = null
-const items = computed(() => timeline(detail.value?.history ?? [], run.value))
+const items = computed(() => timeline(detail.value?.history ?? [], run.value, activity.value))
 const visibleItems = computed(() => items.value.filter(item => item.type !== 'notice' || item.text !== run.value?.message))
 const review = computed(() => {
-  const item = items.value.find(item => item.type === 'approval' && item.key === reviewId.value)
-  return item?.type === 'approval' ? item : null
+  const row = items.value.find(item => item.type === 'tool' && item.approval?.id === reviewId.value)
+  return row?.type === 'tool' ? row : null
 })
 const narrow = computed(() => width.value <= 760)
 const overlay = computed(() => width.value - (sidebar.value && !narrow.value ? 220 : 0) < 840)
@@ -60,24 +66,40 @@ async function select(id: string, session = '') {
   if (narrow.value) sidebar.value = false
   await openSession(id, session)
 }
-async function showReview(id: string, event: MouseEvent) {
+async function openReview(tab: 'request' | 'changes', event: MouseEvent) {
   reviewTrigger = event.currentTarget as HTMLElement
-  reviewId.value = id
+  reviewTab.value = tab
   if (narrow.value) sidebar.value = false
   await nextTick()
   document.querySelector<HTMLElement>('.review-close')?.focus()
 }
+function showReview(id: string, event: MouseEvent) {
+  reviewId.value = id
+  void openReview('request', event)
+}
+function showChanges(event: MouseEvent) {
+  if (activeApproval.value && !reviewId.value) reviewId.value = activeApproval.value.id
+  void openReview('changes', event)
+}
 async function closeReview() {
-  reviewId.value = ''
+  reviewTab.value = null
   await nextTick()
-  reviewTrigger?.focus()
+  if (reviewTrigger?.isConnected) reviewTrigger.focus()
+  else input.value?.focus()
   reviewTrigger = null
 }
+async function returnApproval() {
+  await closeReview()
+  focusApproval()
+}
+function focusApproval() {
+  document.querySelector<HTMLElement>('.approval-card .approval-details')?.focus()
+}
 function keyboard(event: KeyboardEvent) {
-  const modal = review.value && overlay.value ? document.querySelector('.review')
+  const modal = reviewTab.value && overlay.value ? document.querySelector('.review')
     : narrow.value && sidebar.value ? document.querySelector('.workspace-sidebar') : null
   if (event.key === 'Escape') {
-    if (review.value) { event.preventDefault(); void closeReview() }
+    if (reviewTab.value) { event.preventDefault(); void closeReview() }
     else if (narrow.value && sidebar.value) { sidebar.value = false; sidebarButton.value?.focus() }
   }
   if (event.key !== 'Tab' || !modal) return
@@ -113,6 +135,7 @@ watch(viewKey, (next, previous) => {
   if (chat.value && previous) scrollPositions.set(previous, chat.value.scrollTop)
   pendingScroll = next
   reviewId.value = ''
+  reviewTab.value = null
   reviewTrigger = null
 }, { flush: 'sync' })
 watch(items, async () => {
@@ -155,6 +178,7 @@ onBeforeUnmount(() => {
       <button ref="sidebarButton" type="button" class="icon-button" :aria-label="sidebar ? '收起工作区侧栏' : '展开工作区侧栏'" :aria-expanded="sidebar" @click="toggleSidebar"><Icon name="sidebar" /></button>
       <div class="brand"><img :src="mark" alt=""><strong>知隧</strong></div>
       <div class="active-heading" v-if="workspace" :title="detail?.operation_path || workspace.operation_path">{{ workspace.name }} <span>/</span> {{ title }}</div>
+      <button v-if="workspace" class="flat changes-toggle" type="button" aria-label="本轮变更" @click="showChanges">本轮变更 <small>{{ changes.length }}</small></button>
       <div class="connection"><i :class="{ connected: ready }" />{{ connecting ? '正在连接' : !ready ? '服务未连接' : reconnecting ? '正在重连' : '本机服务已连接' }}</div>
     </header>
 
@@ -204,16 +228,9 @@ onBeforeUnmount(() => {
                 <article v-if="item.type === 'user'" class="user"><div>{{ item.text }}</div></article>
                 <article v-else-if="item.type === 'assistant'" class="assistant" v-html="md.render(item.text)" />
                 <p v-else-if="item.type === 'notice'" class="notice">{{ item.text }}</p>
-                <details v-else-if="item.type === 'tool'" class="tool" :data-call-id="item.key">
-                  <summary><Icon :name="item.result && !item.result.is_error ? 'checked' : 'doc'" /><code>{{ item.name }}</code><span>{{ item.args }}</span><span>· {{ item.result ? (item.result.is_error ? '未执行或失败' : item.name === 'read_file' ? '已读取' : '已完成') : '运行中' }}</span></summary>
-                  <pre v-if="item.result">{{ item.result.text }}</pre>
-                </details>
-                <article v-else-if="item.type === 'approval'" class="change-card">
-                  <header><span class="file-icon"><Icon name="doc" /></span><strong>{{ item.decision ? (item.decision === 'deny' ? '已拒绝请求' : item.decision === 'cancelled' ? '请求已停止' : '请求已结算') : replacement(item.approval) ? '待确认修改 1 个文件' : '待确认工具请求' }}</strong>
-                    <button type="button" @click="showReview(item.key, $event)">{{ replacement(item.approval) ? '查看变更' : '查看请求' }}</button>
-                  </header>
-                  <div class="file-row"><Icon name="doc" /><span>{{ pathname(item.approval) || item.approval.name }}</span><code>{{ item.approval.name }}</code></div>
-                </article>
+                <ToolReceipt v-else-if="item.type === 'tool'" :item="item"
+                             :can-locate="!!activeApproval && item.approval?.id === activeApproval.id"
+                             @locate="focusApproval" @review="item.approval && showReview(item.approval.id, $event)" />
               </template>
             </div>
           </div>
@@ -231,6 +248,9 @@ onBeforeUnmount(() => {
             </div>
             <div v-if="run?.status === 'stopping'" class="notice controls" role="status">正在停止</div>
             <div v-if="runningElsewhere" class="notice controls"><button type="button" class="flat" @click="busyLink">查看正在运行的会话</button></div>
+            <ApprovalCard v-if="activeApproval" :key="activeApproval.id" :approval="activeApproval"
+                          :count="run?.pending.length ?? 0" :busy="submittingApproval === activeApproval.id"
+                          @details="showReview(activeApproval.id, $event)" @decide="approve(activeApproval.id, $event)" />
             <form class="composer" aria-label="输入区" @submit.prevent="runningHere ? stop() : sendMessage()">
               <textarea ref="input" v-model="draft" rows="1" aria-label="输入消息" :placeholder="runningHere ? '可以先写下后续问题…' : '发送消息'" @keydown="keyInput" />
               <div class="composer-bottom">
@@ -249,9 +269,11 @@ onBeforeUnmount(() => {
         </template>
       </main>
 
-      <button v-if="review && overlay" class="scrim review-scrim" type="button" aria-label="关闭审阅覆盖层" tabindex="-1" @click="closeReview" />
-      <ReviewPane v-if="review" :approval="review.approval" :decision="review.decision" :overlay="overlay"
-                  @close="closeReview" @decide="approve(review.key, $event)" />
+      <button v-if="reviewTab && overlay" class="scrim review-scrim" type="button" aria-label="关闭审阅覆盖层" tabindex="-1" @click="closeReview" />
+      <ReviewPane v-if="reviewTab" :approval="review?.approval" :decision="review?.decision" :overlay="overlay"
+                  :tab="reviewTab" :changes="changes" :incomplete="activity?.changes_incomplete ?? false"
+                  :available="changesAvailable" @tab="reviewTab = $event" @close="closeReview"
+                  @return-approval="returnApproval" />
     </div>
   </div>
 </template>

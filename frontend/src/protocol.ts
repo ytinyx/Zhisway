@@ -31,6 +31,28 @@ export interface Approval {
   args: Record<string, unknown>
   reason: string
   allow_rule: string
+  operation_dir: string
+}
+
+export interface ToolResult {
+  text: string
+  is_error: boolean
+  status?: 'succeeded' | 'failed' | 'denied' | 'cancelled'
+  exit_code?: number | null
+}
+
+export interface FileChange {
+  key: string
+  path: string
+  call_id: string
+  kind: 'added' | 'modified'
+  added: number | null
+  removed: number | null
+  steps: number
+  commits?: { call_id: string; before_size: number | null; after_size: number | null }[]
+  rows: { kind: 'add' | 'remove'; line: number; text: string; ending: string }[]
+  preview: 'ready' | 'unavailable' | 'discontinuous' | 'redacted'
+  truncated: boolean
 }
 
 export interface TimelineEvent {
@@ -43,7 +65,10 @@ export interface TimelineEvent {
   name?: string
   args?: string
   call_id?: string
-  result?: { text: string; is_error: boolean } | null
+  result?: ToolResult | null
+  key?: string
+  change?: FileChange | null
+  incomplete?: boolean
   message?: string
   approval?: Approval
   approval_id?: string
@@ -65,6 +90,8 @@ export interface Run {
   saved: boolean
   timeline: TimelineEvent[]
   pending: Approval[]
+  changes: FileChange[]
+  changes_incomplete: boolean
   effects_possible: boolean
 }
 
@@ -76,6 +103,7 @@ export interface SessionDetail {
   saved: boolean
   history: Message[]
   run: Run | null
+  activity_run_id: string | null
 }
 
 export type Active = { workspace_id: string; session_id: string; run_id: string; pending: boolean }
@@ -122,6 +150,10 @@ declare global {
   interface Window { zhisway: Bridge }
 }
 
+export function newestSnapshot(current: Run, incoming: Run): Run {
+  return current.id === incoming.id && current.last_seq > incoming.last_seq ? current : incoming
+}
+
 export function applyEvent(run: Run, event: TimelineEvent): void {
   if (event.seq <= run.last_seq) return
   run.last_seq = event.seq
@@ -143,6 +175,20 @@ export function applyEvent(run: Run, event: TimelineEvent): void {
     case 'approval.settled':
       run.pending = run.pending.filter(item => item.id !== event.approval_id)
       run.timeline.push(event)
+      break
+    case 'file.change': {
+      const index = run.changes.findIndex(change => change.key === event.key)
+      if (index === -1) {
+        if (event.change) run.changes.push(event.change)
+      } else if (event.change) {
+        run.changes[index] = event.change
+      } else {
+        run.changes.splice(index, 1)
+      }
+      break
+    }
+    case 'file.coverage':
+      run.changes_incomplete = event.incomplete ?? true
       break
     case 'assistant.delta': {
       const last = run.timeline.at(-1)

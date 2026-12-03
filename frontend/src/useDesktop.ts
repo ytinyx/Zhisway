@@ -1,5 +1,5 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { applyEvent, type Active, type Decision, type Delivery, type Run, type SendRequest,
+import { applyEvent, newestSnapshot, type Active, type Decision, type Delivery, type Run, type SendRequest,
   type SessionDetail, type SessionRow, type Workspace } from './protocol'
 
 const bridge = window.zhisway
@@ -12,6 +12,9 @@ export function useDesktop() {
   const sid = ref('')
   const detail = ref<SessionDetail | null>(null)
   const run = ref<Run | null>(null)
+  const retained = ref<Run | null>(null)
+  const activity = computed(() => run.value ?? retained.value)
+  const submittingApproval = ref('')
   const active = ref<Active | null>(null)
   const ready = ref(false)
   const connecting = ref(true)
@@ -80,6 +83,7 @@ export function useDesktop() {
     sid.value = sessionId
     detail.value = null
     run.value = null
+    retained.value = null
     error.value = ''
     retryText = ''
     remember()
@@ -96,6 +100,10 @@ export function useDesktop() {
     if (byArchive && modelFor.value[id] === undefined) model.value = byArchive.id
     attach(response.value.run)
     if (response.value.run?.status === 'finished') await finished(response.value.run)
+    if (!response.value.run && response.value.activity_run_id) {
+      const prior = await bridge.getRun(id, sessionId, response.value.activity_run_id)
+      if (prior.ok && viewRevision.value === target && !run.value) retained.value = prior.value
+    }
   }
 
   function attach(value: Run | null) {
@@ -123,19 +131,25 @@ export function useDesktop() {
     archiveUnsaved.value = response.value.runtime.unsaved
     instance = response.value.runtime.id
     await Promise.all(workspaces.value.map(item => readRows(item.id)))
-    if (active.value) {
-      await openSession(active.value.workspace_id, active.value.session_id)
-      return
-    }
     try {
       const saved = JSON.parse(localStorage.getItem('zhisway.selection') ?? 'null')
       const item = saved && workspaces.value.find(item => item.path === saved.path)
       if (item) {
+        const sameActive = active.value?.workspace_id === item.id && active.value?.session_id === saved.sid
         const exists = rows.value[item.id]?.some(row => row.session_id === saved.sid)
-        await openSession(item.id, exists ? saved.sid : '')
-        if (saved.instance !== instance && saved.pending) error.value = '上次运行已中断，请核对已保存的历史。'
+        if (!saved.sid || exists || sameActive) {
+          await openSession(item.id, saved.sid)
+          if (saved.instance !== instance && saved.pending) error.value = '上次运行已中断，请核对已保存的历史。'
+          return
+        }
+        if (!active.value) {
+          await openSession(item.id)
+          if (saved.pending) error.value = '上次运行已中断，请核对已保存的历史。'
+          return
+        }
       }
     } catch { /* The saved selection is advisory. */ }
+    if (active.value) await openSession(active.value.workspace_id, active.value.session_id)
   }
 
   async function pick() {
@@ -225,8 +239,9 @@ export function useDesktop() {
     if (target !== viewRevision.value || current.id !== run.value?.id) return
     if (snapshot.ok) {
       cancelReconnect()
-      attach(snapshot.value)
-      if (snapshot.value.status === 'finished') await finished(snapshot.value)
+      const selected = newestSnapshot(run.value, snapshot.value)
+      attach(selected)
+      if (selected.status === 'finished') await finished(selected)
     } else if (snapshot.code === 'expired') {
       await openSession(current.workspace_id, current.session_id)
     } else {
@@ -239,7 +254,7 @@ export function useDesktop() {
     if (['blocked', 'binding_unavailable'].includes(current.outcome ?? '')) {
       draft.value = retryText || current.timeline.find(item => item.type === 'user.message')?.text || ''
     }
-    active.value = null
+    if (active.value?.run_id === current.id) active.value = null
     await Promise.all([refreshRuntime(), readRows(current.workspace_id)])
   }
 
@@ -269,9 +284,16 @@ export function useDesktop() {
 
   async function approve(id: string, decision: Decision) {
     const current = run.value
-    if (!current || !current.pending.some(item => item.id === id)) return
-    const response = await bridge.approve(current.workspace_id, current.session_id, current.id, id, decision)
-    if (!response.ok) error.value = response.message
+    if (!current || submittingApproval.value === id || !current.pending.some(item => item.id === id)) return
+    submittingApproval.value = id
+    try {
+      const response = await bridge.approve(current.workspace_id, current.session_id, current.id, id, decision)
+      if (run.value?.id !== current.id) return
+      if (!response.ok) error.value = response.message
+      if (run.value.pending.some(item => item.id === id)) await resubscribe()
+    } finally {
+      if (submittingApproval.value === id) submittingApproval.value = ''
+    }
   }
 
   async function stop() {
@@ -305,7 +327,7 @@ export function useDesktop() {
   onBeforeUnmount(() => { removeListener?.(); clearInterval(runtimePoll); cancelReconnect(); void bridge?.unsubscribe() })
 
   return {
-    workspaces, rows, wid, sid, detail, run, active, ready, connecting, reconnecting, error,
+    workspaces, rows, wid, sid, detail, run, activity, submittingApproval, active, ready, connecting, reconnecting, error,
     submitBusy, archiveUnsaved, workspace, draft, model, viewKey, runningHere, runningElsewhere,
     bootstrap, pick, reload, send, openSession, approve, stop, retryDraft,
   }

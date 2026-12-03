@@ -50,8 +50,13 @@ async function modelFixture() {
       else if (results.length < 3) { send({ content: '这次只替换第一行标题。' }); tools([edit]) }
       else {
         const last = results.at(-1).content
-        send({ content: last.includes('拒绝') ? '已保留原文件。' : '已处理 README.md。' })
-        finish('stop')
+        const end = () => {
+          if (res.destroyed) return
+          send({ content: last.includes('拒绝') ? '已保留原文件。' : '已处理 README.md。' })
+          finish('stop')
+        }
+        if (question.includes('缓慢结束')) setTimeout(end, 1250)
+        else end()
       }
     } else if (question.includes('标题') && !results.length) {
       tools(reads)

@@ -1,15 +1,19 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import Icon from './Icon.vue'
-import type { Approval, Decision } from './protocol'
+import RunChangesPane from './RunChangesPane.vue'
+import type { Approval, FileChange } from './protocol'
 import { pathname, replacement } from './timeline'
 
-const props = defineProps<{ approval: Approval; decision?: string; overlay: boolean }>()
-const emit = defineEmits<{ close: []; decide: [decision: Decision] }>()
+const props = defineProps<{
+  approval?: Approval; decision?: string; overlay: boolean; tab: 'request' | 'changes'
+  changes: FileChange[]; incomplete: boolean; available: boolean
+}>()
+const emit = defineEmits<{ close: []; tab: [tab: 'request' | 'changes']; returnApproval: [] }>()
 const diff = computed(() => replacement(props.approval))
-const name = computed(() => pathname(props.approval))
+const name = computed(() => props.approval && pathname(props.approval))
 const expanded = ref(false)
-watch(() => props.approval.id, () => { expanded.value = false })
+watch(() => props.approval?.id, () => { expanded.value = false })
 const visible = (lines: string[]) => expanded.value ? lines : lines.slice(0, 18)
 </script>
 
@@ -17,10 +21,12 @@ const visible = (lines: string[]) => expanded.value ? lines : lines.slice(0, 18)
   <aside class="review" :class="{ overlay }" :role="overlay ? 'dialog' : 'region'"
          :aria-modal="overlay || undefined" aria-label="审阅栏">
     <header class="review-tabs">
-      <span><Icon name="doc" />{{ name ? '变更 · ' + name : '工具请求' }}</span>
+      <button v-if="approval" type="button" :aria-pressed="tab === 'request'" @click="emit('tab', 'request')"><Icon name="doc" />请求详情</button>
+      <button type="button" :aria-pressed="tab === 'changes'" @click="emit('tab', 'changes')">本轮变更 <small>{{ changes.length }}</small></button>
       <button type="button" class="icon-button review-close" aria-label="关闭审阅栏" title="关闭审阅栏" @click="emit('close')"><Icon name="close" /></button>
     </header>
-    <div class="review-body">
+    <RunChangesPane v-if="tab === 'changes' || !approval" v-bind="{ changes, incomplete, available }" />
+    <div v-else class="review-body">
       <div class="review-meta"><i v-if="!decision" class="amber-dot" />{{ decision === 'deny' ? '已拒绝' : decision === 'cancelled' ? '已停止' : decision ? '已结算' : '待审批' }}<code>{{ approval.name }}</code></div>
       <h2>{{ name || approval.name }}</h2>
       <p class="why">{{ approval.reason }}</p>
@@ -33,17 +39,12 @@ const visible = (lines: string[]) => expanded.value ? lines : lines.slice(0, 18)
         <button v-if="diff.removed.length > 18 || diff.added.length > 18" class="flat" @click="expanded = !expanded">{{ expanded ? '收起' : '展开全部' }}</button>
       </div>
       <details class="arguments" :open="!diff || undefined">
-        <summary><Icon name="right" />请求详情</summary>
+        <summary><Icon name="right" />工具参数</summary>
+        <p v-if="approval.operation_dir">运行目录 {{ approval.operation_dir }}</p>
         <pre>{{ JSON.stringify(approval.args, null, 2) }}</pre>
-        <template v-if="approval.allow_rule && !decision">
-          <code>{{ approval.allow_rule }}</code>
-          <button type="button" class="flat always" @click="emit('decide', 'always')">始终允许此规则</button>
-        </template>
+        <p v-if="approval.allow_rule"><code>{{ approval.allow_rule }}</code></p>
       </details>
-      <div v-if="!decision" class="verdict">
-        <button type="button" @click="emit('decide', 'deny')">拒绝本次</button>
-        <button type="button" class="primary" @click="emit('decide', 'allow')">允许本次</button>
-      </div>
+      <button v-if="!decision" type="button" class="flat return-approval" @click="emit('returnApproval')">返回审批</button>
     </div>
   </aside>
 </template>
