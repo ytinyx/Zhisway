@@ -7,6 +7,7 @@ import ApprovalCard from './ApprovalCard.vue'
 import ToolReceipt from './ToolReceipt.vue'
 import PaneResizeHandle from './PaneResizeHandle.vue'
 import WorkspaceSidebar from './WorkspaceSidebar.vue'
+import ArchiveSettings from './ArchiveSettings.vue'
 import { useWorkspacePresentation } from './workspacePresentation'
 import { usePaneSize } from './paneSizePreference'
 import { resolvePaneWidths } from './paneWidths'
@@ -32,6 +33,8 @@ const composer = ref<HTMLElement>()
 const composerHeight = ref(0)
 const input = ref<HTMLTextAreaElement>()
 const sidebarButton = ref<HTMLButtonElement>()
+const settingsTrigger = ref<HTMLButtonElement>()
+const settingsOpen = ref(false)
 const follow = ref(true)
 const reviewId = ref('')
 const reviewTab = ref<'request' | 'changes' | null>(null)
@@ -259,6 +262,12 @@ watch(items, async () => {
 })
 function focusDraft(text: string) { draft.value = text; input.value?.focus() }
 function busyLink() { if (active.value) void select(active.value.workspace_id, active.value.session_id) }
+async function closeSettings() {
+  settingsOpen.value = false
+  await nextTick()
+  const trigger = settingsTrigger.value?.disabled ? sidebarButton.value : settingsTrigger.value ?? sidebarButton.value
+  trigger?.focus()
+}
 async function toggleSidebar() {
   sidebar.value = !sidebar.value
   fittedReviewWidth.value = undefined
@@ -298,6 +307,10 @@ onBeforeUnmount(() => {
                           @expand="expandedWorkspace = $event" @pick="pickWorkspace" @select="select"
                           @toggle-pin="workspacePresentation.togglePin"
                           @rename="workspacePresentation.rename" />
+        <button ref="settingsTrigger" type="button" class="sidebar-settings-button" aria-haspopup="dialog"
+                :aria-expanded="settingsOpen" :disabled="!ready" @click="settingsOpen = true">
+          <Icon name="settings" />设置
+        </button>
         <PaneResizeHandle class="sidebar-divider" label="调整工作区侧栏宽度" orientation="vertical"
                           controls="workspace-sidebar" :value="paneWidths.sidebar.width"
                           :min="paneWidths.sidebar.min" :max="paneWidths.sidebar.max"
@@ -393,5 +406,7 @@ onBeforeUnmount(() => {
                   @return-approval="returnApproval" @always="activeApproval && decide(activeApproval.id, 'always')"
                   @resize="applyReviewWidth" @save-width="saveReviewWidth" @reset-width="restoreReviewWidth" />
     </div>
+    <ArchiveSettings v-if="settingsOpen" :ready="ready" :workspaces="presentedWorkspaces"
+                     :change-session="changeSession" @close="closeSettings" />
   </div>
 </template>

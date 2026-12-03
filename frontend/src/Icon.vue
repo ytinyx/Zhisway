@@ -15,6 +15,7 @@ const shapes: Record<string, string> = {
   edit: 'm14 6 4 4M4 16 16 4a2 2 0 0 1 4 4L8 20H4z',
   'folder-open': 'M3 18V6h6l2 3h9v2M3 18h16l2-7H5z',
   archive: 'M4 4h16v4H4zM6 8v12h12V8m-8 4h4',
+  settings: 'M10 3h4l.7 2.5 1.5.9 2.5-.7 2 3.5-1.8 1.8v2l1.8 1.8-2 3.5-2.5-.7-1.5.9L14 21h-4l-.7-2.5-1.5-.9-2.5.7-2-3.5L5.1 13v-2L3.3 9.2l2-3.5 2.5.7 1.5-.9L10 3ZM15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0z',
   trash: 'M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5m4-5v5',
   'workspace-folder': 'M3 8V6a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V8Z',
   'workspace-folder-open': 'M3 18V6a1 1 0 0 1 1-1h5l2 2h8a1 1 0 0 1 1 1v3M3 19h15a1 1 0 0 0 .95-.68L22 11H6l-3 8Z',

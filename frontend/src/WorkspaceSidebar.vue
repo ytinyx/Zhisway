@@ -30,9 +30,9 @@ type SidebarOverlay = {
   session?: SessionRow
 }
 type SessionDialog = {
-  mode: 'rename' | 'delete' | 'archived'
+  mode: 'rename' | 'delete'
   workspace: PresentedWorkspace
-  session?: SessionRow
+  session: SessionRow
 }
 const query = ref('')
 const search = computed(() => query.value.trim().toLowerCase())
@@ -198,7 +198,7 @@ async function restoreActionFocus(workspace: string, anchor?: HTMLElement) {
   target?.focus()
 }
 
-function showSessionDialog(mode: SessionDialog['mode'], workspace: PresentedWorkspace, session?: SessionRow) {
+function showSessionDialog(mode: SessionDialog['mode'], workspace: PresentedWorkspace, session: SessionRow) {
   dialogTrigger = overlay.value?.anchor
   dismiss()
   sessionDialog.value = { mode, workspace, session }
@@ -218,7 +218,7 @@ async function archiveSession(workspace: PresentedWorkspace, session: SessionRow
   archiving.value = true
   try {
     const response = await props.changeSession(workspace.id, session.session_id, { archived: true })
-    if (response.ok) notice.value = '会话已归档，可在工作区菜单恢复。'
+    if (response.ok) notice.value = '会话已归档，可在「设置 → 已归档会话」恢复。'
     else error.value = response.message
   } catch {
     error.value = '暂时无法归档会话，请重试。'
@@ -357,7 +357,6 @@ onBeforeUnmount(() => {
       <button type="button" role="menuitem" tabindex="-1" @click="select(overlay.workspace.id)"><Icon name="compose" />新建会话</button>
       <button type="button" role="menuitem" tabindex="-1" @click="pin(overlay.workspace)"><Icon name="pin" />{{ overlay.workspace.pinned ? '取消置顶' : '置顶工作区' }}</button>
       <button type="button" role="menuitem" tabindex="-1" @click="edit(overlay.workspace)"><Icon name="edit" />编辑工作区</button>
-      <button type="button" role="menuitem" tabindex="-1" @click="showSessionDialog('archived', overlay.workspace)"><Icon name="archive" />已归档会话</button>
       <div class="sidebar-menu-separator" role="separator" />
       <button type="button" role="menuitem" tabindex="-1" @click="openFolder(overlay.workspace)"><Icon name="folder-open" />在资源管理器中打开</button>
     </template>
