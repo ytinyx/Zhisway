@@ -87,7 +87,9 @@ async def recall_entries(
                     remaining -= cost
             if not available:
                 return ()
-            answer = await response_json(provider, make_request(SELECT_SYSTEM, payload))
+            answer = await response_json(
+                provider, make_request(SELECT_SYSTEM, payload, "recall")
+            )
             if not isinstance(answer, dict) or not isinstance(
                 answer.get("selected_memories"), list
             ):

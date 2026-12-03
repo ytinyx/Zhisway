@@ -103,7 +103,10 @@ class OpenAIProvider:
     async def stream(self, request: Request) -> AsyncGenerator[StreamEvent, None]:
         call = (
             self._call_log.begin(
-                provider=self.name, protocol="openai", model=self.model
+                provider=self.name,
+                protocol="openai",
+                model=self.model,
+                purpose=request.purpose,
             )
             if self._call_log is not None
             else None

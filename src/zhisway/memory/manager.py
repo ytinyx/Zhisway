@@ -66,6 +66,9 @@ class MemoryManager:
     def index_text(self) -> str:
         return clip_index(self._sections())
 
+    async def request_index(self) -> str:
+        return await _storage_call(self.index_text)
+
     def display_text(self) -> str:
         return self._sections() or "暂无长期记忆。"
 

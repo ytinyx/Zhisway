@@ -1,4 +1,5 @@
 import asyncio
+import re
 from dataclasses import dataclass, field
 
 from ..compact.state import (
@@ -8,8 +9,11 @@ from ..compact.state import (
     SessionContext,
 )
 from ..compact.token import usage_anchor
-from ..llm import ToolCall, Usage
+from ..llm import Provider, ToolCall, Usage
+from ..memory import MemoryManager, TurnSnapshot
 from ..permission.sandbox import project_target
+from ..session import LoadedSession, Record, SessionWriter
+from .extraction import ExtractionScheduler
 
 
 @dataclass
@@ -26,6 +30,67 @@ class SessionRuntime:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     anchor_overhead_bytes: int | None = field(default=None, init=False)
     _tool_ids: set[str] = field(default_factory=set, init=False, repr=False)
+
+    writer: SessionWriter | None = None
+    instructions: str = ""
+    memory: MemoryManager | None = None
+    scheduler: ExtractionScheduler = field(
+        default_factory=ExtractionScheduler, repr=False
+    )
+    restore_reminder: str = ""
+    success_count: int = field(default=0, init=False)
+    pending_turns: dict[str, TurnSnapshot] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    has_real_user: bool = field(default=False, init=False)
+    archive_notice: str = field(default="", init=False)
+    _archive_failed: bool = field(default=False, init=False)
+
+    def __post_init__(self) -> None:
+        if self.scheduler.active is None:
+            self.scheduler.activate(self)
+
+    def restore_state(self, loaded: LoadedSession) -> None:
+        self._tool_ids.update(loaded.tool_ids)
+        self.has_real_user = loaded.title is not None
+        self.success_count = len(loaded.successful_turns)
+        self.pending_turns = {
+            t.turn_id: TurnSnapshot(t.turn_id, t.user, t.assistant)
+            for t in loaded.successful_turns
+            if t.turn_id not in loaded.processed_turn_ids
+        }
+        self.reset_anchor()
+
+    async def archive(self, record: Record) -> bool:
+        if self.writer is None or self._archive_failed:
+            return False
+        try:
+            await self.writer.append_async(record)
+        except (OSError, ValueError):
+            self._archive_failed = True
+            self.archive_notice = "会话存档不可用，本次对话将继续保存在内存中。"
+            return False
+        return True
+
+    async def close_writer(self) -> None:
+        writer, self.writer = self.writer, None
+        if writer is not None:
+            await writer.aclose()
+
+    def record_success(self, provider: Provider, turn: TurnSnapshot) -> None:
+        self.success_count += 1
+        if self.memory is None:
+            return
+        self.pending_turns[turn.turn_id] = turn
+        explicit = bool(
+            re.search(
+                r"记住|记忆|别忘|\b(?:remember|memo)\b",
+                turn.user,
+                re.IGNORECASE | re.ASCII,
+            )
+        )
+        if explicit or self.success_count % 5 == 0:
+            self.scheduler.schedule(self, provider, turn.turn_id if explicit else None)
 
     def observe_usage(
         self, usage: Usage, message_count: int, *, overhead_bytes: int | None = None

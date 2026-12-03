@@ -64,7 +64,7 @@ def group_by_user_turn(messages: list[Message]) -> list[list[Message]]:
 async def summarize_once(
     provider: Provider, messages: list[Message], context_window: int
 ) -> str:
-    request = Request(messages=build_summary_prompt(messages))
+    request = Request(messages=build_summary_prompt(messages), purpose="compact")
     if estimate_tokens(0, request.messages, 0) > summary_input_threshold(
         context_window
     ):

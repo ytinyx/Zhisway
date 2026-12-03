@@ -168,13 +168,17 @@ class SessionWriter:
 
     @classmethod
     def open(
-        cls, session: SessionContext, *, secrets: tuple[str, ...] = ()
+        cls,
+        session: SessionContext,
+        *,
+        secrets: tuple[str, ...] = (),
+        existing_only: bool = False,
     ) -> SessionWriter | None:
         lock = lock_session(session)
         if lock is None:
             return None
         try:
-            stream = archive_path(session).open("a+b")
+            stream = archive_path(session).open("r+b" if existing_only else "a+b")
             try:
                 separator = False
                 if stream.seek(0, os.SEEK_END):

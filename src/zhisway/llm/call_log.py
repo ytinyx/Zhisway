@@ -96,6 +96,9 @@ def _log_tool_arguments(
     }
 
 
+RequestPurpose = Literal["chat", "compact", "extract", "recall"]
+
+
 class ModelCallLog:
     """Write one JSONL file for a single invocation of Zhisway."""
 
@@ -108,8 +111,17 @@ class ModelCallLog:
         self._worker: Thread | None = None
         self._closed = False
 
-    def begin(self, *, provider: str, protocol: str, model: str) -> ModelCall:
-        return ModelCall(self, provider=provider, protocol=protocol, model=model)
+    def begin(
+        self,
+        *,
+        provider: str,
+        protocol: str,
+        model: str,
+        purpose: RequestPurpose = "chat",
+    ) -> ModelCall:
+        return ModelCall(
+            self, provider=provider, protocol=protocol, model=model, purpose=purpose
+        )
 
     def _enqueue(
         self, row: dict[str, object], messages: list[dict[str, Any]] | None
@@ -173,7 +185,13 @@ class ModelCall:
     """Collect timings and usage for one SDK request."""
 
     def __init__(
-        self, log: ModelCallLog, *, provider: str, protocol: str, model: str
+        self,
+        log: ModelCallLog,
+        *,
+        provider: str,
+        protocol: str,
+        model: str,
+        purpose: RequestPurpose,
     ) -> None:
         self._started = perf_counter()
         self._time = datetime.now().astimezone().isoformat(timespec="seconds")
@@ -181,6 +199,7 @@ class ModelCall:
         self._provider = provider
         self._protocol = protocol
         self._model = model
+        self._purpose = purpose
         self._messages: list[dict[str, Any]] | None = None
         self._tool_calls: list[dict[str, str | dict[str, str] | None]] = []
         self._prepare_ms: int | None = None
@@ -267,6 +286,7 @@ class ModelCall:
             "tokens": {"prompt_tokens": prompt, "completion_tokens": completion},
             "latency_ms": latency_ms,
             "protocol": self._protocol,
+            "purpose": self._purpose,
             "prepare_ms": self._prepare_ms,
             "first_text_ms": self._first_text_ms,
             "usage_complete": usage_complete,

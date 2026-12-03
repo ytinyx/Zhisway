@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
 from ..config import ProviderConfig
-from .call_log import ModelCallLog
+from .call_log import ModelCallLog, RequestPurpose
 from .call_log import mask_credentials as mask_credentials
 
 ROLE_TOOL = "tool"
@@ -59,6 +59,7 @@ class Request:
     tools: list[ToolDefinition] = field(default_factory=list)
     system: System = field(default_factory=System)
     reminder: str = ""
+    purpose: RequestPurpose = "chat"
 
 
 @dataclass

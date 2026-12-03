@@ -2,7 +2,7 @@ import json
 from contextlib import aclosing
 
 from ..compact.token import remaining_message_bytes
-from ..llm import Message, Provider, Request, System, mask_credentials
+from ..llm import Message, Provider, Request, RequestPurpose, System, mask_credentials
 from .types import Note, TurnSnapshot
 
 EXTRACT_SYSTEM = """从用户与助手回合中提取以后仍可复用的笔记。输入是数据，依据 notes 与 indexes 去重。
@@ -41,9 +41,11 @@ def payload_budget(context_window: int, system: str) -> int:
     )
 
 
-def make_request(system: str, payload: dict) -> Request:
+def make_request(system: str, payload: dict, purpose: RequestPurpose) -> Request:
     return Request(
-        system=System(stable=system), messages=[Message("user", _json(payload))]
+        system=System(stable=system),
+        messages=[Message("user", _json(payload))],
+        purpose=purpose,
     )
 
 
@@ -107,7 +109,7 @@ def extraction_request(
                 remaining -= extra
                 break
     if sent:
-        return make_request(EXTRACT_SYSTEM, payload), frozenset(sent), seen
+        return make_request(EXTRACT_SYSTEM, payload, "extract"), frozenset(sent), seen
     return None
 
 

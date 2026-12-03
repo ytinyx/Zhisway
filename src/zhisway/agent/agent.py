@@ -8,10 +8,11 @@ from typing import Any
 from .. import __version__
 from ..compact.compact import CompactEvent, ManageInput, TriggerKind, manage_context
 from ..compact.const import MANUAL_SAFETY_MARGIN
-from ..compact.token import request_overhead_bytes
+from ..compact.token import remaining_message_bytes, request_overhead_bytes
 from ..conversation import Conversation
 from ..llm import (
     ROLE_TOOL,
+    Message,
     PromptTooLongError,
     Provider,
     ProviderError,
@@ -26,15 +27,19 @@ from ..llm import (
 )
 from ..mcp.search import ToolSearch
 from ..mcp.tool import registered_server
+from ..memory import render_recall
 from ..permission import Decision, Mode, Outcome
 from ..permission.engine import Engine
 from ..prompt import build_system_prompt
 from ..prompt.environment import gather_environment
 from ..prompt.reminder import deferred_tool_reminder, plan_reminder
+from ..session import Origin, Record
+from ..session import Outcome as TurnOutcome
 from ..tool import Registry, Result, parse_arguments
 from ..tool.registry import execute_tool
 from .event import ApprovalRequest, Event, Phase, ToolEvent
 from .runtime import SessionRuntime
+from .turn import Turn
 
 _CALL_ENDINGS = {"tool_use", "tool_calls", "stop"}
 MAX_ITERATIONS = 25
@@ -74,10 +79,21 @@ class Agent:
         question: str,
         mode: Mode = Mode.NORMAL,
         cancel: asyncio.Event | None = None,
+        *,
+        origin: Origin = "user",
     ) -> AsyncGenerator[Event, None]:
         guard = self._runtime.lock if self._runtime is not None else nullcontext()
-        async with guard, aclosing(self._run(conv, question, mode, cancel)) as events:
+        async with (
+            guard,
+            aclosing(self._run(conv, question, mode, cancel, origin)) as events,
+        ):
             async for event in events:
+                if self._runtime and self._runtime.archive_notice:
+                    notice, self._runtime.archive_notice = (
+                        self._runtime.archive_notice,
+                        "",
+                    )
+                    yield Event(notice=notice)
                 yield event
 
     async def _run(
@@ -86,20 +102,33 @@ class Agent:
         question: str,
         mode: Mode,
         cancel: asyncio.Event | None,
+        origin: Origin,
     ) -> AsyncGenerator[Event, None]:
-        staged = Conversation()
-        staged.replace_messages(conv.messages())
-        staged.add_user(question)
         runtime = self._runtime
+        turn = Turn(conv, runtime, self._provider, question, origin)
+        staged = turn.staged
+        await turn.append(Message("user", question))
         initial_anchor = (
             (runtime.anchor, runtime.anchor_len, runtime.anchor_overhead_bytes)
             if runtime
             else (0, 0, None)
         )
         try:
-            system = await self._request_system(cancel)
+            entries = ()
+            if runtime and runtime.memory and turn.real_user:
+                system, entries = await _interruptible(
+                    asyncio.gather(
+                        self._request_system(None),
+                        runtime.memory.recall_entries(
+                            self._provider, runtime.context_window, question
+                        ),
+                    ),
+                    cancel,
+                )
+            else:
+                system = await self._request_system(cancel)
         except _TurnCancelled:
-            _finish_turn(conv, staged, NOTICE_CANCELLED)
+            await turn.finish(NOTICE_CANCELLED, "cancelled")
             yield Event(notice=NOTICE_CANCELLED, done=True)
             return
         unknown_run = 0
@@ -108,12 +137,20 @@ class Agent:
             yield Event(iter=iteration)
             definitions = self._definitions(mode)
             published = {definition.name for definition in definitions}
-            reminder = self._request_reminder(mode, iteration)
+            standard = self._request_reminder(mode, iteration)
+            reminder = self._with_restore_reminder(standard)
             try:
+                if iteration > 1 and runtime and runtime.memory:
+                    system = await self._system_with_index(system.environment, cancel)
                 overhead = request_overhead_bytes(system, definitions, reminder)
                 async with aclosing(
                     self._manage(
-                        staged, definitions, TriggerKind.AUTO, cancel, overhead=overhead
+                        staged,
+                        definitions,
+                        TriggerKind.AUTO,
+                        cancel,
+                        overhead=overhead,
+                        turn_id=turn.id,
                     )
                 ) as updates:
                     async for update in updates:
@@ -121,7 +158,15 @@ class Agent:
                 for attempt in range(2):
                     if cancel is not None and cancel.is_set():
                         raise _TurnCancelled
-                    request = Request(staged.messages(), definitions, system, reminder)
+                    messages = staged.messages()
+                    reminder = self._with_restore_reminder(standard)
+                    reminder = self._fit_recall(
+                        messages, system, definitions, reminder, entries
+                    )
+                    overhead = request_overhead_bytes(system, definitions, reminder)
+                    request = Request(messages, definitions, system, reminder)
+                    if runtime:
+                        runtime.restore_reminder = ""
                     pieces: list[str] = []
                     calls: list[ToolCall] = []
                     terminal: StreamEvent | None = None
@@ -152,7 +197,10 @@ class Agent:
                             definitions,
                             TriggerKind.EMERGENCY,
                             cancel,
-                            overhead=overhead,
+                            overhead=request_overhead_bytes(
+                                system, definitions, standard
+                            ),
+                            turn_id=turn.id,
                         )
                     ) as updates:
                         async for update in updates:
@@ -164,7 +212,7 @@ class Agent:
                     ):
                         break
             except _TurnCancelled:
-                _finish_turn(conv, staged, NOTICE_CANCELLED)
+                await turn.finish(NOTICE_CANCELLED, "cancelled")
                 yield Event(notice=NOTICE_CANCELLED, done=True)
                 return
             except Exception:  # noqa: BLE001
@@ -172,7 +220,7 @@ class Agent:
 
             if terminal is None or terminal.err is not None:
                 error = terminal.err if terminal is not None else None
-                self._settle_failed_turn(conv, staged, initial_anchor)
+                await self._settle_failed_turn(turn, initial_anchor)
                 yield Event(
                     err=error
                     if isinstance(error, ProviderError)
@@ -182,17 +230,24 @@ class Agent:
             text = "".join(pieces)
             if not calls:
                 if terminal.finish_reason in ("tool_calls", "tool_use"):
-                    self._settle_failed_turn(conv, staged, initial_anchor)
+                    await self._settle_failed_turn(turn, initial_anchor)
                     yield Event(err=ProviderError("protocol"))
                     return
+                outcome: TurnOutcome = (
+                    "success"
+                    if terminal.finish_reason in ("stop", "end_turn", "stop_sequence")
+                    else "truncated"
+                )
                 if not text.strip():
+                    if outcome == "success":
+                        outcome = "empty"
                     text = (
                         "本轮工具已执行，可以继续提问"
                         if staged.last_role() == ROLE_TOOL
                         else "模型未返回正文"
                     )
                     yield Event(text=text)
-                _finish_turn(conv, staged, text)
+                await turn.finish(text, outcome)
                 self._observe_usage(usage, conv, overhead)
                 yield Event(done=True)
                 return
@@ -202,12 +257,14 @@ class Agent:
                 or not _complete_batch(calls, terminal.finish_reason)
                 or (runtime is not None and not runtime.reserve_tool_ids(calls))
             ):
-                self._settle_failed_turn(conv, staged, initial_anchor)
+                await self._settle_failed_turn(turn, initial_anchor)
                 yield Event(err=ProviderError("protocol"))
                 return
 
             prepared = [self._prepare_call(call) for call in calls]
-            staged.add_assistant_with_tool_calls(text, [item[1] for item in prepared])
+            await turn.append(
+                Message("assistant", text, tool_calls=[item[1] for item in prepared])
+            )
             self._observe_usage(usage, staged, overhead)
             positions = list(range(len(calls)))
             results: list[ToolResult] = []
@@ -338,9 +395,9 @@ class Agent:
                 ToolResult(call.id, NOTICE_CANCELLED, is_error=True)
                 for call in calls[len(results) :]
             )
-            staged.add_tool_results(results)
+            await turn.append(Message(ROLE_TOOL, tool_results=results))
             if cancel is not None and cancel.is_set():
-                _finish_turn(conv, staged, NOTICE_CANCELLED)
+                await turn.finish(NOTICE_CANCELLED, "cancelled")
                 yield Event(notice=NOTICE_CANCELLED, done=True)
                 return
 
@@ -349,11 +406,11 @@ class Agent:
             else:
                 unknown_run = 0
             if unknown_run >= MAX_UNKNOWN_RUN:
-                _finish_turn(conv, staged, NOTICE_UNKNOWN_TOOLS)
+                await turn.finish(NOTICE_UNKNOWN_TOOLS, "limit")
                 yield Event(notice=NOTICE_UNKNOWN_TOOLS, done=True)
                 return
 
-        _finish_turn(conv, staged, NOTICE_MAX_ITER)
+        await turn.finish(NOTICE_MAX_ITER, "limit")
         yield Event(notice=NOTICE_MAX_ITER, done=True)
 
     def _definitions(self, mode: Mode) -> list[ToolDefinition]:
@@ -366,7 +423,52 @@ class Agent:
             asyncio.to_thread(gather_environment, self._version, self._provider.model),
             cancel,
         )
-        return System(build_system_prompt(), environment.render())
+        return await self._system_with_index(environment.render(), cancel)
+
+    async def _system_with_index(
+        self, environment: str, cancel: asyncio.Event | None
+    ) -> System:
+        runtime = self._runtime
+        index = ""
+        if runtime and runtime.memory:
+            index = await _interruptible(runtime.memory.request_index(), cancel)
+        return System(
+            build_system_prompt(
+                instructions=runtime.instructions if runtime else "", memory=index
+            ),
+            environment,
+        )
+
+    def _with_restore_reminder(self, standard: str) -> str:
+        recent = self._runtime.restore_reminder if self._runtime else ""
+        return "\n\n".join(filter(None, (standard, recent)))
+
+    def _fit_recall(
+        self,
+        messages: list[Message],
+        system: System,
+        definitions: list[ToolDefinition],
+        reminder: str,
+        entries: tuple[str, ...],
+    ) -> str:
+        runtime = self._runtime
+        if not entries or runtime is None:
+            return reminder
+        overhead = request_overhead_bytes(system, definitions, reminder)
+        budget = remaining_message_bytes(messages, runtime.context_window) - overhead
+        if runtime.anchor or runtime.anchor_len:
+            # The SDK anchor already includes the previously observed overhead.
+            delta = overhead - (runtime.anchor_overhead_bytes or 0)
+            anchored = (
+                remaining_message_bytes(
+                    messages[runtime.anchor_len :],
+                    runtime.context_window - runtime.anchor,
+                )
+                - delta
+            )
+            budget = min(budget, anchored)
+        recall = render_recall(entries, max_bytes=budget - (2 if reminder else 0))
+        return "\n\n".join(filter(None, (reminder, recall)))
 
     def _request_reminder(self, mode: Mode, iteration: int) -> str:
         planning = mode is Mode.PLAN
@@ -393,20 +495,28 @@ class Agent:
         if self._runtime is not None and usage is not None:
             self._runtime.observe_usage(usage, convo.length(), overhead_bytes=overhead)
 
-    def _settle_failed_turn(
+    async def _settle_failed_turn(
         self,
-        conv: Conversation,
-        staged: Conversation,
+        turn: Turn,
         initial_anchor: tuple[int, int, int | None],
     ) -> None:
-        if staged.last_role() == ROLE_TOOL:
-            _finish_turn(conv, staged, NOTICE_STREAM_ERR)
-        elif self._runtime is not None:
+        if turn.staged.last_role() == ROLE_TOOL:
+            await turn.finish(NOTICE_STREAM_ERR, "error")
+            return
+        await turn.rollback()
+        if self._runtime is not None:
             (
                 self._runtime.anchor,
                 self._runtime.anchor_len,
                 self._runtime.anchor_overhead_bytes,
             ) = initial_anchor
+
+    async def request_overhead(
+        self, mode: Mode, cancel: asyncio.Event | None = None
+    ) -> int:
+        system = await self._request_system(cancel)
+        reminder = self._with_restore_reminder(self._request_reminder(mode, 1))
+        return request_overhead_bytes(system, self._definitions(mode), reminder)
 
     async def run_force_compact(
         self, conv: Conversation, mode: Mode, cancel: asyncio.Event | None = None
@@ -415,10 +525,8 @@ class Agent:
             return
         async with self._runtime.lock:
             try:
+                overhead = await self.request_overhead(mode, cancel)
                 definitions = self._definitions(mode)
-                system = await self._request_system(cancel)
-                reminder = self._request_reminder(mode, 1)
-                overhead = request_overhead_bytes(system, definitions, reminder)
                 async with aclosing(
                     self._manage(
                         conv, definitions, TriggerKind.MANUAL, cancel, overhead=overhead
@@ -437,6 +545,7 @@ class Agent:
         cancel: asyncio.Event | None,
         *,
         overhead: int,
+        turn_id: str | None = None,
     ) -> AsyncGenerator[CompactEvent, None]:
         runtime = self._runtime
         if runtime is None:
@@ -463,6 +572,14 @@ class Agent:
                     yield change
                 else:
                     conv.replace_messages(change.messages)
+                    if change.compacted:
+                        await runtime.archive(
+                            Record(
+                                "compact",
+                                turn_id=turn_id,
+                                messages=tuple(change.messages),
+                            )
+                        )
                     if change.compacted or change.anchor_invalidated:
                         runtime.reset_anchor()
                     if change.event is not None:
@@ -605,11 +722,6 @@ def _complete_batch(calls: list[ToolCall], reason: str | None) -> bool:
         )
         and len({call.id for call in calls}) == len(calls)
     )
-
-
-def _finish_turn(conv: Conversation, staged: Conversation, text: str) -> None:
-    staged.add_assistant(text)
-    conv.replace_messages(staged.messages())
 
 
 async def _interruptible[T](step: Awaitable[T], cancel: asyncio.Event | None) -> T:
