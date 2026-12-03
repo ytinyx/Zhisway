@@ -4,7 +4,7 @@ import json
 from dataclasses import dataclass, field
 
 from ..compact.state import SessionContext
-from ..compact.summary_prompt import SummaryMessage
+from ..compact.summary_prompt import SUMMARY_BRIDGE_TEXT, SummaryMessage
 from ..llm import Message, ToolCall, ToolResult
 from .writer import OUTCOMES, Record, archive_path
 
@@ -161,9 +161,23 @@ def _decode(data: dict, line: int) -> Record:
     messages = []
     batch = _ToolBatch()
     for item in _array(data, "messages"):
-        messages.extend(batch.accept(_message(item)))
-    if kind == "compact" and (
-        not messages or not isinstance(messages[0], SummaryMessage)
+        message = _message(item)
+        if isinstance(message, SummaryMessage) and messages:
+            raise ValueError
+        messages.extend(batch.accept(message))
+    summary = (
+        messages[0] if messages and isinstance(messages[0], SummaryMessage) else None
+    )
+    if kind == "compact" and summary is None:
+        raise ValueError
+    if (
+        summary
+        and summary.has_bridge
+        and (
+            len(messages) < 3
+            or messages[1] != Message("assistant", SUMMARY_BRIDGE_TEXT)
+            or messages[2].role != "user"
+        )
     ):
         raise ValueError
     if batch.pending:

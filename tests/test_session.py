@@ -60,7 +60,15 @@ def test_snapshot_preserves_summary_accounting_and_all_tool_ids(tmp_path):
     ]
     append(
         ctx,
-        api.Record("compact", messages=(summary, Message("assistant", "桥")), ts=12),
+        api.Record(
+            "compact",
+            messages=(
+                summary,
+                Message("assistant", "已加载上下文摘要与恢复信息。"),
+                Message("user", "我的问题"),
+            ),
+            ts=12,
+        ),
         api.Record("memory_processed", processed_turn_ids=("a", "missing"), ts=22),
         msg("user", "自动指令", "b", origin="command", ts=5),
         msg("assistant", "执行", "b", outcome="success", ts=6),
@@ -84,7 +92,8 @@ def test_snapshot_preserves_summary_accounting_and_all_tool_ids(tmp_path):
     )
     assert loaded.messages == [
         expected,
-        Message("assistant", "桥"),
+        Message("assistant", "已加载上下文摘要与恢复信息。"),
+        Message("user", "我的问题"),
         Message("user", "自动指令"),
         Message("assistant", "执行"),
     ]
@@ -541,3 +550,50 @@ def test_queued_archive_owns_messages_and_nested_tool_state_after_cancellation(
         Message("assistant", tool_calls=[ToolCall("read1", "read", "{}")]),
         Message("tool", tool_results=[ToolResult("read1", "原结果")]),
     ]
+
+
+@pytest.mark.parametrize("kind", ["compact", "resume_boundary"])
+@pytest.mark.parametrize(
+    "tail",
+    [
+        [],
+        [Message("user", "本不应跳过的真实输入")],
+        [Message("assistant", "用户可见的实际答案"), Message("user", "真实输入")],
+        [Message("assistant", "已加载上下文摘要与恢复信息。")],
+        [
+            Message("assistant", "已加载上下文摘要与恢复信息。"),
+            Message("assistant", "实际答案"),
+        ],
+    ],
+)
+def test_invalid_summary_bridge_falls_back_to_preceding_snapshot(tmp_path, kind, tail):
+    ctx = SessionContext.create(tmp_path)
+    old = SummaryMessage("user", "上一份有效摘要")
+    broken = SummaryMessage("user", "损坏的摘要", has_bridge=True)
+    append(
+        ctx,
+        msg("user", "原题"),
+        api.Record("compact", messages=(old,)),
+        msg("user", "仍然有效的续问", "b"),
+        api.Record(kind, messages=(broken, *tail)),
+        msg("assistant", "续答", "b"),
+    )
+    assert api.load_session(ctx).messages == [
+        old,
+        Message("user", "仍然有效的续问"),
+        Message("assistant", "续答"),
+    ]
+
+
+@pytest.mark.parametrize("kind", ["compact", "resume_boundary"])
+def test_misplaced_summary_in_snapshot_cannot_become_a_real_user_message(
+    tmp_path, kind
+):
+    ctx = SessionContext.create(tmp_path)
+    misplaced = SummaryMessage("user", "位置错误", has_bridge=True)
+    append(
+        ctx,
+        msg("user", "原始对话"),
+        api.Record(kind, messages=(SummaryMessage("user", "无效快照"), misplaced)),
+    )
+    assert api.load_session(ctx).messages == [Message("user", "原始对话")]

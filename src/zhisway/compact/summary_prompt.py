@@ -5,6 +5,8 @@ from dataclasses import asdict, dataclass
 
 from ..llm import Message
 
+SUMMARY_BRIDGE_TEXT = "已加载上下文摘要与恢复信息。"
+
 _SECTION_TITLES = (
     "主要请求和意图",
     "关键技术概念",

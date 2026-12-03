@@ -21,6 +21,7 @@ from .const import (
 from .recovery import build_recovery_attachment
 from .state import RecoveryState
 from .summary_prompt import (
+    SUMMARY_BRIDGE_TEXT,
     SummaryMessage,
     build_summary_prompt,
     extract_summary,
@@ -147,7 +148,7 @@ async def run_summary(
     )
     recovered: list[Message] = [summary_message]
     if has_bridge:
-        recovered.append(Message("assistant", "已加载上下文摘要与恢复信息。"))
+        recovered.append(Message("assistant", SUMMARY_BRIDGE_TEXT))
     recovered.extend(recent)
     budget = remaining_message_bytes(recovered, result_limit) - request_overhead_bytes
     attachment = build_recovery_attachment(files, tools, budget - 2)
