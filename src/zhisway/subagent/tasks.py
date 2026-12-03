@@ -1,0 +1,223 @@
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from time import monotonic
+from typing import TYPE_CHECKING
+from uuid import uuid4
+
+from .notifications import TaskNoticeQueue
+
+if TYPE_CHECKING:
+    from ..agent.event import ApprovalRequest
+
+Worker = Callable[["TaskRun", str], Awaitable[str]]
+MAX_RUNNING = 4
+MAX_RETAINED = 64
+AUTO_BACKGROUND_SECONDS = 120
+
+
+@dataclass(eq=False, slots=True)
+class TaskRun:
+    id: str
+    label: str
+    worker: Worker = field(repr=False)
+    name: str = ""
+    owner: str = ""
+    background: bool = False
+    cancel_with_parent: bool = True
+    origin: str = "user"
+    readonly: bool = False
+    round: int = 1
+    status: str = "running"
+    result: str = ""
+    error: str = ""
+    start: float = field(default_factory=monotonic)
+    end: float | None = None
+    tool_count: int = 0
+    last_activity: str = ""
+    input_tokens: int = 0
+    output_tokens: int = 0
+    approval: ApprovalRequest | None = field(default=None, repr=False)
+    cancel: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    handoff: asyncio.Future[str] = field(init=False, repr=False)
+    job: asyncio.Task[str] = field(init=False, repr=False)
+
+    def summary(self) -> dict:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "description": self.label,
+            "status": self.status,
+            "round": self.round,
+            "tool_count": self.tool_count,
+            "last_activity": self.last_activity,
+        }
+
+    def detail(self) -> dict:
+        return {
+            **self.summary(),
+            "result": self.result,
+            "error": self.error,
+            "elapsed_seconds": round((self.end or monotonic()) - self.start, 3),
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+        }
+
+
+class TaskManager:
+    def __init__(self, *, enabled: bool = True) -> None:
+        self.enabled = enabled
+        self.notices = TaskNoticeQueue()
+        self._tasks: dict[str, TaskRun] = {}
+        self._finished: dict[str, None] = {}
+        self.closed = False
+
+    def _accept(self) -> None:
+        if self.closed:
+            raise ValueError("当前会话已进入收尾")
+        if (
+            sum(task.status == "running" for task in self._tasks.values())
+            >= MAX_RUNNING
+        ):
+            raise ValueError(f"当前会话最多同时运行 {MAX_RUNNING} 个子任务")
+
+    def start(
+        self,
+        label: str,
+        worker: Worker,
+        prompt: str,
+        *,
+        name: str = "",
+        owner: str = "",
+        background: bool = False,
+        origin: str = "user",
+        readonly: bool = False,
+    ) -> TaskRun:
+        self._accept()
+        if background and not self.enabled:
+            raise ValueError("后台子任务已关闭")
+        task = TaskRun(
+            uuid4().hex[:12],
+            label,
+            worker,
+            name=name,
+            owner=owner,
+            background=background,
+            cancel_with_parent=not background or origin.startswith("hook:"),
+            origin=origin,
+            readonly=readonly,
+        )
+        self._tasks[task.id] = task
+        self._schedule(task, prompt)
+        return task
+
+    def _schedule(self, task: TaskRun, prompt: str) -> None:
+        task.cancel = asyncio.Event()
+        task.handoff = asyncio.get_running_loop().create_future()
+        task.job = asyncio.create_task(task.worker(task, prompt))
+        task.job.add_done_callback(lambda job: self._complete(task, job))
+
+    def _complete(self, task: TaskRun, job: asyncio.Task[str]) -> None:
+        if task.status != "running" or task.job is not job:
+            return
+        task.end = monotonic()
+        task.approval = None
+        if job.cancelled() or task.cancel.is_set():
+            task.status = "cancelled"
+        elif (error := job.exception()) is not None:
+            task.status = "failed"
+            task.error = (
+                str(error) if isinstance(error, ValueError) else "子任务执行失败"
+            )[:4096]
+        else:
+            task.status = "completed"
+            task.result = job.result()[:32768]
+        if not task.background:
+            self._tasks.pop(task.id, None)
+            return
+        self._finished[task.id] = None
+        self.notices.add(task.id, task.round, task.status, task.result or task.error)
+        while len(self._finished) > MAX_RETAINED:
+            old = next(iter(self._finished))
+            del self._finished[old]
+            self._tasks.pop(old, None)
+            self.notices.discard(old)
+
+    async def wait(self, task: TaskRun) -> None:
+        await asyncio.gather(asyncio.shield(task.job), return_exceptions=True)
+        self._complete(task, task.job)
+
+    def move(self, task: TaskRun, reason: str) -> bool:
+        if (
+            not self.enabled
+            or task.background
+            or task.status != "running"
+            or task.job.done()
+        ):
+            return False
+        if task.cancel.is_set() or (
+            task.approval is not None and not task.approval.respond.done()
+        ):
+            return False
+        task.background = True
+        task.cancel_with_parent = False
+        task.handoff.set_result(reason)
+        return True
+
+    def get(self, task_id: str) -> TaskRun:
+        task = self._tasks.get(task_id)
+        if task is None or not task.background:
+            raise ValueError("当前会话没有这个后台任务")
+        return task
+
+    def list(self) -> tuple[TaskRun, ...]:
+        return tuple(task for task in self._tasks.values() if task.background)
+
+    def stop(self, task_id: str) -> bool:
+        return self._cancel(self.get(task_id))
+
+    @staticmethod
+    def _cancel(task: TaskRun) -> bool:
+        if task.status != "running" or task.job.done():
+            return False
+        if not task.cancel.is_set():
+            task.cancel.set()
+            task.job.cancel()
+        return True
+
+    def resumable(self, name: str) -> TaskRun:
+        for task in reversed(self.list()):
+            if task.name and name.casefold() == task.name.casefold():
+                if task.status == "completed" and task.origin == "user":
+                    return task
+                break
+        raise ValueError("具名任务需要已完成且仍保留可续派的上下文")
+
+    def resume(self, task: TaskRun, prompt: str, *, owner: str) -> None:
+        if self.resumable(task.name) is not task:
+            raise ValueError("当前具名任务不能继续")
+        self._accept()
+        self._finished.pop(task.id, None)
+        task.round += 1
+        task.owner = owner
+        task.start = monotonic()
+        task.end = None
+        task.status = "running"
+        task.result = task.error = task.last_activity = ""
+        task.tool_count = task.input_tokens = task.output_tokens = 0
+        self._schedule(task, prompt)
+
+    async def cancel_where(self, predicate: Callable[[TaskRun], bool]) -> None:
+        targets = [task for task in self._tasks.values() if predicate(task)]
+        for task in targets:
+            self._cancel(task)
+        await asyncio.gather(*(self.wait(task) for task in targets))
+
+    async def close(self) -> None:
+        self.closed = True
+        await self.cancel_where(lambda task: True)
+        self._tasks.clear()
+        self._finished.clear()
+        self.notices = TaskNoticeQueue()
