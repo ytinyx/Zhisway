@@ -6,7 +6,9 @@ import ReviewPane from './ReviewPane.vue'
 import ApprovalCard from './ApprovalCard.vue'
 import ToolReceipt from './ToolReceipt.vue'
 import { useDesktop } from './useDesktop'
+import { proposedDiff } from './fileDiff'
 import { timeline } from './timeline'
+import type { Decision } from './protocol'
 import mark from '../../docs/superpowers/sprint-15-桌面版基础/品牌素材/银色标志.png'
 import wordmark from '../../docs/superpowers/sprint-15-桌面版基础/品牌素材/手写字标.png'
 
@@ -27,17 +29,26 @@ const follow = ref(true)
 const reviewId = ref('')
 const reviewTab = ref<'request' | 'changes' | null>(null)
 const activeApproval = computed(() => run.value?.pending[0])
+const pendingDiff = computed(() => proposedDiff(activeApproval.value))
+const pendingTotals = computed(() => activeApproval.value?.name === 'edit_file' && !pendingDiff.value?.alignmentLimited
+  ? pendingDiff.value ?? undefined : undefined)
 const changes = computed(() => activity.value?.changes ?? [])
 const changesAvailable = computed(() => !!activity.value || !detail.value?.history.length)
 let reviewTrigger: HTMLElement | null = null
+let followDecision = ''
 const scrollPositions = new Map<string, number>()
 let pendingScroll: string | null = null
 const items = computed(() => timeline(detail.value?.history ?? [], run.value, activity.value))
 const visibleItems = computed(() => items.value.filter(item => item.type !== 'notice' || item.text !== run.value?.message))
 const review = computed(() => {
-  const row = items.value.find(item => item.type === 'tool' && item.approval?.id === reviewId.value)
+  const id = reviewId.value || activeApproval.value?.id
+  if (!id) return null
+  const row = items.value.find(item => item.type === 'tool' && item.approval?.id === id)
   return row?.type === 'tool' ? row : null
 })
+const reviewingActive = computed(() => !!activeApproval.value && review.value?.approval?.id === activeApproval.value.id)
+const reviewDiff = computed(() => reviewTab.value !== 'request' ? null
+  : reviewingActive.value ? pendingDiff.value : proposedDiff(review.value?.approval))
 const narrow = computed(() => width.value <= 760)
 const overlay = computed(() => width.value - (sidebar.value && !narrow.value ? 220 : 0) < 840)
 const title = computed(() => detail.value?.title ?? (run.value?.timeline.find(item => item.type === 'user.message')?.text?.slice(0, 50) || '新会话'))
@@ -68,6 +79,7 @@ async function select(id: string, session = '') {
 }
 async function openReview(tab: 'request' | 'changes', event: MouseEvent) {
   reviewTrigger = event.currentTarget as HTMLElement
+  followDecision = ''
   reviewTab.value = tab
   if (narrow.value) sidebar.value = false
   await nextTick()
@@ -78,11 +90,27 @@ function showReview(id: string, event: MouseEvent) {
   void openReview('request', event)
 }
 function showChanges(event: MouseEvent) {
-  if (activeApproval.value && !reviewId.value) reviewId.value = activeApproval.value.id
+  reviewId.value = ''
   void openReview('changes', event)
 }
+function decide(id: string, decision: Decision) {
+  if (decision !== 'deny' && reviewTab.value === 'request' && review.value?.approval?.id === id) {
+    reviewId.value = id
+    followDecision = id
+  }
+  void approve(id, decision)
+}
+watch(() => review.value?.decision, decision => {
+  if (!followDecision || review.value?.approval?.id !== followDecision || !decision) return
+  followDecision = ''
+  if ((decision === 'allow' || decision === 'always') && reviewTab.value === 'request') {
+    reviewId.value = ''
+    reviewTab.value = 'changes'
+  }
+})
 async function closeReview() {
   reviewTab.value = null
+  followDecision = ''
   await nextTick()
   if (reviewTrigger?.isConnected) reviewTrigger.focus()
   else input.value?.focus()
@@ -137,6 +165,7 @@ watch(viewKey, (next, previous) => {
   reviewId.value = ''
   reviewTab.value = null
   reviewTrigger = null
+  followDecision = ''
 }, { flush: 'sync' })
 watch(items, async () => {
   await nextTick()
@@ -248,9 +277,9 @@ onBeforeUnmount(() => {
             </div>
             <div v-if="run?.status === 'stopping'" class="notice controls" role="status">正在停止</div>
             <div v-if="runningElsewhere" class="notice controls"><button type="button" class="flat" @click="busyLink">查看正在运行的会话</button></div>
-            <ApprovalCard v-if="activeApproval" :key="activeApproval.id" :approval="activeApproval"
+            <ApprovalCard v-if="activeApproval" :key="activeApproval.id" :approval="activeApproval" :totals="pendingTotals"
                           :count="run?.pending.length ?? 0" :busy="submittingApproval === activeApproval.id"
-                          @details="showReview(activeApproval.id, $event)" @decide="approve(activeApproval.id, $event)" />
+                          @details="showReview(activeApproval.id, $event)" @decide="decide(activeApproval.id, $event)" />
             <form class="composer" aria-label="输入区" @submit.prevent="runningHere ? stop() : sendMessage()">
               <textarea ref="input" v-model="draft" rows="1" aria-label="输入消息" :placeholder="runningHere ? '可以先写下后续问题…' : '发送消息'" @keydown="keyInput" />
               <div class="composer-bottom">
@@ -272,8 +301,9 @@ onBeforeUnmount(() => {
       <button v-if="reviewTab && overlay" class="scrim review-scrim" type="button" aria-label="关闭审阅覆盖层" tabindex="-1" @click="closeReview" />
       <ReviewPane v-if="reviewTab" :approval="review?.approval" :decision="review?.decision" :overlay="overlay"
                   :tab="reviewTab" :changes="changes" :incomplete="activity?.changes_incomplete ?? false"
+                  :diff="reviewDiff" :active="reviewingActive" :busy="!!submittingApproval"
                   :available="changesAvailable" @tab="reviewTab = $event" @close="closeReview"
-                  @return-approval="returnApproval" />
+                  @return-approval="returnApproval" @always="activeApproval && decide(activeApproval.id, 'always')" />
     </div>
   </div>
 </template>

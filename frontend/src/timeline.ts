@@ -78,18 +78,3 @@ export function timeline(history: Message[], run: Run | null, retained: Run | nu
   }
   return items
 }
-
-export function pathname(approval: Approval): string {
-  const value = approval.args.path
-  if (typeof value !== 'string') return ''
-  return value.split(/[\\/]/).at(-1) ?? value
-}
-
-export function replacement(approval: Approval | null | undefined) {
-  if (approval?.name !== 'edit_file') return null
-  const old = approval.args.old_string
-  const next = approval.args.new_string
-  if (typeof next !== 'string' || typeof old !== 'string') return null
-  const lines = (value: string) => value ? value.replace(/\r?\n$/, '').split(/\r?\n/) : []
-  return { removed: lines(old), added: lines(next) }
-}

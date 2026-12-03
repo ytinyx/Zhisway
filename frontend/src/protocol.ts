@@ -50,7 +50,14 @@ export interface FileChange {
   removed: number | null
   steps: number
   commits?: { call_id: string; before_size: number | null; after_size: number | null }[]
-  rows: { kind: 'add' | 'remove'; line: number; text: string; ending: string }[]
+  rows: {
+    kind: 'context' | 'add' | 'remove'
+    line: number
+    old_line?: number | null
+    new_line?: number | null
+    text: string
+    ending: string
+  }[]
   preview: 'ready' | 'unavailable' | 'discontinuous' | 'redacted'
   truncated: boolean
 }

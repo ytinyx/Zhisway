@@ -297,6 +297,90 @@ def test_real_versions_are_bounded_and_redacted(tmp_path, monkeypatch):
         assert (tmp_path / "oversized.txt").stat().st_size == 65 * 1024
 
 
+def test_committed_diff_uses_both_line_numbers_and_nearby_context(
+    tmp_path, monkeypatch
+):
+    configure(tmp_path)
+    name = "sections.txt"
+    middle = "".join(f"共同段落 {index}\n" for index in range(1, 9))
+    (tmp_path / name).write_text(
+        "标题\n说明\n旧启动\n" + middle + "旧结尾\n后记\n",
+        encoding="utf8",
+        newline="\n",
+    )
+    stub(
+        monkeypatch,
+        [
+            command("read_file", "r", path=name),
+            command(
+                "write_file",
+                "w",
+                path=name,
+                content="标题\n说明\n新启动\n新步骤\n" + middle + "新结尾\n后记\n",
+            ),
+        ],
+    )
+    with client() as http:
+        session = new_session(http, register(http, tmp_path))
+        run = submit(http, session, "two changed sections")
+        (change,) = complete_with_decisions(http, run)["changes"]
+        assert (change["added"], change["removed"], change["truncated"]) == (
+            3,
+            2,
+            False,
+        )
+        assert [
+            (row["kind"], row.get("old_line"), row.get("new_line"), row["text"])
+            for row in change["rows"]
+        ] == [
+            ("context", 1, 1, "标题"),
+            ("context", 2, 2, "说明"),
+            ("remove", 3, None, "旧启动"),
+            ("add", None, 3, "新启动"),
+            ("add", None, 4, "新步骤"),
+            ("context", 4, 5, "共同段落 1"),
+            ("context", 5, 6, "共同段落 2"),
+            ("context", 10, 11, "共同段落 7"),
+            ("context", 11, 12, "共同段落 8"),
+            ("remove", 12, None, "旧结尾"),
+            ("add", None, 13, "新结尾"),
+            ("context", 13, 14, "后记"),
+        ]
+
+
+def test_committed_long_diff_is_complete_within_serialized_budget(
+    tmp_path, monkeypatch
+):
+    configure(tmp_path)
+    huge = tmp_path / "too-many-rows.txt"
+    huge.write_text("old\n" * 3900, encoding="utf8", newline="\n")
+    content = "".join(f"line {index}\n" for index in range(1, 131))
+    stub(
+        monkeypatch,
+        [
+            command("read_file", "r", path=huge.name),
+            command("write_file", "huge", path=huge.name, content="new\n" * 3900),
+            command("write_file", "normal", path="long.txt", content=content),
+        ],
+    )
+    with client() as http:
+        session = new_session(http, register(http, tmp_path))
+        run = submit(http, session, "large real writes")
+        changes = {
+            change["path"]: change
+            for change in complete_with_decisions(http, run)["changes"]
+        }
+        capped = changes[huge.name]
+        assert capped["added"] == capped["removed"] == 3900
+        assert capped["preview"] == "unavailable" and capped["rows"] == []
+        ready = changes["long.txt"]
+        assert (ready["added"], ready["removed"], ready["truncated"]) == (130, 0, False)
+        assert ready["rows"][-1]["new_line"] == 130
+        assert ready["rows"][-1]["text"] == "line 130"
+        assert len(ready["rows"]) == 130
+        assert (tmp_path / "long.txt").read_bytes() == content.encode("utf8")
+
+
 def test_allowed_write_that_fails_does_not_become_change(tmp_path, model):  # noqa: F811
     configure(tmp_path)
     with client() as http:

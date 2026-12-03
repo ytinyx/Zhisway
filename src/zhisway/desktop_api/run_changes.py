@@ -1,3 +1,4 @@
+import json
 import os
 from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
@@ -10,8 +11,8 @@ from ..tool.file_history import Change
 VERSION_BYTES = 64 * 1024
 VERSION_LINES = 4000
 PREVIEW_BYTES = 512 * 1024
-CHANGED_LINES = 96
 LINE_BYTES = 1024
+CONTEXT_LINES = 2
 
 
 def _text(data: bytes | None, secrets: tuple[str, ...]) -> str | None:
@@ -64,14 +65,19 @@ class TrackedFile:
         )
 
 
-def _line(text: str) -> tuple[str, str]:
+def _line(text: str) -> tuple[str, str, bool]:
     if text.endswith("\r\n"):
         body, ending = text[:-2], "crlf"
     elif text.endswith("\n"):
         body, ending = text[:-1], "lf"
     else:
         body, ending = text, ""
-    return body.encode("utf-8")[:LINE_BYTES].decode("utf-8", errors="ignore"), ending
+    data = body.encode("utf-8")
+    return (
+        data[:LINE_BYTES].decode("utf-8", errors="ignore"),
+        ending,
+        len(data) > LINE_BYTES,
+    )
 
 
 def _diff(before: str, after: str) -> tuple[int, int, list[dict], bool]:
@@ -80,24 +86,38 @@ def _diff(before: str, after: str) -> tuple[int, int, list[dict], bool]:
     added = removed = 0
     rows = []
     truncated = False
-    for kind, i, j, k, l in SequenceMatcher(None, left, right).get_opcodes():
-        if kind == "equal":
-            continue
-        for lines, start, end, change in ((left, i, j, "remove"), (right, k, l, "add")):
-            count = removed if change == "remove" else added
-            for number in range(start, min(end, start + max(CHANGED_LINES - count, 0))):
-                text, ending = _line(lines[number])
-                truncated |= (
-                    len(lines[number].rstrip("\r\n").encode("utf-8")) > LINE_BYTES
-                )
-                rows.append(
-                    {"kind": change, "line": number + 1, "text": text, "ending": ending}
-                )
-            if change == "remove":
-                removed += end - start
-            else:
-                added += end - start
-    return added, removed, rows, truncated or max(added, removed) > CHANGED_LINES
+
+    def append(
+        kind: str, source: str, old_line: int | None, new_line: int | None
+    ) -> None:
+        nonlocal truncated
+        text, ending, clipped = _line(source)
+        truncated |= clipped
+        rows.append(
+            {
+                "kind": kind,
+                "line": old_line if old_line is not None else new_line,
+                "old_line": old_line,
+                "new_line": new_line,
+                "text": text,
+                "ending": ending,
+            }
+        )
+
+    matcher = SequenceMatcher(None, left, right)
+    for group in matcher.get_grouped_opcodes(CONTEXT_LINES):
+        for kind, old_start, old_end, new_start, new_end in group:
+            if kind == "equal":
+                for offset, source in enumerate(left[old_start:old_end], 1):
+                    append("context", source, old_start + offset, new_start + offset)
+                continue
+            for index in range(old_start, old_end):
+                append("remove", left[index], index + 1, None)
+            for index in range(new_start, new_end):
+                append("add", right[index], None, index + 1)
+            removed += old_end - old_start
+            added += new_end - new_start
+    return added, removed, rows, truncated
 
 
 class RunChanges:
@@ -108,6 +128,7 @@ class RunChanges:
         self.files: dict[str, TrackedFile] = {}
         self.rows: dict[str, dict] = {}
         self.version_bytes = 0
+        self.preview_bytes = 0
 
     def mark_incomplete(self) -> bool:
         updated = not self.incomplete
@@ -149,18 +170,19 @@ class RunChanges:
             tracked.last = replace(tracked.last, after=None)
         self.version_bytes += self._version_size(tracked)
         self.files[key] = tracked
+        previous_row = self.rows.get(key)
+        if previous_row is not None:
+            self.preview_bytes -= self._row_size(previous_row)
         if tracked.unchanged:
             self.rows.pop(key, None)
             return {"key": key, "change": None}
 
         change = self._row(key, tracked, secrets)
-        available = PREVIEW_BYTES - sum(
-            self._row_size(value)
-            for identity, value in self.rows.items()
-            if identity != key
-        )
-        if self._row_size(change) > available:
+        size = self._row_size(change)
+        if self.preview_bytes + size > PREVIEW_BYTES:
             change.update(rows=[], preview="unavailable")
+        else:
+            self.preview_bytes += size
         self.rows[key] = change
         return {"key": key, "change": change}
 
@@ -173,7 +195,8 @@ class RunChanges:
 
     @staticmethod
     def _row_size(change: dict) -> int:
-        return sum(len(line["text"].encode("utf8")) + 48 for line in change["rows"])
+        rows = change["rows"]
+        return len(json.dumps(rows, ensure_ascii=False).encode("utf8")) if rows else 0
 
     def _row(self, key: str, file: TrackedFile, secrets: tuple[str, ...]) -> dict:
         row = {
