@@ -177,9 +177,11 @@ def test_real_stdio_result_replays_through_sdk(tmp_path, monkeypatch, protocol, 
             assert events[-1].done
             assert "拿到青禾" in convo.messages()[-1].content
 
-    monkeypatch.setattr(
-        cli, "_app", lambda providers, root, log, reg, mcp: App(reg, mcp)
-    )
+    def make_app(providers, root, log, reg, mcp, *, subagent_background):
+        assert subagent_background is False
+        return App(reg, mcp)
+
+    monkeypatch.setattr(cli, "_app", make_app)
 
     async def check():
         config = Config(
@@ -189,7 +191,9 @@ def test_real_stdio_result_replays_through_sdk(tmp_path, monkeypatch, protocol, 
             }
         )
         try:
-            await cli._run_with_mcp([], tmp_path, ModelCallLog(tmp_path), config)
+            await cli._run_with_mcp(
+                [], tmp_path, ModelCallLog(tmp_path), config, subagent_background=False
+            )
         finally:
             await provider.aclose()
 

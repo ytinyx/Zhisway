@@ -57,11 +57,12 @@ async def dispatch_task_call(
             runner = task.worker
             if not isinstance(runner, ChildRunner):
                 raise ValueError("当前任务上下文不可续派")
+            mode = effective_mode(mode, runner.role)
+            runner.validate_resume(agent, mode)
             if approval := _endpoint_approval(agent, runner.model, task.label):
                 yield Event(approval=approval)
                 if not await _approved(approval, cancel):
                     raise ValueError("本次续派未获准使用该模型服务")
-            mode = effective_mode(mode, runner.role)
             manager.resume(task, args["message"], owner=owner)
             runner.parent = agent
             runner.mode = mode
@@ -69,6 +70,14 @@ async def dispatch_task_call(
             yield task_result({"task_id": task.id, "status": "async_launched"})
             return
 
+        explicit_background = args.get("run_in_background", False)
+        alias = args.get("name", "")
+        if (
+            type(explicit_background) is not bool
+            or not isinstance(alias, str)
+            or len(alias) > 64
+        ):
+            raise ValueError("run_in_background 需要布尔值，name 最多 64 个字符")
         name = args.get("subagent_type", "").strip()
         if name:
             role = catalog.find(name)
@@ -86,7 +95,7 @@ async def dispatch_task_call(
                 raise ValueError("后台关闭，无法 Fork")
             role = Role("fork", "当前对话的独立任务", "", "builtin")
         background = manager.enabled and (
-            not name or role.background or args.get("run_in_background", False)
+            not name or role.background or explicit_background
         )
         model = _resolve_model(agent, args.get("model"), role.model)
         if approval := _endpoint_approval(agent, model, args["description"]):
@@ -109,11 +118,12 @@ async def dispatch_task_call(
             args["description"],
             runner,
             args["prompt"],
-            name=args.get("name", "").strip(),
+            name=alias.strip(),
             owner=owner,
             background=background,
             readonly=runner.mode is Mode.PLAN,
             cleanup=runner.close,
+            parent_cancel=cancel,
         )
         if background:
             yield task_result({"task_id": task.id, "status": "async_launched"})

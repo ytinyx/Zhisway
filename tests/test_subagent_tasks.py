@@ -83,3 +83,56 @@ def test_completion_reminders_select_complete_encoded_prefix():
     assert first.text.count("</task-notification>") == 1
     queue.consume((first,))
     assert [note.key for note in queue.select(4096)] == [("two", 1)]
+
+
+def test_eviction_preserves_unsent_notifications_and_rewind_ownership():
+    from zhisway.subagent.tasks import MAX_RETAINED, TaskManager
+
+    async def scenario():
+        manager = TaskManager()
+
+        async def run(_task, prompt):
+            return prompt
+
+        first = manager.start(
+            "first", run, "text", owner="removed-turn", background=True
+        )
+        await manager.wait(first)
+        for _ in range(MAX_RETAINED):
+            current = manager.start("next", run, "data", owner="keep", background=True)
+            await manager.wait(current)
+        with pytest.raises(ValueError, match="没有"):
+            manager.get(first.id)
+        assert manager.notices.select(262144)[0].key == (first.id, 1)
+        await manager.discard_turns({"keep"})
+        assert all(
+            notice.key[0] != first.id for notice in manager.notices.select(262144)
+        )
+        await manager.close()
+
+    asyncio.run(scenario())
+
+
+def test_task_cancel_settles_an_unanswered_approval():
+    from zhisway.agent.event import ApprovalRequest
+    from zhisway.subagent.tasks import TaskManager
+
+    async def scenario():
+        manager = TaskManager()
+        prompt = asyncio.get_running_loop().create_future()
+        ready = asyncio.Event()
+
+        async def run(task, _text):
+            task.approval = ApprovalRequest("write", "", "needs approval", prompt)
+            ready.set()
+            await asyncio.Event().wait()
+            return "done"
+
+        task = manager.start("waiting", run, "", background=True)
+        await ready.wait()
+        assert manager.stop(task.id)
+        await manager.wait(task)
+        assert prompt.cancelled()
+        await manager.close()
+
+    asyncio.run(scenario())

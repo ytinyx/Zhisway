@@ -6,13 +6,22 @@ from dataclasses import dataclass
 class TaskNotice:
     key: tuple[str, int]
     text: str
+    owner: str = ""
 
 
 class TaskNoticeQueue:
     def __init__(self) -> None:
         self._pending: dict[tuple[str, int], TaskNotice] = {}
 
-    def add(self, task_id: str, round_number: int, status: str, body: str) -> None:
+    def add(
+        self,
+        task_id: str,
+        round_number: int,
+        status: str,
+        body: str,
+        *,
+        owner: str = "",
+    ) -> None:
         key = (task_id, round_number)
         content = body.encode("utf-8")[:2048].decode("utf-8", errors="ignore")
         data = (
@@ -29,7 +38,7 @@ class TaskNoticeQueue:
             .replace(">", r"\u003e")
         )
         self._pending[key] = TaskNotice(
-            key, f"<task-notification>\n{data}\n</task-notification>"
+            key, f"<task-notification>\n{data}\n</task-notification>", owner
         )
 
     def select(self, budget: int) -> tuple[TaskNotice, ...]:
@@ -48,4 +57,11 @@ class TaskNoticeQueue:
     def discard(self, task_id: str) -> None:
         self._pending = {
             key: item for key, item in self._pending.items() if key[0] != task_id
+        }
+
+    def discard_turns(self, surviving: set[str]) -> None:
+        self._pending = {
+            key: item
+            for key, item in self._pending.items()
+            if not item.owner or item.owner in surviving
         }

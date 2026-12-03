@@ -11,9 +11,10 @@ from ..config import ProviderConfig, effective_context_window
 from ..conversation import Conversation
 from ..llm import Message, mask_credentials
 from ..permission import Mode, Outcome, parse_mode
+from ..tool import Registry
 from .definition import Role
 from .fork import FORK_BOILERPLATE
-from .scope import scoped_registry
+from .scope import CONTROL_TOOLS, scoped_registry
 
 if TYPE_CHECKING:
     from ..agent import Agent
@@ -53,6 +54,9 @@ class ChildRunner:
         self.model = model
         self.approve = approve
         self.parent_scope = parent._registry.names()
+        if (allowed := parent._allowed_skills()) is not None:
+            self.parent_scope &= allowed
+        self._last_tools = frozenset()
         self.conversation = Conversation.from_messages(messages or [])
         owner = parent._runtime
         self.runtime = SessionRuntime(
@@ -75,6 +79,27 @@ class ChildRunner:
             if directory.is_dir():
                 shutil.rmtree(directory)
 
+    def _scope(
+        self, parent: Agent, mode: Mode, *, background: bool, fork: bool = False
+    ) -> Registry:
+        names = self.parent_scope
+        if (allowed := parent._allowed_skills()) is not None:
+            names &= allowed
+        parent_view = parent._registry.scoped(names, keep_load_skill=False)
+        return scoped_registry(
+            parent_view,
+            self.runtime.session.work_dir,
+            self.role,
+            background=background,
+            readonly=mode is Mode.PLAN,
+            fork=fork,
+        )
+
+    def validate_resume(self, parent: Agent, mode: Mode) -> None:
+        current = self._scope(parent, mode, background=True).names()
+        if self._last_tools and not current:
+            raise ValueError("当前主回合无法提供原角色所需的工具范围")
+
     async def __call__(self, task: TaskRun, prompt: str) -> str:
         parent = self.parent
         provider = parent._provider
@@ -83,22 +108,11 @@ class ChildRunner:
             if parent._fork_profiles is None:
                 raise ValueError("缺少子模型配置")
             provider = parent._fork_profiles.open_provider(self.model)
-        parent_view = parent._registry.scoped(self.parent_scope, keep_load_skill=False)
-        registry = scoped_registry(
-            parent_view,
-            self.runtime.session.work_dir,
-            self.role,
-            background=task.background,
-            readonly=self.mode is Mode.PLAN,
-            fork=self.fork and task.round == 1,
-        )
-        background_tools = scoped_registry(
-            parent_view,
-            self.runtime.session.work_dir,
-            self.role,
-            background=True,
-            readonly=self.mode is Mode.PLAN,
-            fork=self.fork and task.round == 1,
+        fork = self.fork and task.round == 1
+        registry = self._scope(parent, self.mode, background=task.background, fork=fork)
+        self._last_tools = registry.names() - CONTROL_TOOLS
+        background_tools = self._scope(
+            parent, self.mode, background=True, fork=fork
         ).names()
         try:
             child = parent._spawn_child(

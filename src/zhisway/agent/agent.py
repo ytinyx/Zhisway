@@ -294,7 +294,11 @@ class Agent:
                 runtime.session.session_id,
                 str(mode),
                 **(
-                    {"_owner": self._turn_id, "_child": bool(self._ancestors)}
+                    {
+                        "_owner": self._turn_id,
+                        "_child": bool(self._ancestors),
+                        "_source": self,
+                    }
                     if self._catalog is not None or self._ancestors
                     else {}
                 ),
@@ -485,7 +489,21 @@ class Agent:
                             ) - request_overhead_bytes(
                                 scoped_system, definitions, reminder
                             )
-                            notices = runtime.tasks.notices.select(budget - 42)
+                            overhead_now = request_overhead_bytes(
+                                scoped_system, definitions, reminder
+                            )
+                            if runtime.anchor or runtime.anchor_len:
+                                anchored = remaining_message_bytes(
+                                    messages[runtime.anchor_len :],
+                                    runtime.context_window
+                                    - runtime.anchor
+                                    - MANUAL_SAFETY_MARGIN,
+                                ) - (
+                                    overhead_now - (runtime.anchor_overhead_bytes or 0)
+                                )
+                                budget = min(budget, anchored)
+                            wrapper = len(system_reminder("").encode("utf-8")) + 2
+                            notices = runtime.tasks.notices.select(budget - wrapper)
                     if notices:
                         reminder = "\n\n".join(
                             filter(
@@ -685,7 +703,12 @@ class Agent:
                             )
                         elif decision is Decision.ASK:
                             tool = self._registry.get(call.name)
-                            one_time = getattr(tool, "requires_confirmation", False)
+                            one_time = getattr(
+                                tool, "requires_confirmation", False
+                            ) or call.name in {
+                                "task_stop",
+                                "send_message",
+                            }
                             respond = asyncio.get_running_loop().create_future()
                             yield Event(
                                 approval=ApprovalRequest(
@@ -1208,15 +1231,6 @@ class Agent:
         index = ""
         if runtime and runtime.memory:
             index = await _interruptible(runtime.memory.request_index(), cancel)
-        role_notes = (
-            f"## 子 Agent 角色指令\n{mask_credentials(self._role.body, self._secrets)}"
-            if self._role is not None and self._role.body
-            else ""
-        )
-        if self._catalog is not None:
-            role_notes = "## 可委派的子 Agent\n" + mask_credentials(
-                self._catalog.describe(), self._secrets
-            )
         return System(
             build_system_prompt(
                 instructions=runtime.instructions if runtime else "",
@@ -1225,17 +1239,25 @@ class Agent:
                 if self._skills
                 else "",
             ),
-            "\n\n".join(filter(None, (environment, role_notes))),
+            environment,
         )
 
     def _skill_system(self, system: System) -> System:
         runtime = self._runtime
-        if not runtime or not self._skills:
-            return system
-        runtime.active_skills.refresh(self._skills.versions())
-        body = mask_credentials(runtime.active_skills.render(), self._secrets)
+        role_notes = ""
+        if self._role is not None and self._role.body:
+            role_notes = f"## 子 Agent 角色指令\n{mask_credentials(self._role.body, self._secrets)}"
+        if self._catalog is not None:
+            role_notes = "## 可委派的子 Agent\n" + mask_credentials(
+                self._catalog.describe(), self._secrets
+            )
+        body = ""
+        if runtime is not None and self._skills is not None:
+            runtime.active_skills.refresh(self._skills.versions())
+            body = mask_credentials(runtime.active_skills.render(), self._secrets)
         return System(
-            system.stable, "\n\n".join(filter(None, (system.environment, body)))
+            system.stable,
+            "\n\n".join(filter(None, (system.environment, role_notes, body))),
         )
 
     def _with_restore_reminder(self, standard: str) -> str:
@@ -1481,7 +1503,6 @@ class Agent:
                 return Decision.DENY, "Plan 模式下暂停续派"
             if invalid := self._registry.argument_error(call.name, call.input):
                 return Decision.DENY, invalid.content
-            return Decision.ALLOW, ""
         if tool is None and (
             self._ancestors or self._registry is not self._base_registry
         ):
@@ -1522,7 +1543,7 @@ class Agent:
             engine.check(
                 mode,
                 call,
-                read_only,
+                read_only or call.name in CONTROL_TOOLS,
                 mcp_server=registered_server(self._registry, call.name),
                 allow_unmatched=bool(
                     self._role is not None

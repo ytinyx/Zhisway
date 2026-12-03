@@ -30,6 +30,7 @@ class TaskRun:
     origin: str = "user"
     readonly: bool = False
     cleanup: Callable[[], None] | None = field(default=None, repr=False)
+    parent_cancel: asyncio.Event | None = field(default=None, repr=False)
     round: int = 1
     status: str = "running"
     result: str = ""
@@ -97,6 +98,7 @@ class TaskManager:
         origin: str = "user",
         readonly: bool = False,
         cleanup: Callable[[], None] | None = None,
+        parent_cancel: asyncio.Event | None = None,
     ) -> TaskRun:
         self._accept()
         if background and not self.enabled:
@@ -112,6 +114,7 @@ class TaskManager:
             origin=origin,
             readonly=readonly,
             cleanup=cleanup,
+            parent_cancel=parent_cancel if not background else None,
         )
         self._tasks[task.id] = task
         self._schedule(task, prompt)
@@ -127,10 +130,13 @@ class TaskManager:
         if task.status != "running" or task.job is not job:
             return
         task.end = monotonic()
+        if task.approval is not None and not task.approval.respond.done():
+            task.approval.respond.cancel()
         task.approval = None
+        error = None if job.cancelled() else job.exception()
         if job.cancelled() or task.cancel.is_set():
             task.status = "cancelled"
-        elif (error := job.exception()) is not None:
+        elif error is not None:
             task.status = "failed"
             task.error = (
                 str(error) if isinstance(error, ValueError) else "子任务执行失败"
@@ -143,12 +149,17 @@ class TaskManager:
             self._dispose(task)
             return
         self._finished[task.id] = None
-        self.notices.add(task.id, task.round, task.status, task.result or task.error)
+        self.notices.add(
+            task.id,
+            task.round,
+            task.status,
+            task.result or task.error,
+            owner=task.owner,
+        )
         while len(self._finished) > MAX_RETAINED:
             old = next(iter(self._finished))
             del self._finished[old]
             self._dispose(self._tasks.pop(old))
-            self.notices.discard(old)
 
     @staticmethod
     def _dispose(task: TaskRun) -> None:
@@ -168,12 +179,15 @@ class TaskManager:
             or task.job.done()
         ):
             return False
-        if task.cancel.is_set() or (
-            task.approval is not None and not task.approval.respond.done()
+        if (
+            task.cancel.is_set()
+            or (task.approval is not None and not task.approval.respond.done())
+            or (task.parent_cancel is not None and task.parent_cancel.is_set())
         ):
             return False
         task.background = True
         task.cancel_with_parent = False
+        task.parent_cancel = None
         task.handoff.set_result(reason)
         return True
 
@@ -247,3 +261,4 @@ class TaskManager:
             self._finished.pop(task.id, None)
             self._tasks.pop(task.id, None)
             self._dispose(task)
+        self.notices.discard_turns(surviving)

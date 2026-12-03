@@ -74,3 +74,80 @@ def test_approved_role_does_not_override_explicit_rules(tmp_path):
     assert check("echo fallback") is Decision.ALLOW
     assert check("echo confirm") is Decision.ASK
     assert check("echo deny") is Decision.DENY
+
+
+def test_role_prompt_does_not_grow_between_requests(tmp_path):
+    from zhisway.skills.service import SkillService
+    from zhisway.subagent.definition import Role
+    from zhisway.subagent.runner import ChildRunner
+    from zhisway.subagent.tasks import TaskManager
+
+    (tmp_path / "actual.txt").write_text("fixture", encoding="utf-8")
+    rounds = [
+        StreamEvent(
+            done=True,
+            finish_reason="tool_calls",
+            tool_calls=[
+                ToolCall(f"tool-{index}", "read_file", '{"path":"actual.txt"}')
+            ],
+        )
+        for index in range(2)
+    ]
+    provider = Scripted(
+        *rounds, StreamEvent(text="done", done=True, finish_reason="stop")
+    )
+    registry = new_default_registry(tmp_path)
+    skills = SkillService(tmp_path, registry, user_home=tmp_path / "home")
+    runtime = SessionRuntime(SessionContext.create(tmp_path), 128_000)
+    parent = Agent(provider, registry, runtime=runtime, skills=skills)
+    role = Role("reader", "Read", "ROLE_TEXT_FIXTURE", "user")
+
+    async def scenario():
+        manager = TaskManager()
+        runner = ChildRunner(parent, role, Mode.DEFAULT)
+        task = manager.start("work", runner, "read", cleanup=runner.close)
+        await manager.wait(task)
+        assert task.status == "completed"
+        assert [
+            request.system.environment.count("ROLE_TEXT_FIXTURE")
+            for request in provider.requests
+        ] == [1, 1, 1]
+        await manager.close()
+
+    asyncio.run(scenario())
+
+
+def test_role_turn_limit_produces_failed_background_notice(tmp_path):
+    from zhisway.subagent.definition import Role
+    from zhisway.subagent.runner import ChildRunner
+    from zhisway.subagent.tasks import TaskManager
+
+    (tmp_path / "real.txt").write_text("fixture", encoding="utf-8")
+    provider = Scripted(
+        StreamEvent(
+            text="partial progress",
+            done=True,
+            finish_reason="tool_calls",
+            tool_calls=[ToolCall("read", "read_file", '{"path":"real.txt"}')],
+        )
+    )
+    parent = Agent(
+        provider,
+        new_default_registry(tmp_path),
+        runtime=SessionRuntime(SessionContext.create(tmp_path), 128_000),
+    )
+
+    async def scenario():
+        manager = TaskManager()
+        role = Role("reader", "Read", "Keep it brief.", "user", max_turns=1)
+        worker = ChildRunner(parent, role, Mode.PLAN)
+        task = manager.start(
+            "bounded", worker, "read", background=True, cleanup=worker.close
+        )
+        await manager.wait(task)
+        assert len(provider.requests) == 1 and task.status == "failed"
+        assert "partial progress" in task.error
+        assert '"status": "failed"' in manager.notices.select(4096)[0].text
+        await manager.close()
+
+    asyncio.run(scenario())

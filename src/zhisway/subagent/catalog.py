@@ -19,23 +19,41 @@ def read_role_file(path: Path) -> bytes:
 
 
 class Catalog:
-    def __init__(self, roles: dict[str, Role]) -> None:
+    def __init__(
+        self,
+        roles: dict[str, Role],
+        root: Path,
+        home: Path,
+        model_names: frozenset[str],
+    ) -> None:
         self._roles = roles
+        self._root, self._home, self._model_names = root, home, model_names
 
     @classmethod
     def load(
-        cls, root: Path, *, home: Path | None = None, model_names: Collection[str] = ()
+        cls,
+        root: Path,
+        *,
+        home: Path | None = None,
+        model_names: Collection[str] = (),
+        quiet: bool = False,
     ) -> "Catalog":
         available = frozenset(model_names)
+        root, home = root.resolve(), (home or Path.home()).resolve()
         roles: dict[str, Role] = {}
+
+        def report(message: str) -> None:
+            if not quiet:
+                print(message, file=sys.stderr)
+
         for source, path in (
-            ("project", root.resolve() / ".zhisway/agents"),
-            ("user", (home or Path.home()).resolve() / ".zhisway/agents"),
+            ("project", root / ".zhisway/agents"),
+            ("user", home / ".zhisway/agents"),
         ):
             try:
                 entries = sorted(path.glob("*.md")) if path.resolve() == path else ()
             except (OSError, RuntimeError):
-                print(f"{path} · 无法读取角色目录", file=sys.stderr)
+                report(f"{path} · 无法读取角色目录")
                 continue
             seen = set()
             for entry in entries:
@@ -44,12 +62,12 @@ class Catalog:
                         read_role_file(entry), source, available, entry
                     )
                 except (OSError, RuntimeError, ValueError, RecursionError) as error:
-                    print(f"{entry} · 跳过角色定义 · {error}", file=sys.stderr)
+                    report(f"{entry} · 跳过角色定义 · {error}")
                     continue
                 for detail in diagnostics:
-                    print(f"{entry} · {detail}", file=sys.stderr)
+                    report(f"{entry} · {detail}")
                 if role.name in seen:
-                    print(f"{entry} · 跳过同层重名角色 {role.name}", file=sys.stderr)
+                    report(f"{entry} · 跳过同层重名角色 {role.name}")
                     continue
                 seen.add(role.name)
                 roles.setdefault(role.name, role)
@@ -59,7 +77,19 @@ class Catalog:
                 resources.joinpath(name + ".md").read_bytes(), "builtin", available
             )
             roles.setdefault(role.name, role)
-        return cls(roles)
+        return cls(roles, root, home, available)
+
+    def current_roles(self, names: tuple[str, ...]) -> tuple[Role, ...] | None:
+        fresh = self.load(
+            self._root, home=self._home, model_names=self._model_names, quiet=True
+        )
+        selected = []
+        for name in sorted(set(names)):
+            role = self.find(name)
+            if role is None or fresh.find(name) != role:
+                return None
+            selected.append(role)
+        return tuple(selected)
 
     def find(self, name: str) -> Role | None:
         return self._roles.get(name.strip().casefold())

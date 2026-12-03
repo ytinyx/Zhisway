@@ -101,6 +101,18 @@ def extract_target(
         value = values.get("query")
         if isinstance(value, str) and value.strip():
             return "", False, True
+    elif call.name in {"agent", "task_list", "task_get", "task_stop", "send_message"}:
+        if call.name == "task_list":
+            return "", False, True
+        if call.name == "agent":
+            role = values.get("subagent_type", "")
+            if isinstance(role, str):
+                return role.strip().casefold() or "fork", False, True
+        else:
+            key = "name" if call.name == "send_message" else "task_id"
+            target = values.get(key)
+            if isinstance(target, str) and target.strip():
+                return target.strip().casefold(), False, True
     elif (
         (mcp_server is not None and call.name.startswith(f"mcp__{mcp_server}__"))
         or call.name.startswith("skill__")

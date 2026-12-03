@@ -18,7 +18,7 @@ from textual.timer import Timer
 from textual.widgets import OptionList, RichLog, Static, TextArea
 
 from .. import __version__
-from ..agent import ApprovalRequest, Mode
+from ..agent import Agent, ApprovalRequest, Mode
 from ..agent.runtime import ExtractionScheduler, SessionRuntime
 from ..command import Command, CommandRegistry, dispatch, parse_command
 from ..command.builtins import register_builtins
@@ -31,7 +31,7 @@ from ..conversation import Conversation
 from ..hooks.engine import HookEngine, HookScope
 from ..hooks.events import Event as HookEvent
 from ..hooks.models import HookRule
-from ..llm import Provider, Usage
+from ..llm import Provider, Usage, mask_credentials
 from ..llm.call_log import ModelCallLog
 from ..mcp.manager import Manager as McpManager
 from ..mcp.prompts import PromptInfo
@@ -48,7 +48,7 @@ from ..session import (
 )
 from ..skills import Skill
 from ..skills.service import SkillService
-from ..subagent.catalog import Catalog, read_role_file
+from ..subagent.catalog import Catalog
 from ..subagent.runner import ChildRunner
 from ..subagent.tasks import TaskRun
 from ..tool import Registry, Result
@@ -771,26 +771,18 @@ class ZhiswayApp(App[None]):
 
     def _role_binding(self, names: tuple[str, ...]) -> str | None:
         assert self._catalog is not None
-        fingerprints = []
-        for name in sorted(set(names)):
-            role = self._catalog.find(name)
-            if role is None:
-                return None
-            try:
-                if (
-                    role.path is not None
-                    and sha256(read_role_file(role.path)).hexdigest()
-                    != role.fingerprint
-                ):
-                    return None
-            except (OSError, ValueError, RuntimeError):
-                return None
-            fingerprints.append(
-                f"{role.name}\0{role.source}\0{role.path}\0{role.fingerprint}"
-            )
+        roles = self._catalog.current_roles(names)
+        if roles is None:
+            return None
+        fingerprints = [
+            f"{role.name}\0{role.source}\0{role.path}\0{role.fingerprint}"
+            for role in roles
+        ]
         return sha256("\n".join(fingerprints).encode("utf-8")).hexdigest()
 
-    def _start_hook_task(self, rule: HookRule, owner: str) -> None:
+    def _start_hook_task(
+        self, rule: HookRule, owner: str, source: Agent | None
+    ) -> None:
         runtime, catalog = self._runtime, self._catalog
         if (
             runtime is None
@@ -804,11 +796,11 @@ class ZhiswayApp(App[None]):
             raise ValueError("未知钩子子 Agent 角色")
         if not runtime.tasks.enabled:
             raise ValueError("后台子任务已关闭")
-        worker = ChildRunner(_agent(self), role, Mode.PLAN)
+        worker = ChildRunner(source or _agent(self), role, Mode.PLAN)
         runtime.tasks.start(
             rule.name,
             worker,
-            rule.action.text,
+            mask_credentials(rule.action.text, self._secrets),
             owner=owner,
             background=True,
             origin="hook:project" if rule.project else "hook:user",

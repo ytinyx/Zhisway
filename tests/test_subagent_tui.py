@@ -27,6 +27,8 @@ def make_app(tmp_path, monkeypatch, provider, hooks=None):
 
 
 def test_tui_esc_moves_and_ctrl_c_cancels(tmp_path, monkeypatch):
+    from zhisway.session.load import load_session
+
     async def scenario():
         entered, release = asyncio.Event(), asyncio.Event()
         followup = asyncio.Event()
@@ -72,6 +74,13 @@ def test_tui_esc_moves_and_ctrl_c_cancels(tmp_path, monkeypatch):
             release.set()
             await app._runtime.tasks.wait(task)
             assert task.result == "sub result"
+        archive = load_session(app._session)
+        assert any(
+            result.tool_call_id == "delegate"
+            for message in archive.messages
+            for result in message.tool_results
+        )
+        assert not archive.successful_turns
 
     asyncio.run(scenario())
 
@@ -187,5 +196,121 @@ def test_foreground_escape_declines_pending_approval(tmp_path, monkeypatch):
             assert results[0].tool_call_id == "write" and results[0].is_error
             assert not app._runtime.tasks.list()
             assert not (tmp_path / "no.txt").exists()
+
+    asyncio.run(scenario())
+
+
+def test_foreground_cancel_wins_when_esc_immediately_follows(tmp_path, monkeypatch):
+    async def scenario():
+        entered = asyncio.Event()
+
+        class Provider(Scripted):
+            async def stream(self, request):
+                if request.purpose == "subagent":
+                    entered.set()
+                    await asyncio.Event().wait()
+                else:
+                    yield StreamEvent(
+                        tool_calls=[
+                            ToolCall(
+                                "delegate",
+                                "agent",
+                                '{"description":"cancel","prompt":"task","subagent_type":"explore"}',
+                            )
+                        ],
+                        done=True,
+                        finish_reason="tool_calls",
+                    )
+
+        app = make_app(tmp_path, monkeypatch, Provider())
+        async with app.run_test():
+            await app.submit("cancel then escape")
+            await asyncio.wait_for(entered.wait(), 3)
+            task = app._foreground_task
+            app.action_cancel_turn()
+            app.action_cancel_or_dismiss_completion()
+            await wait_idle(app)
+            assert task.status == "cancelled"
+            assert not app._runtime.tasks.list()
+
+    asyncio.run(scenario())
+
+
+def test_hook_authorization_invalidates_new_role_override(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    put_hooks(
+        tmp_path,
+        [
+            {
+                "name": "after",
+                "event": "Stop",
+                "action": {
+                    "type": "subagent",
+                    "agent_name": "explore",
+                    "prompt": "inspect",
+                },
+            }
+        ],
+    )
+    hooks = HookEngine.load(tmp_path, home=home)
+    make_app(tmp_path, monkeypatch, Scripted(), hooks)
+    hooks.trust.grant(hooks.config, hooks.subagent_binding())
+    assert hooks.subagents_authorized()
+    put_role(tmp_path, "explore", "tools: [read_file]\n")
+    assert not hooks.subagents_authorized()
+
+
+def test_hook_child_inherits_active_parent_tool_scope(tmp_path, monkeypatch):
+    from zhisway.skills.service import SkillService
+
+    async def scenario():
+        home = tmp_path / "home"
+        put_hooks(
+            home,
+            [
+                {
+                    "name": "after",
+                    "event": "Stop",
+                    "action": {
+                        "type": "subagent",
+                        "agent_name": "explore",
+                        "prompt": "inspect",
+                    },
+                }
+            ],
+        )
+        hooks = HookEngine.load(tmp_path, home=home)
+        folder = tmp_path / ".zhisway/skills/limited"
+        folder.mkdir(parents=True)
+        (folder / "SKILL.md").write_text(
+            "---\nname: limited\ndescription: limits\nallowed_tools: [glob]\n---\ninspect\n",
+            encoding="utf-8",
+        )
+
+        class Provider(Scripted):
+            async def stream(self, request):
+                self.requests.append(request)
+                yield StreamEvent(text="done", done=True, finish_reason="stop")
+
+        provider = Provider()
+        monkeypatch.setattr(select, "new_provider", lambda *_args, **_kwargs: provider)
+        tools = new_default_registry(tmp_path)
+        skills = SkillService(tmp_path, tools, user_home=home)
+        app = ZhiswayApp(
+            [ProviderConfig("Fixture", "openai", "test-only", "fixture")],
+            tools,
+            session=SessionContext.create(tmp_path),
+            skills=skills,
+            hooks=hooks,
+            catalog=Catalog.load(tmp_path, home=home),
+        )
+        async with app.run_test():
+            await app.submit("/limited")
+            await wait_idle(app)
+            (task,) = app._runtime.tasks.list()
+            await app._runtime.tasks.wait(task)
+            assert {tool.name for tool in provider.requests[0].tools} >= {"glob"}
+            assert "read_file" not in {tool.name for tool in provider.requests[0].tools}
+            assert {tool.name for tool in provider.requests[-1].tools} == {"glob"}
 
     asyncio.run(scenario())

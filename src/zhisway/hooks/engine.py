@@ -4,6 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from itertools import count
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import httpx
 
@@ -13,6 +14,9 @@ from .executors import run_action
 from .loader import load_hooks
 from .models import HookConfig, HookRule
 from .trust import HookTrust
+
+if TYPE_CHECKING:
+    from ..agent import Agent
 
 _EXECUTABLE = {"shell", "http"}
 _SUBAGENT_EVENTS = frozenset(
@@ -109,12 +113,14 @@ class HookEngine:
             for event in Event
         }
         self._stale_reported = False
-        self._start_subagent: Callable[[HookRule, str], None] | None = None
+        self._start_subagent: Callable[[HookRule, str, Agent | None], None] | None = (
+            None
+        )
         self._role_binding: Callable[[tuple[str, ...]], str | None] | None = None
 
     def bind_subagents(
         self,
-        start: Callable[[HookRule, str], None],
+        start: Callable[[HookRule, str, "Agent | None"], None],
         binding: Callable[[tuple[str, ...]], str | None],
     ) -> None:
         self._start_subagent = start
@@ -158,6 +164,7 @@ class HookEngine:
         *,
         _owner: str = "",
         _child: bool = False,
+        _source: "Agent | None" = None,
         **fields,
     ) -> str | None:
         rules = self.rules[event]
@@ -196,7 +203,7 @@ class HookEngine:
                 state.seen.add(rule.name)
             if launch_child and self._start_subagent is not None:
                 try:
-                    self._start_subagent(rule, _owner)
+                    self._start_subagent(rule, _owner, _source)
                 except (ValueError, RuntimeError, OSError) as error:
                     self._notice(rule, str(error))
                 continue

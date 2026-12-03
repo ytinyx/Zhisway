@@ -1,5 +1,6 @@
 from pathlib import Path
 
+from ..mcp.tool import registered_server
 from ..tool import Registry, new_default_registry
 from ..tool.skill_script import SkillScript
 from .definition import Role
@@ -38,7 +39,9 @@ def scoped_registry(
             name
             for name in names
             if name in BACKGROUND_TOOLS
-            or parent.is_deferred(name)
+            or (
+                parent.is_deferred(name) and registered_server(parent, name) is not None
+            )
             or isinstance(parent.get(name), SkillScript)
         )
     if readonly:

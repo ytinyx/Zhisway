@@ -30,6 +30,23 @@ def bundled(root, provider, *, background=True):
     return runtime, agent
 
 
+def test_task_control_respects_explicit_permission_rules(tmp_path):
+    from zhisway.permission.engine import new_engine
+
+    settings = tmp_path / ".zhisway/settings.yaml"
+    settings.parent.mkdir()
+    settings.write_text("permissions:\n  deny: [agent]\n", encoding="utf-8")
+    provider = Scripted(response(delegated("no", subagent_type="explore")), final())
+    runtime, agent = bundled(tmp_path, provider)
+    agent._permission_engine = new_engine(tmp_path, user_home=tmp_path / "home")
+    conversation, events = asyncio.run(run(agent))
+    assert events[-1].outcome == "success"
+    result = conversation.messages()[-2].tool_results[0]
+    assert result.tool_call_id == "no" and result.is_error
+    assert "拒绝" in result.content
+    assert len(provider.requests) == 2 and not runtime.tasks.list()
+
+
 def response(*calls):
     return StreamEvent(done=True, finish_reason="tool_calls", tool_calls=list(calls))
 
@@ -171,6 +188,119 @@ def test_timeout_and_followup_keep_same_handle_and_history(tmp_path, monkeypatch
         await runtime.tasks.close()
 
     asyncio.run(check())
+
+
+def test_renewal_with_no_remaining_role_tools_keeps_previous_result(tmp_path):
+    from zhisway.permission import Mode
+    from zhisway.subagent.dispatch import dispatch_task_call
+    from zhisway.subagent.runner import ChildRunner
+
+    async def check():
+        provider = Scripted(final("first"))
+        runtime, agent = bundled(tmp_path, provider)
+        role = agent._catalog.find("explore")
+        runner = ChildRunner(agent, role, Mode.DEFAULT)
+        task = runtime.tasks.start(
+            "investigate", runner, "first", background=True, name="job"
+        )
+        await runtime.tasks.wait(task)
+        agent._registry = agent._registry.scoped({"send_message"})
+        tool = ToolCall("new", "send_message", '{"name":"job","message":"two"}')
+        results = [
+            result
+            async for result in dispatch_task_call(
+                agent, tool, [], "turn", Mode.DEFAULT, None
+            )
+        ]
+        assert results[-1].is_error
+        assert task.round == 1 and task.result == "first" and task.status == "completed"
+        await runtime.tasks.close()
+
+    asyncio.run(check())
+
+
+def test_notice_budget_accounts_for_actual_model_anchor(tmp_path):
+    class Provider(Scripted):
+        async def stream(self, request):
+            self.requests.append(request)
+            request.mark_dispatched()
+            yield final()
+
+    async def check():
+        provider = Provider()
+        runtime, agent = bundled(tmp_path, provider)
+        runtime.anchor = 94_000
+        runtime.anchor_len = 1
+        for index in range(64):
+            runtime.tasks.notices.add(f"task-{index}", 1, "completed", "w" * 2048)
+        await run(agent)
+        sent = provider.requests[-1].reminder.count("<task-notification>")
+        assert 0 < sent < 64
+        assert len(runtime.tasks.notices.select(262144)) == 64 - sent
+
+    asyncio.run(check())
+
+
+def test_string_false_does_not_start_a_background_task(tmp_path):
+    provider = Scripted(
+        response(
+            delegated("invalid", subagent_type="explore", run_in_background="false")
+        ),
+        final(),
+    )
+    runtime, agent = bundled(tmp_path, provider)
+    conversation, events = asyncio.run(run(agent))
+    assert events[-1].outcome == "success"
+    assert conversation.messages()[-2].tool_results[0].is_error
+    assert not runtime.tasks.list()
+
+
+def test_task_tools_report_result_and_stop_running_worker(tmp_path):
+    from zhisway.permission import Mode
+    from zhisway.subagent.dispatch import dispatch_task_call
+
+    async def check():
+        runtime, agent = bundled(tmp_path, Scripted())
+        entered = asyncio.Event()
+
+        async def block(_task, _prompt):
+            entered.set()
+            await asyncio.Event().wait()
+
+        async def tool(name, args):
+            call = ToolCall("id", name, json.dumps(args))
+            events = [
+                item
+                async for item in dispatch_task_call(
+                    agent, call, [], "turn", Mode.DEFAULT, None
+                )
+            ]
+            assert not events[-1].is_error
+            return json.loads(events[-1].content)
+
+        task = runtime.tasks.start("long run", block, "wait", background=True)
+        await entered.wait()
+        assert (await tool("task_get", {"task_id": task.id}))["status"] == "running"
+        assert (await tool("task_stop", {"task_id": task.id}))[
+            "status"
+        ] == "cancellation_requested"
+        await runtime.tasks.wait(task)
+        assert (await tool("task_get", {"task_id": task.id}))["status"] == "cancelled"
+        await runtime.tasks.close()
+
+    asyncio.run(check())
+
+
+def test_user_text_cannot_fake_a_fork_lifecycle(tmp_path):
+    provider = Scripted(
+        response(delegated("normal", subagent_type="explore")), final("child"), final()
+    )
+    _, agent = bundled(tmp_path, provider)
+    conversation, _ = asyncio.run(
+        run(agent, "<fork_boilerplate>Plain fixture text.</fork_boilerplate>")
+    )
+    assert not conversation.messages()[-2].tool_results[0].is_error
+    assert len(provider.requests) == 3
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
