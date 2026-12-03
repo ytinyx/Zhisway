@@ -1,10 +1,7 @@
-import asyncio
 import hashlib
 import os
 import shutil
-import signal
 import sys
-from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -14,24 +11,10 @@ from referencing import Registry as SchemaRegistry
 
 from ..skills.parser import MAX_SCRIPT, Skill, SkillError, ToolSpec, _read, parse_skill
 from . import Result, parse_arguments
-from .bash import _collect, _format_output, _windows_process_group
+from .bash import _format_output
+from .process import run_process
 
 _MAX_INPUT = 64 * 1024
-_ENV_NAMES = {
-    "PATH",
-    "PATHEXT",
-    "SYSTEMROOT",
-    "WINDIR",
-    "TEMP",
-    "TMP",
-    "TMPDIR",
-    "LANG",
-}
-_WIN_GATE = (
-    "import os, subprocess, sys\n"
-    "if os.read(0, 1):\n"
-    "    sys.exit(subprocess.call(sys.argv[1:]))\n"
-)
 
 
 class SkillScript:
@@ -77,7 +60,10 @@ class SkillScript:
             entry = Path(scratch) / self.spec.script.name
             entry.write_bytes(source)
             argv = _runner(entry) + self.spec.command[1:]
-            return await _run(argv, data, self.work_dir)
+            code, stdout, stderr = await run_process(argv, data, self.work_dir)
+            return Result(
+                _format_output(code, stdout, stderr), is_error=code != 0, exit_code=code
+            )
 
 
 def validate_schema(schema: dict) -> None:
@@ -120,63 +106,3 @@ def _runner(entry: Path) -> tuple[str, ...]:
         interpreter = root / "System32/WindowsPowerShell/v1.0/powershell.exe"
         return str(interpreter), "-NoProfile", "-NonInteractive", "-File", str(entry)
     raise OSError("当前系统没有此技能脚本运行器")
-
-
-async def _run(argv: tuple[str, ...], data: bytes, work_dir: Path) -> Result:
-    windows = os.name == "nt"
-    if windows:
-        argv = (sys.executable, "-I", "-c", _WIN_GATE, *argv)
-    pipe = asyncio.subprocess.PIPE
-    env = {
-        name: value for name, value in os.environ.items() if name.upper() in _ENV_NAMES
-    }
-    env["PYTHONIOENCODING"] = "utf-8"
-    proc = await asyncio.create_subprocess_exec(
-        *argv,
-        stdin=pipe,
-        stdout=pipe,
-        stderr=pipe,
-        cwd=work_dir,
-        env=env,
-        start_new_session=not windows,
-    )
-    assert (
-        proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
-    )
-    if windows:
-        try:
-            close_group = _windows_process_group(proc.pid)
-        except OSError:
-            proc.stdin.close()
-            with suppress(ProcessLookupError):
-                proc.kill()
-            await proc.wait()
-            raise
-        proc.stdin.write(b"\n")
-    else:
-
-        def close_group() -> None:
-            with suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
-
-    async def send() -> None:
-        try:
-            proc.stdin.write(data)
-            await proc.stdin.drain()
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-        finally:
-            proc.stdin.close()
-
-    collected = asyncio.gather(
-        _collect(proc.stdout), _collect(proc.stderr), proc.wait(), send()
-    )
-    try:
-        stdout, stderr, code, _ = await asyncio.shield(collected)
-    finally:
-        close_group()
-        if not collected.done():
-            await collected
-    return Result(
-        _format_output(code, stdout, stderr), is_error=code != 0, exit_code=code
-    )
