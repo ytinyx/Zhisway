@@ -3,34 +3,22 @@ import sys
 from pathlib import Path
 
 from . import __version__
+from .application.workspace import launch_paths as _launch_paths
+from .application.workspace import workspace_resources
 from .command.registry import RegistrationError
 from .compact.state import SessionContext
 from .config import ConfigError, ProviderConfig, TeamConfig, WorktreeConfig, load
-from .hooks.engine import HookEngine
-from .instructions import load_instructions
 from .llm.call_log import ModelCallLog
 from .mcp.config import Config as McpConfig
 from .mcp.config import load_config as load_mcp_config
 from .mcp.config import warn
 from .mcp.manager import Manager
 from .mcp.search import ToolSearch
-from .memory import MemoryManager
-from .permission.engine import new_engine
 from .skills.service import SkillService
 from .subagent.catalog import Catalog
 from .tool import Registry, new_default_registry
 from .tui.app import ZhiswayApp
 from .tui.view import NoAltScreenDriver
-
-
-def _launch_paths(cwd: Path) -> tuple[Path, Path | None]:
-    for parent in cwd.parents:
-        if parent.name != "worktrees" or parent.parent.name != ".zhisway":
-            continue
-        root = parent.parent.parent
-        if (root / ".git").exists():
-            return root, cwd
-    return cwd, None
 
 
 def main() -> None:
@@ -97,19 +85,19 @@ def _app(
     initial_worktree: Path | None = None,
     team_config: TeamConfig | None = None,
 ) -> ZhiswayApp:
-    secrets = tuple(p.api_key for p in providers)
+    permissions, instructions, memory, hooks = workspace_resources(work_dir, providers)
     return ZhiswayApp(
         providers,
         registry,
         driver_class=NoAltScreenDriver,
         call_log=call_log,
-        permission_engine=new_engine(work_dir),
+        permission_engine=permissions,
         session=SessionContext.create(work_dir),
-        instructions=load_instructions(work_dir),
-        memory=MemoryManager(work_dir, secrets=secrets),
+        instructions=instructions,
+        memory=memory,
         mcp_manager=mcp_manager,
         skills=SkillService(work_dir, registry),
-        hooks=HookEngine.load(work_dir, secrets=secrets),
+        hooks=hooks,
         catalog=Catalog.load(
             work_dir,
             model_names={

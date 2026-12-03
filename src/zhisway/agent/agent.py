@@ -196,6 +196,7 @@ class Agent:
         skill: Skill | None = None,
         skill_args: str | None = None,
         submission_notes: tuple[tuple[int, str], ...] = (),
+        turn_id: str | None = None,
     ) -> AsyncGenerator[Event, None]:
         guard = self._runtime.lock if self._runtime is not None else nullcontext()
         async with guard:
@@ -212,7 +213,9 @@ class Agent:
                     conv, question, skill, skill_args or "", mode, cancel
                 )
             else:
-                stream = self._run(conv, question, mode, cancel, origin, skill_args)
+                stream = self._run(
+                    conv, question, mode, cancel, origin, skill_args, turn_id
+                )
             if self._runtime and self._skills:
                 self._registry = self._base_registry
                 active = self._runtime.active_skills
@@ -400,11 +403,12 @@ class Agent:
         cancel: asyncio.Event | None,
         origin: Origin,
         skill_args: str | None,
+        turn_id: str | None = None,
     ) -> AsyncGenerator[Event, None]:
         runtime = self._runtime
         if self._team is not None:
             self._team.bind(self, mode)
-        turn = Turn(conv, runtime, self._provider, question, origin)
+        turn = Turn(conv, runtime, self._provider, question, origin, turn_id)
         self._turn_id = turn.id
         await self._checkpoint(question)
         staged = turn.staged
@@ -430,7 +434,7 @@ class Agent:
                 system = await self._request_system(cancel)
         except _TurnCancelled:
             await turn.finish(NOTICE_CANCELLED, "cancelled")
-            yield Event(notice=NOTICE_CANCELLED, done=True)
+            yield Event(notice=NOTICE_CANCELLED, done=True, outcome="cancelled")
             return
         unknown_run = 0
 
@@ -629,7 +633,7 @@ class Agent:
                         break
             except _TurnCancelled:
                 await turn.finish(NOTICE_CANCELLED, "cancelled")
-                yield Event(notice=NOTICE_CANCELLED, done=True)
+                yield Event(notice=NOTICE_CANCELLED, done=True, outcome="cancelled")
                 return
             except Exception:  # noqa: BLE001
                 terminal = StreamEvent(err=ProviderError("request"))
@@ -638,16 +642,20 @@ class Agent:
                 error = terminal.err if terminal is not None else None
                 await self._settle_failed_turn(turn, initial_anchor)
                 yield Event(
+                    done=True,
+                    outcome="error",
                     err=error
                     if isinstance(error, ProviderError)
-                    else ProviderError("request")
+                    else ProviderError("request"),
                 )
                 return
             text = "".join(pieces)
             if not calls:
                 if terminal.finish_reason in ("tool_calls", "tool_use"):
                     await self._settle_failed_turn(turn, initial_anchor)
-                    yield Event(err=ProviderError("protocol"))
+                    yield Event(
+                        err=ProviderError("protocol"), done=True, outcome="error"
+                    )
                     return
                 outcome: TurnOutcome = (
                     "success"
@@ -674,7 +682,7 @@ class Agent:
                 or (runtime is not None and not runtime.reserve_tool_ids(calls))
             ):
                 await self._settle_failed_turn(turn, initial_anchor)
-                yield Event(err=ProviderError("protocol"))
+                yield Event(err=ProviderError("protocol"), done=True, outcome="error")
                 return
 
             prepared = [self._prepare_call(call) for call in calls]
@@ -705,8 +713,12 @@ class Agent:
                         )
                         for index in batch
                     ]
-                    for name, args in descriptions:
-                        yield Event(tool=ToolEvent(Phase.START, name, args))
+                    for index, (name, args) in zip(batch, descriptions, strict=True):
+                        yield Event(
+                            tool=ToolEvent(
+                                Phase.START, name, args, call_id=calls[index].id
+                            )
+                        )
                     refused: dict[int, Result] = {}
                     executable: dict[int, ToolCall | None] = {}
                     for index, (name, args) in zip(batch, descriptions, strict=True):
@@ -761,6 +773,10 @@ class Agent:
                                     respond,
                                     self._approval_details(bound or call),
                                     allow_forever=not one_time,
+                                    call_id=call.id,
+                                    allow_rule=self._allow_rule(bound or call)
+                                    if not one_time
+                                    else "",
                                 )
                             )
                             try:
@@ -891,7 +907,11 @@ class Agent:
                             )
                             await turn.append(Message(ROLE_TOOL, tool_results=results))
                             await turn.handoff()
-                            yield Event(tool=ToolEvent(Phase.END, name, args, result))
+                            yield Event(
+                                tool=ToolEvent(
+                                    Phase.END, name, args, result, calls[index].id
+                                )
+                            )
                             yield Event(
                                 notice=f"子 Agent 已转后台 · {result.task_id}",
                                 done=True,
@@ -913,7 +933,11 @@ class Agent:
                                 )
                             except _TurnCancelled:
                                 pass
-                        yield Event(tool=ToolEvent(Phase.END, name, args, result))
+                        yield Event(
+                            tool=ToolEvent(
+                                Phase.END, name, args, result, calls[index].id
+                            )
+                        )
                 if cancel is not None and cancel.is_set():
                     break
 
@@ -924,7 +948,7 @@ class Agent:
             await turn.append(Message(ROLE_TOOL, tool_results=results))
             if cancel is not None and cancel.is_set():
                 await turn.finish(NOTICE_CANCELLED, "cancelled")
-                yield Event(notice=NOTICE_CANCELLED, done=True)
+                yield Event(notice=NOTICE_CANCELLED, done=True, outcome="cancelled")
                 return
 
             if all(self._registry.get(call.name) is None for call in calls):
@@ -933,7 +957,7 @@ class Agent:
                 unknown_run = 0
             if unknown_run >= MAX_UNKNOWN_RUN:
                 await turn.finish(NOTICE_UNKNOWN_TOOLS, "limit")
-                yield Event(notice=NOTICE_UNKNOWN_TOOLS, done=True)
+                yield Event(notice=NOTICE_UNKNOWN_TOOLS, done=True, outcome="limit")
                 return
 
         notice = (
@@ -982,7 +1006,7 @@ class Agent:
                     yield event
         if cancel is not None and cancel.is_set():
             await turn.finish(NOTICE_CANCELLED, "cancelled")
-            yield Event(notice=NOTICE_CANCELLED, done=True)
+            yield Event(notice=NOTICE_CANCELLED, done=True, outcome="cancelled")
         elif result.is_error:
             await turn.finish(result.content, "error")
             yield Event(notice=result.content, done=True)
@@ -1284,7 +1308,7 @@ class Agent:
 
     async def _request_system(self, cancel: asyncio.Event | None) -> System:
         location = {}
-        if self._runtime is not None and self._runtime.session.checkout_id:
+        if self._runtime is not None:
             location["root"] = self._runtime.session.operation_root
         environment = await _interruptible(
             asyncio.to_thread(
@@ -1676,6 +1700,17 @@ class Agent:
             values["script"] = mask_credentials(str(tool.spec.script), self._secrets)
             values["sha256"] = tool.spec.digest
         return json.dumps(values, ensure_ascii=False, indent=2)
+
+    def _allow_rule(self, call: ToolCall) -> str:
+        engine = self._permission_engine
+        if engine is None or mask_credentials(call.input, self._secrets) != call.input:
+            return ""
+        try:
+            return engine.allow_rule(
+                call, mcp_server=registered_server(self._registry, call.name)
+            )
+        except ValueError:
+            return ""
 
     async def _persist_allow(self, call: ToolCall) -> bool:
         engine = self._permission_engine

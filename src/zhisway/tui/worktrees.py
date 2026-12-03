@@ -6,20 +6,20 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..agent.runtime import SessionRuntime
+from ..application.workspace import worktree_permission
 from ..command import CommandError, CommandUsage
 from ..compact.state import RecoveryState, SessionContext
 from ..config import WorktreeConfig
 from ..hooks.engine import HookEngine
 from ..instructions import load_instructions
-from ..permission.engine import Engine, new_engine
+from ..permission.engine import Engine
 from ..skills import ActiveSkills
 from ..skills.service import SkillService
 from ..tool import Registry
 from ..tool.file_history import FileHistory, HistoryError
-from ..worktree.manager import Manager, git, ignored_worktree_directory
+from ..worktree.manager import Manager, ignored_worktree_directory
 from ..worktree.models import Removal, Worktree, WorktreeError
 from ..worktree.session import Selection
-from ..worktree.setup import LOCAL_SETTINGS
 
 if TYPE_CHECKING:
     from .app import ZhiswayApp
@@ -32,14 +32,6 @@ class Bindings:
     skills: SkillService | None
     hooks: HookEngine | None
     instructions: str
-
-
-async def worktree_permission(
-    parent: Engine | None, root: Path, source: Path
-) -> Engine:
-    base = parent or new_engine(source)
-    tracked = await git(root, "ls-files", "--", LOCAL_SETTINGS)
-    return base.in_checkout(root, local_enabled=not tracked)
 
 
 class WorktreeCommands:

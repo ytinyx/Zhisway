@@ -75,6 +75,10 @@ class SessionRuntime:
         }
         self.reset_anchor()
 
+    @property
+    def saved(self) -> bool:
+        return self.writer is not None and not self._archive_failed
+
     async def archive(self, record: Record) -> bool:
         if self.writer is None or self._archive_failed:
             return False

@@ -20,6 +20,11 @@ from textual.widgets import OptionList, RichLog, Static, TextArea
 from .. import __version__
 from ..agent import Agent, ApprovalRequest, Mode
 from ..agent.runtime import ExtractionScheduler, SessionRuntime
+from ..application.hooks import (
+    check_submission,
+    close_session_hooks,
+    dispatch_session_hook,
+)
 from ..command import Command, CommandRegistry, dispatch, parse_command
 from ..command.builtins import register_builtins
 from ..command.markdown import discover_markdown
@@ -33,7 +38,7 @@ from ..config import (
     effective_context_window,
 )
 from ..conversation import Conversation
-from ..hooks.engine import HookEngine, HookScope
+from ..hooks.engine import HookEngine
 from ..hooks.events import Event as HookEvent
 from ..hooks.models import HookRule
 from ..llm import Provider, Usage, mask_credentials
@@ -502,34 +507,11 @@ class ZhiswayApp(App[None]):
         cancel: asyncio.Event,
     ) -> None:
         assert self._hooks is not None
-        state = runtime.hook_state
-        scope = HookScope()
-        pending = asyncio.create_task(
-            self._hooks.dispatch(
-                HookEvent.USER_PROMPT_SUBMIT,
-                state,
-                scope,
-                runtime.session.session_id,
-                str(self.mode),
-                prompt=text,
-            )
-        )
-        stopping = asyncio.create_task(cancel.wait())
-        reason = None
-        notes = ()
         try:
-            await asyncio.wait((pending, stopping), return_when=asyncio.FIRST_COMPLETED)
-            if not cancel.is_set():
-                reason = pending.result()
-                notes = tuple(scope.pending)
+            reason, notes = await check_submission(
+                self._hooks, runtime, self.mode, text, cancel
+            )
         finally:
-            for task in (pending, stopping):
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(pending, stopping, return_exceptions=True)
-            if cancel.is_set():
-                await state.cancel_tasks(scope=scope)
-            scope.close()
             composer.read_only = False
             composer.focus()
             self.state = SessionState.IDLE
@@ -764,34 +746,13 @@ class ZhiswayApp(App[None]):
         await self._session_hook(HookEvent.SESSION_START, runtime)
 
     async def _session_hook(self, event: HookEvent, runtime: SessionRuntime) -> None:
-        hooks = self._hooks
-        if hooks is not None:
-            state = runtime.hook_state
-            await hooks.dispatch(
-                event,
-                state,
-                state.waiting,
-                runtime.session.session_id,
-                str(self.mode),
-            )
+        await dispatch_session_hook(self._hooks, event, runtime, self.mode)
 
     async def _end_hooks(self, runtime: SessionRuntime) -> None:
         await self._teams.detach(runtime)
         await runtime.tasks.close()
-        state = runtime.hook_state
-        if self._hooks is None or state.session_ended:
-            return
-        state.session_ended = True
-        await state.cancel_tasks()
-        state.waiting.close()
-        try:
-            async with asyncio.timeout(5):
-                await self._session_hook(HookEvent.SESSION_END, runtime)
-                await asyncio.gather(*state.jobs, return_exceptions=True)
-        except TimeoutError:
+        if not await close_session_hooks(self._hooks, runtime, self.mode):
             self._command_ui.output("会话结束钩子收尾超时。")
-        finally:
-            await state.cancel_tasks()
 
     def _role_binding(self, names: tuple[str, ...]) -> str | None:
         assert self._catalog is not None

@@ -60,6 +60,7 @@ def gather_environment(
         result = subprocess.run(
             ["git", "--no-optional-locks", "status", "--porcelain"],
             cwd=root,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             encoding="utf-8",
             errors="replace",

@@ -113,6 +113,9 @@ class ModelCallLog:
         self._worker: Thread | None = None
         self._closed = False
 
+    def update_secrets(self, secrets: tuple[str, ...]) -> None:
+        self._secrets = secrets
+
     def begin(
         self,
         *,

@@ -17,6 +17,7 @@ class Turn:
         provider: Provider,
         question: str,
         origin: Origin,
+        turn_id: str | None = None,
     ):
         self.staged = Conversation.from_messages(conversation.messages())
         self.conversation = conversation
@@ -24,7 +25,7 @@ class Turn:
         self.provider = provider
         self.question = question
         self.origin = origin
-        self.id = uuid4().hex
+        self.id = turn_id or uuid4().hex
 
     async def append(self, message: Message, outcome: Outcome | None = None) -> None:
         self.staged.commit_turn([message])

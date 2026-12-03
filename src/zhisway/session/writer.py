@@ -276,6 +276,9 @@ class SessionWriter:
             lock.close()
             raise
 
+    def update_secrets(self, secrets: tuple[str, ...]) -> None:
+        self._secrets = secrets
+
     def _write(self, record: Record) -> None:
         if self._failed:
             raise OSError("会话存档已停止写入")

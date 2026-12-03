@@ -178,9 +178,9 @@ class Engine:
         values["path"] = resolved
         return ToolCall(call.id, call.name, json.dumps(values, ensure_ascii=False))
 
-    def persist_local_allow(
+    def _allow_rule_target(
         self, call: ToolCall, *, mcp_server: str | None = None
-    ) -> None:
+    ) -> tuple[str, str, str]:
         if not self.checkout_local:
             raise SettingsError("当前工作树没有可用的本地权限文件")
         if (
@@ -206,6 +206,16 @@ class Engine:
             if mcp_server is not None and call.name.startswith("mcp__")
             else f"{friendly}({persistent_pattern(target)})"
         )
+
+        return rule, friendly, target
+
+    def allow_rule(self, call: ToolCall, *, mcp_server: str | None = None) -> str:
+        return self._allow_rule_target(call, mcp_server=mcp_server)[0]
+
+    def persist_local_allow(
+        self, call: ToolCall, *, mcp_server: str | None = None
+    ) -> None:
+        rule, friendly, target = self._allow_rule_target(call, mcp_server=mcp_server)
 
         def check_local_settings(settings: dict) -> None:
             try:

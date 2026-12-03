@@ -21,6 +21,7 @@ class ToolEvent:
     name: str
     args_preview: str
     result: Result | None = None
+    call_id: str = ""
 
 
 @dataclass
@@ -32,6 +33,8 @@ class ApprovalRequest:
     details: str = ""
     allow_forever: bool = True
     task_id: str = ""
+    call_id: str = ""
+    allow_rule: str = ""
 
 
 @dataclass

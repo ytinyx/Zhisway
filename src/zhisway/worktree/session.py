@@ -67,14 +67,14 @@ class Selection:
         except (OSError, ValueError, TypeError, RuntimeError) as error:
             raise WorktreeError("会话工作树记录无法读取或已损坏。") from error
 
-    async def acquire(self, manager: Manager) -> Worktree:
+    async def acquire(self, manager: Manager, *, exclusive: bool = True) -> Worktree:
         if Path(self.git_common) != manager.common:
             raise WorktreeError("会话的工作树属于不同的仓库。")
         tree = manager.find(self.name)
         if Path(self.path) != tree.path:
             raise WorktreeError("会话的工作树路径已变化。")
         return await manager.acquire(
-            self.name, exclusive=True, retain=True, expected_id=self.tree_id
+            self.name, exclusive=exclusive, retain=True, expected_id=self.tree_id
         )
 
     @classmethod

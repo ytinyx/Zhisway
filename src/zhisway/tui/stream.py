@@ -11,10 +11,11 @@ from textual.containers import VerticalScroll
 from textual.widgets import RichLog, Static
 
 from .. import __version__
+from ..application.session import archive_usage
 from ..agent import Agent, Phase
 from ..compact.compact import CompactEvent, TriggerKind
 from ..llm import ProviderError, Usage, new_provider
-from ..session import Origin, Record
+from ..session import Origin
 from ..skills.executor import ForkProfiles
 from .view import (
     error_block,
@@ -189,12 +190,8 @@ async def _consume_agent_events(
                     _refresh_streaming(app)
                 if event.usage is not None:
                     if app._runtime is not None:
-                        await app._runtime.archive(
-                            Record(
-                                "usage",
-                                usage=event.usage,
-                                usage_incomplete=app._usage_incomplete,
-                            )
+                        await archive_usage(
+                            app._runtime, event.usage, app._usage_incomplete
                         )
                     app._usage = Usage(
                         app._usage.input_tokens + event.usage.input_tokens,
