@@ -44,6 +44,7 @@ class SessionRuntime:
     )
     has_real_user: bool = field(default=False, init=False)
     archive_notice: str = field(default="", init=False)
+    file_head: str = field(default="", init=False)
     _archive_failed: bool = field(default=False, init=False)
 
     def __post_init__(self) -> None:

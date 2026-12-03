@@ -129,6 +129,31 @@ class ExtractionScheduler:
         if self._worker is not None:
             await asyncio.shield(self._worker)
 
+    async def discard_turns(self, runtime: SessionRuntime, surviving: set[str]) -> None:
+        retained = deque()
+        for job in self._pending:
+            if job.runtime.session == runtime.session:
+                job.turns = tuple(
+                    turn for turn in job.turns if turn.turn_id in surviving
+                )
+            if job.turns:
+                retained.append(job)
+        self._pending = retained
+        running, operation = self._current, self._operation
+        if (
+            running is not None
+            and operation is not None
+            and running.runtime.session == runtime.session
+        ):
+            turns = tuple(turn for turn in running.turns if turn.turn_id in surviving)
+            if len(turns) != len(running.turns):
+                if turns:
+                    self._pending.appendleft(
+                        _Job(running.runtime, running.provider, turns, running.explicit)
+                    )
+                operation.cancel()
+                await asyncio.gather(operation, return_exceptions=True)
+
     async def shutdown(self, timeout: float = 8.0) -> None:
         self._pending = deque(job for job in self._pending if job.explicit)
         if self._operation and self._current and not self._current.explicit:

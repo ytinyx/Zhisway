@@ -93,7 +93,8 @@ def test_review_records_command_origin(tmp_path, monkeypatch):
                 .read_text(encoding="utf8")
                 .splitlines()
             ]
-            assert rows[0]["origin"] == "command"
-            assert "审查" in rows[0]["content"]
+            stored = next(row for row in rows if row.get("role") == "user")
+            assert stored["origin"] == "command"
+            assert "审查" in stored["content"]
 
     asyncio.run(scenario())

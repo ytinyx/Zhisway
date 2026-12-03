@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 
 from ..compact.state import SessionContext
 from ..compact.summary_prompt import SUMMARY_BRIDGE_TEXT, SummaryMessage
 from ..llm import Message, ToolCall, ToolResult, Usage
 from ..tool import parse_arguments
+from .rewind import Checkpoint
 from .writer import OUTCOMES, Record, archive_path
 
 
@@ -30,6 +32,8 @@ class LoadedSession:
     model: str | None = None
     usage: Usage = field(default_factory=Usage)
     usage_incomplete: bool = True
+    checkpoints: tuple[Checkpoint, ...] = ()
+    committed_rewinds: set[str] = field(default_factory=set)
 
 
 def _utf8_text(value: object) -> str:
@@ -180,6 +184,35 @@ def _decode(data: dict, line: int) -> Record:
         ):
             raise ValueError("无效的用量记录")
         return Record(kind, ts=ts, usage=Usage(*values), usage_incomplete=incomplete)
+    if kind in ("checkpoint", "rewind"):
+        checkpoint = _text(data, "checkpoint")
+        if re.fullmatch(r"[0-9a-f]{12}", checkpoint) is None:
+            raise ValueError("无效的检查点标识")
+        if kind == "checkpoint":
+            head = _text(data, "file_head")
+            if head and re.fullmatch(r"[0-9a-f]{32}", head) is None:
+                raise ValueError("无效的文件链位置")
+            return Record(
+                kind,
+                ts=ts,
+                checkpoint_id=checkpoint,
+                file_head=head,
+                label=_text(data, "label"),
+            )
+        mode = data.get("mode")
+        transaction = _text(data, "transaction")
+        if (
+            mode not in ("files", "conversation", "both")
+            or re.fullmatch(r"[0-9a-f]{32}", transaction) is None
+        ):
+            raise ValueError("无效的回退记录")
+        return Record(
+            kind,
+            ts=ts,
+            checkpoint_id=checkpoint,
+            rewind_mode=mode,
+            transaction_id=transaction,
+        )
     if kind not in ("compact", "resume_boundary") or "messages" not in data:
         raise ValueError
     messages = []
@@ -244,6 +277,60 @@ def _effective(records: list[tuple[int, Record]]) -> list[tuple[int, Record]]:
     return kept
 
 
+def _rewind_records(
+    records: list[tuple[int, Record]],
+    loaded: LoadedSession,
+) -> tuple[list[tuple[int, Record]], int | None, bool]:
+    selected: list[tuple[int, Record]] = []
+    known: dict[str, tuple[int, Record]] = {}
+    available: dict[str, int] = {}
+    activity, rewound = None, False
+    for line, record in records:
+        if record.kind == "checkpoint":
+            if record.checkpoint_id not in known:
+                known[record.checkpoint_id] = (line, record)
+                available[record.checkpoint_id] = line
+                selected.append((line, record))
+        elif record.kind == "rewind":
+            if (
+                record.checkpoint_id not in known
+                or record.transaction_id in loaded.committed_rewinds
+            ):
+                continue
+            if record.rewind_mode in ("conversation", "both"):
+                boundary = available.get(record.checkpoint_id)
+                if boundary is None:
+                    continue
+                selected = [
+                    item
+                    for item in selected
+                    if item[0] <= boundary or item[1].kind == "memory_processed"
+                ]
+                available = {
+                    key: index for key, index in available.items() if index <= boundary
+                }
+                rewound = True
+            loaded.committed_rewinds.add(record.transaction_id)
+            activity = record.ts
+        else:
+            selected.append((line, record))
+    effective = _effective(selected)
+    retained = {
+        record.checkpoint_id for _, record in effective if record.kind == "checkpoint"
+    }
+    loaded.checkpoints = tuple(
+        Checkpoint(
+            identifier,
+            record.label,
+            record.ts,
+            record.file_head,
+            identifier in retained,
+        )
+        for identifier, (_, record) in list(known.items())[-100:]
+    )
+    return effective, activity, rewound
+
+
 def load_session(session: SessionContext) -> LoadedSession:
     """Read a stable candidate under its writer lock, or an advisory listing without it."""
     loaded = LoadedSession()
@@ -267,7 +354,8 @@ def load_session(session: SessionContext) -> LoadedSession:
     pending_line = None
     pending_turn = None
     broken = False
-    records = _effective(records)
+    original = records
+    records, activity, rewound = _rewind_records(records, loaded)
     history_start = next(
         (i for i, r in reversed(records) if r.kind in ("compact", "resume_boundary")), 0
     )
@@ -334,4 +422,26 @@ def load_session(session: SessionContext) -> LoadedSession:
         loaded.discard_range = (pending_line, last_line)
     loaded.successful_turns = list(successes.values())
     loaded.processed_turn_ids.intersection_update(successes)
+    if rewound and loaded.title is None:
+        first = next(
+            (
+                record
+                for _, record in original
+                if record.origin == "user"
+                and record.message is not None
+                and record.message.role == "user"
+                and record.message.content.strip()
+            ),
+            None,
+        )
+        if first is None:
+            loaded.title = f"会话 {session.session_id}"
+        else:
+            title = " ".join(first.message.content.split())
+            loaded.title = title if len(title) <= 50 else title[:49] + "…"
+            loaded.model = first.model
+        if not loaded.messages:
+            loaded.usage_incomplete = False
+    if activity is not None:
+        loaded.last_activity = max(loaded.last_activity or 0, activity)
     return loaded

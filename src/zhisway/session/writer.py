@@ -25,6 +25,8 @@ RecordKind = Literal[
     "resume_boundary",
     "memory_processed",
     "usage",
+    "checkpoint",
+    "rewind",
 ]
 Origin = Literal["user", "command"]
 Outcome = Literal["success", "cancelled", "truncated", "empty", "limit", "error"]
@@ -45,6 +47,11 @@ class Record:
     ts: int = field(default_factory=lambda: int(time()))
     usage: Usage | None = None
     usage_incomplete: bool = False
+    checkpoint_id: str = ""
+    file_head: str = ""
+    label: str = ""
+    rewind_mode: str = ""
+    transaction_id: str = ""
 
 
 def _mask_arguments(raw: str, secrets: tuple[str, ...]) -> str:
@@ -134,6 +141,18 @@ def _encode(record: Record, secrets: tuple[str, ...]) -> bytes:
             input_tokens=record.usage.input_tokens,
             output_tokens=record.usage.output_tokens,
             incomplete=record.usage_incomplete,
+        )
+    elif record.kind == "checkpoint":
+        data.update(
+            checkpoint=record.checkpoint_id,
+            file_head=record.file_head,
+            label=mask_credentials(record.label, secrets),
+        )
+    elif record.kind == "rewind":
+        data.update(
+            checkpoint=record.checkpoint_id,
+            mode=record.rewind_mode,
+            transaction=record.transaction_id,
         )
     return (json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
         "utf-8"

@@ -35,6 +35,7 @@ from ..prompt.environment import gather_environment
 from ..prompt.reminder import deferred_tool_reminder, plan_reminder
 from ..session import Origin, Record
 from ..session import Outcome as TurnOutcome
+from ..session.rewind import checkpoint_record
 from ..tool import Registry, Result, parse_arguments
 from ..tool.registry import execute_tool
 from .event import ApprovalRequest, Event, Phase, ToolEvent
@@ -106,6 +107,8 @@ class Agent:
     ) -> AsyncGenerator[Event, None]:
         runtime = self._runtime
         turn = Turn(conv, runtime, self._provider, question, origin)
+        if runtime is not None and runtime.writer is not None:
+            await runtime.archive(checkpoint_record(question, runtime.file_head))
         staged = turn.staged
         await turn.append(Message("user", question))
         initial_anchor = (

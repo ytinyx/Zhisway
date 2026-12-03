@@ -97,7 +97,9 @@ def test_only_real_normally_stopped_turns_count_and_archive_incrementally(
                     origin=origin,
                 )
                 assert events[-1].done
-                added = rows(runtime)[before:]
+                checkpoint, *added = rows(runtime)[before:]
+                assert checkpoint["type"] == "checkpoint"
+                assert len(checkpoint["checkpoint"]) == 12
                 assert [r["role"] for r in added] == ["user", "assistant"]
                 assert added[0]["origin"] == origin and added[1]["outcome"] == expected
             cancel = asyncio.Event()
