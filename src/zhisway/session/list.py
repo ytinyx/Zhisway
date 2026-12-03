@@ -5,6 +5,7 @@ from pathlib import Path
 
 from ..compact.state import SESSION_ID, SessionContext, session_path
 from .load import load_session
+from .presentation import SessionPresentation
 from .writer import archive_path
 
 logger = logging.getLogger(__name__)
@@ -17,6 +18,7 @@ class SessionInfo:
     model: str | None
     modified_at: float
     size_bytes: int
+    archived: bool = False
 
 
 def candidates(work_dir: Path) -> Iterator[SessionContext]:
@@ -36,25 +38,38 @@ def candidates(work_dir: Path) -> Iterator[SessionContext]:
             logger.debug("跳过会话 %s (%s)", entry.name, type(error).__name__)
 
 
-def list_sessions(work_dir: Path) -> list[SessionInfo]:
+def session_info(
+    session: SessionContext, presentation: SessionPresentation
+) -> SessionInfo | None:
+    loaded = load_session(session)
+    if loaded.title is None:
+        return None
+    stat = archive_path(session).stat()
+    return SessionInfo(
+        session.session_id,
+        presentation.title or loaded.title,
+        loaded.model,
+        stat.st_mtime,
+        stat.st_size,
+        presentation.archived,
+    )
+
+
+def list_sessions(work_dir: Path, *, archived: bool | None = None) -> list[SessionInfo]:
     result = []
     for session in candidates(work_dir):
         try:
             if (session.session_dir / "team-member").exists():
                 continue
-            loaded = load_session(session)
-            if loaded.title is None:
-                continue
-            stat = archive_path(session).stat()
-            result.append(
-                SessionInfo(
-                    session.session_id,
-                    loaded.title,
-                    loaded.model,
-                    stat.st_mtime,
-                    stat.st_size,
-                )
+            presentation = (
+                SessionPresentation()
+                if archived is None
+                else SessionPresentation.load(session)
             )
+            if archived is not None and presentation.archived != archived:
+                continue
+            if info := session_info(session, presentation):
+                result.append(info)
         except (OSError, RuntimeError) as error:
             logger.debug("跳过会话 %s (%s)", session.session_id, type(error).__name__)
     return sorted(

@@ -169,7 +169,7 @@ def _encode(record: Record, secrets: tuple[str, ...]) -> bytes:
     )
 
 
-def _managed_file(session: SessionContext, *parts: str) -> Path:
+def managed_file(session: SessionContext, *parts: str) -> Path:
     path = session_path(session.work_dir, *parts)
     try:
         info = path.stat()
@@ -181,7 +181,7 @@ def _managed_file(session: SessionContext, *parts: str) -> Path:
 
 
 def archive_path(session: SessionContext) -> Path:
-    return _managed_file(session, session.session_id, "conversation.jsonl")
+    return managed_file(session, session.session_id, "conversation.jsonl")
 
 
 def workspace_lock_path(work_dir: Path, checkout: str, name: str) -> Path:
@@ -226,7 +226,7 @@ def lock_session(session: SessionContext) -> FileLock | None:
 
 
 def session_lock(session: SessionContext) -> FileLock | None:
-    path = _managed_file(session, ".locks", session.session_id + ".lock")
+    path = managed_file(session, ".locks", session.session_id + ".lock")
     path.parent.mkdir(parents=True, exist_ok=True)
     return try_file_lock(path)
 

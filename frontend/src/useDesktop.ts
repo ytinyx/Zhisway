@@ -1,5 +1,5 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { applyEvent, newestSnapshot, type Active, type Decision, type Delivery, type Run, type SendRequest,
+import { applyEvent, newestSnapshot, type Active, type ChangeSession, type Decision, type Delivery, type Run, type SendRequest,
   type SessionDetail, type SessionRow, type Workspace } from './protocol'
 
 const bridge = window.zhisway
@@ -28,6 +28,7 @@ export function useDesktop() {
   const keyFor = new Map<string, string>()
   const requestFor = new Map<string, SendRequest>()
   const emptySessions = new Map<string, string>()
+  const rowRequests = new Map<string, number>()
   let subscription = ''
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined
   let removeListener: (() => void) | undefined
@@ -49,8 +50,37 @@ export function useDesktop() {
     && (active.value.workspace_id !== wid.value || active.value.session_id !== sid.value))
 
   async function readRows(id: string) {
+    const request = (rowRequests.get(id) ?? 0) + 1
+    rowRequests.set(id, request)
     const response = await bridge.listSessions(id)
-    if (response.ok) rows.value[id] = response.value
+    if (response.ok && rowRequests.get(id) === request) rows.value[id] = response.value
+  }
+
+  const changeSession: ChangeSession = async (id, sessionId, change) => {
+    const response = 'remove' in change ? await bridge.deleteSession(id, sessionId)
+      : 'title' in change ? await bridge.renameSession(id, sessionId, change.title)
+      : await bridge.setSessionArchived(id, sessionId, change.archived)
+    if (!response.ok) return response
+
+    const sessions = (rows.value[id] ?? []).filter(row => row.session_id !== sessionId)
+    const result = response.value
+    const selected = wid.value === id && sid.value === sessionId
+    if ('removed' in result || result.archived) {
+      rows.value[id] = sessions
+      if ('removed' in result) {
+        const key = id + '/' + sessionId
+        delete drafts.value[key]
+        keyFor.delete(key)
+        requestFor.delete(key)
+      }
+      if (selected) void openSession(id)
+    } else {
+      rows.value[id] = [...sessions, result].sort((left, right) => right.modified_at - left.modified_at)
+      if (selected && detail.value) detail.value = { ...detail.value, title: result.title }
+    }
+    // Keep the acknowledged change visible if the follow-up list refresh fails.
+    void readRows(id).catch(() => {})
+    return response
   }
 
   async function refreshRuntime() {
@@ -330,6 +360,6 @@ export function useDesktop() {
   return {
     workspaces, rows, wid, sid, detail, run, activity, submittingApproval, active, ready, connecting, reconnecting, error,
     submitBusy, archiveUnsaved, workspace, draft, model, viewKey, runningHere, runningElsewhere,
-    bootstrap, pick, reload, send, openSession, approve, stop, retryDraft,
+    bootstrap, pick, reload, send, openSession, changeSession, approve, stop, retryDraft,
   }
 }

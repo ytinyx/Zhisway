@@ -12,6 +12,7 @@ export interface Workspace {
 export interface SessionRow {
   session_id: string
   title: string
+  archived: boolean
   model: string | null
   modified_at: number
   size_bytes: number
@@ -105,6 +106,7 @@ export interface Run {
 export interface SessionDetail {
   id: string
   title: string | null
+  archived: boolean
   model: string | null
   operation_path: string
   saved: boolean
@@ -116,6 +118,10 @@ export interface SessionDetail {
 export type Active = { workspace_id: string; session_id: string; run_id: string; pending: boolean }
 
 type Response<T> = Promise<{ ok: true; value: T } | { ok: false; code?: string; message: string }>
+export type SessionChange = { title: string } | { archived: boolean } | { remove: true }
+export type ChangeSession = (
+  workspace: string, session: string, change: SessionChange,
+) => Response<SessionRow | { removed: boolean }>
 export type Decision = 'allow' | 'deny' | 'always'
 
 export interface SendRequest {
@@ -141,7 +147,10 @@ interface Bridge {
   pickWorkspace(): Response<Workspace | null>
   reloadWorkspace(wid: string): Response<Workspace>
   openWorkspaceFolder(wid: string): Response<null>
-  listSessions(wid: string): Response<SessionRow[]>
+  listSessions(wid: string, archived?: boolean): Response<SessionRow[]>
+  renameSession(wid: string, sid: string, title: string): Response<SessionRow>
+  setSessionArchived(wid: string, sid: string, archived: boolean): Response<SessionRow>
+  deleteSession(wid: string, sid: string): Response<{ removed: boolean }>
   createSession(wid: string, key: string): Response<{ id: string }>
   getSession(wid: string, sid: string): Response<SessionDetail>
   startRun(wid: string, sid: string, body: SendRequest): Response<{ run_id: string }>

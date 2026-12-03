@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, type CSSProperties } from 'vue'
 import Icon from './Icon.vue'
-import type { Active, SessionRow } from './protocol'
+import SessionManagementDialog from './SessionManagementDialog.vue'
+import type { Active, ChangeSession, SessionRow } from './protocol'
 import type { PresentedWorkspace } from './workspacePresentation'
 
 const props = defineProps<{
@@ -12,6 +13,7 @@ const props = defineProps<{
   expandedWorkspace: string
   active: Active | null
   ready: boolean
+  changeSession: ChangeSession
 }>()
 const emit = defineEmits<{
   pick: []
@@ -27,6 +29,11 @@ type SidebarOverlay = {
   anchor: HTMLElement
   session?: SessionRow
 }
+type SessionDialog = {
+  mode: 'rename' | 'delete' | 'archived'
+  workspace: PresentedWorkspace
+  session?: SessionRow
+}
 const query = ref('')
 const search = computed(() => query.value.trim().toLowerCase())
 const listedWorkspaces = computed(() => search.value
@@ -36,12 +43,17 @@ const overlay = shallowRef<SidebarOverlay | null>(null)
 const flyout = ref<HTMLDivElement>()
 const position = ref<CSSProperties>({ left: '0px', top: '0px', visibility: 'hidden' })
 const editing = shallowRef<PresentedWorkspace | null>(null)
+const sessionDialog = shallowRef<SessionDialog | null>(null)
+const searchField = ref<HTMLInputElement>()
 const editor = ref<HTMLDialogElement>()
 const field = ref<HTMLInputElement>()
 const draftName = ref('')
 const error = ref('')
+const notice = ref('')
+const archiving = ref(false)
 let previewTimer: ReturnType<typeof setTimeout> | undefined
 let editTrigger: HTMLElement | undefined
+let dialogTrigger: HTMLElement | undefined
 
 function visibleSessions(id: string) {
   const sessions = props.rows[id] ?? []
@@ -87,11 +99,14 @@ async function openOverlay(next: SidebarOverlay) {
   const sidebar = next.anchor.closest('.workspace-sidebar')?.getBoundingClientRect()
   const box = flyout.value.getBoundingClientRect()
   const menu = next.kind === 'menu'
+  const sessionMenu = menu && !!next.session
   const beside = (sidebar?.right ?? anchor.right) + 12
-  const fitsBeside = beside + box.width <= innerWidth - 10
+  const fitsBeside = !sessionMenu && beside + box.width <= innerWidth - 10
   const x = fitsBeside ? beside : anchor.right - box.width
   const rowTop = next.anchor.closest('.workspace-row')?.getBoundingClientRect().top ?? anchor.top
-  const y = fitsBeside ? rowTop : anchor.bottom + 7
+  const below = anchor.bottom + (sessionMenu ? 3 : 7)
+  const y = sessionMenu && below + box.height > innerHeight - 8
+    ? anchor.top - box.height - 3 : fitsBeside ? rowTop : below
   position.value = {
     left: Math.max(8, Math.min(x, innerWidth - box.width - 8)) + 'px',
     top: Math.max(8, Math.min(y, innerHeight - box.height - 8)) + 'px',
@@ -99,12 +114,12 @@ async function openOverlay(next: SidebarOverlay) {
   }
   if (menu) {
     await nextTick()
-    if (overlay.value === next) flyout.value?.querySelector('button')?.focus()
+    if (overlay.value === next) flyout.value?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus()
   }
 }
 
 function preview(event: PointerEvent | FocusEvent, workspace: PresentedWorkspace, session?: SessionRow) {
-  if (editing.value || overlay.value?.kind === 'menu') return
+  if (editing.value || sessionDialog.value || overlay.value?.kind === 'menu') return
   const anchor = event.currentTarget as HTMLElement
   if (event instanceof PointerEvent && event.pointerType === 'touch') return
   if (event instanceof FocusEvent && !anchor.matches(':focus-visible')) return
@@ -126,15 +141,16 @@ function describedBy(workspace: PresentedWorkspace, session?: SessionRow) {
     ? 'sidebar-row-preview' : undefined
 }
 
-function toggleMenu(event: MouseEvent, workspace: PresentedWorkspace) {
+function toggleMenu(event: MouseEvent, workspace: PresentedWorkspace, session?: SessionRow) {
   const anchor = event.currentTarget as HTMLElement
-  if (overlay.value?.kind === 'menu' && overlay.value.workspace.id === workspace.id) {
+  if (overlay.value?.kind === 'menu' && overlay.value.anchor === anchor) {
     dismiss(true)
     return
   }
   dismiss()
   error.value = ''
-  void openOverlay({ kind: 'menu', workspace, anchor })
+  notice.value = ''
+  void openOverlay({ kind: 'menu', workspace, anchor, session })
 }
 
 function closeWhenOutside(event: PointerEvent) {
@@ -151,7 +167,7 @@ function navigateMenu(event: KeyboardEvent) {
     return
   }
   if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return
-  const entries = Array.from(flyout.value?.querySelectorAll<HTMLButtonElement>('button') ?? [])
+  const entries = Array.from(flyout.value?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? [])
   if (!entries.length) return
   const current = entries.findIndex(node => node === document.activeElement)
   const next = event.key === 'Home' ? 0 : event.key === 'End' ? entries.length - 1
@@ -168,6 +184,48 @@ function select(workspace: string, session?: string) {
 function toggleWorkspace(id: string) {
   dismiss()
   emit('expand', props.expandedWorkspace === id ? '' : id)
+}
+
+function sessionRunning(workspace: PresentedWorkspace, session: SessionRow) {
+  return props.active?.workspace_id === workspace.id && props.active.session_id === session.session_id
+}
+
+async function restoreActionFocus(workspace: string, anchor?: HTMLElement) {
+  await nextTick()
+  const fallback = document.getElementById('workspace-sessions-' + workspace)
+    ?.closest('section')?.querySelector<HTMLButtonElement>('.project')
+  const target = anchor?.isConnected && anchor.offsetParent ? anchor : fallback ?? searchField.value
+  target?.focus()
+}
+
+function showSessionDialog(mode: SessionDialog['mode'], workspace: PresentedWorkspace, session?: SessionRow) {
+  dialogTrigger = overlay.value?.anchor
+  dismiss()
+  sessionDialog.value = { mode, workspace, session }
+}
+
+function closeSessionDialog() {
+  const workspace = sessionDialog.value?.workspace.id
+  sessionDialog.value = null
+  if (workspace) void restoreActionFocus(workspace, dialogTrigger)
+  dialogTrigger = undefined
+}
+
+async function archiveSession(workspace: PresentedWorkspace, session: SessionRow) {
+  if (archiving.value || sessionRunning(workspace, session)) return
+  const anchor = overlay.value?.anchor
+  dismiss()
+  archiving.value = true
+  try {
+    const response = await props.changeSession(workspace.id, session.session_id, { archived: true })
+    if (response.ok) notice.value = '会话已归档，可在工作区菜单恢复。'
+    else error.value = response.message
+  } catch {
+    error.value = '暂时无法归档会话，请重试。'
+  } finally {
+    archiving.value = false
+    if (document.activeElement === document.body) void restoreActionFocus(workspace.id, anchor)
+  }
 }
 
 function pin(workspace: PresentedWorkspace) {
@@ -223,12 +281,13 @@ onBeforeUnmount(() => {
 <template>
   <div class="workspace-sidebar-content" @scroll.passive="dismiss()">
     <header><span>工作区</span><button class="icon-button" type="button" aria-label="打开工作区" title="打开工作区" :disabled="!ready" @click="emit('pick')"><Icon name="plus" /></button></header>
-    <div class="search"><Icon name="search" /><input v-model="query" type="search" placeholder="搜索会话" aria-label="搜索会话" @input="dismiss()"></div>
+    <div class="search"><Icon name="search" /><input ref="searchField" v-model="query" type="search" placeholder="搜索会话" aria-label="搜索会话" @input="dismiss()"></div>
     <p v-if="error" class="sidebar-error" role="alert">{{ error }}</p>
+    <p v-if="notice" class="workspace-search-label" role="status">{{ notice }}</p>
     <p v-if="search && !listedWorkspaces.length" class="workspace-search-label" role="status">未找到匹配会话</p>
     <section v-for="item in listedWorkspaces" :key="item.id">
       <div v-if="!search" class="workspace-row"
-           :class="{ selected: !!selectedSession && item.id === selectedWorkspace, 'menu-open': overlay?.kind === 'menu' && overlay.workspace.id === item.id }">
+           :class="{ selected: !!selectedSession && item.id === selectedWorkspace, 'menu-open': overlay?.kind === 'menu' && !overlay.session && overlay.workspace.id === item.id }">
         <button type="button" class="project" :aria-current="selectedSession && item.id === selectedWorkspace ? 'true' : undefined"
                 :aria-expanded="expandedWorkspace === item.id" :aria-controls="'workspace-sessions-' + item.id"
                 :aria-describedby="describedBy(item)" @click="toggleWorkspace(item.id)"
@@ -239,14 +298,15 @@ onBeforeUnmount(() => {
         </button>
         <div class="workspace-actions">
           <button type="button" class="icon-button workspace-more" :aria-label="'工作区操作：' + item.label"
-                  aria-haspopup="menu" :aria-expanded="overlay?.kind === 'menu' && overlay.workspace.id === item.id"
+                  aria-haspopup="menu" :aria-expanded="overlay?.kind === 'menu' && !overlay.session && overlay.workspace.id === item.id"
                   @click="toggleMenu($event, item)"><Icon name="more" /></button>
           <button type="button" class="icon-button" :aria-label="'在' + item.label + '新建会话'" title="新建会话" @click="select(item.id)"><Icon name="compose" /></button>
         </div>
       </div>
       <p v-else class="workspace-search-label" :title="item.path">{{ item.label }}</p>
       <ul v-show="search || expandedWorkspace === item.id" :id="'workspace-sessions-' + item.id">
-        <li v-for="row in visibleSessions(item.id)" :key="row.session_id">
+        <li v-for="row in visibleSessions(item.id)" :key="row.session_id" class="session-entry"
+            :class="{ 'menu-open': overlay?.kind === 'menu' && overlay.workspace.id === item.id && overlay.session?.session_id === row.session_id }">
           <button type="button" class="session-row" :class="{ selected: item.id === selectedWorkspace && row.session_id === selectedSession }"
                   :aria-describedby="describedBy(item, row)" @click="select(item.id, row.session_id)"
                   @pointerenter="preview($event, item, row)" @pointerleave="clearPreview" @focus="preview($event, item, row)" @blur="clearPreview"
@@ -254,6 +314,10 @@ onBeforeUnmount(() => {
             <span>{{ row.title }}</span>
             <small v-if="active?.workspace_id === item.id && active.session_id === row.session_id"><i class="amber-dot" />{{ active.pending ? '待审批' : '运行中' }}</small>
           </button>
+          <button type="button" class="icon-button session-more" :aria-label="'会话操作：' + row.title"
+                  aria-haspopup="menu" :disabled="archiving"
+                  :aria-expanded="overlay?.kind === 'menu' && overlay.workspace.id === item.id && overlay.session?.session_id === row.session_id"
+                  @click="toggleMenu($event, item, row)"><Icon name="more" /></button>
         </li>
         <li v-if="showActivePlaceholder(item.id)">
           <button type="button" class="session-row" @click="select(item.id, active?.session_id)"><span>新会话</span><small><i class="amber-dot" />{{ active?.pending ? '待审批' : '运行中' }}</small></button>
@@ -262,7 +326,7 @@ onBeforeUnmount(() => {
     </section>
   </div>
 
-  <div v-if="overlay" ref="flyout" class="sidebar-flyout" :class="overlay.kind" :style="position"
+  <div v-if="overlay" ref="flyout" class="sidebar-flyout" :class="[overlay.kind, { 'session-menu': overlay.kind === 'menu' && overlay.session }]" :style="position"
        :id="overlay.kind === 'preview' ? 'sidebar-row-preview' : undefined" :data-sidebar-overlay="overlay.kind"
        :role="overlay.kind === 'preview' ? 'tooltip' : 'menu'" @keydown="overlay.kind === 'menu' && navigateMenu($event)">
     <template v-if="overlay.kind === 'preview'">
@@ -282,14 +346,24 @@ onBeforeUnmount(() => {
         <div class="sidebar-preview-path"><Icon name="folder-open" /><span>{{ overlay.workspace.path }}</span></div>
       </template>
     </template>
+    <template v-else-if="overlay.session">
+      <button type="button" role="menuitem" tabindex="-1" @click="showSessionDialog('rename', overlay.workspace, overlay.session)"><Icon name="edit" />重命名</button>
+      <button type="button" role="menuitem" tabindex="-1" :disabled="sessionRunning(overlay.workspace, overlay.session)"
+              @click="archiveSession(overlay.workspace, overlay.session)"><Icon name="archive" />归档</button>
+      <button type="button" role="menuitem" tabindex="-1" class="session-menu-delete" :disabled="sessionRunning(overlay.workspace, overlay.session)"
+              @click="showSessionDialog('delete', overlay.workspace, overlay.session)"><Icon name="trash" />删除</button>
+    </template>
     <template v-else>
       <button type="button" role="menuitem" tabindex="-1" @click="select(overlay.workspace.id)"><Icon name="compose" />新建会话</button>
       <button type="button" role="menuitem" tabindex="-1" @click="pin(overlay.workspace)"><Icon name="pin" />{{ overlay.workspace.pinned ? '取消置顶' : '置顶工作区' }}</button>
       <button type="button" role="menuitem" tabindex="-1" @click="edit(overlay.workspace)"><Icon name="edit" />编辑工作区</button>
+      <button type="button" role="menuitem" tabindex="-1" @click="showSessionDialog('archived', overlay.workspace)"><Icon name="archive" />已归档会话</button>
       <div class="sidebar-menu-separator" role="separator" />
       <button type="button" role="menuitem" tabindex="-1" @click="openFolder(overlay.workspace)"><Icon name="folder-open" />在资源管理器中打开</button>
     </template>
   </div>
+
+  <SessionManagementDialog v-if="sessionDialog" v-bind="sessionDialog" :change-session="changeSession" @close="closeSessionDialog" />
 
   <dialog v-if="editing" ref="editor" class="workspace-editor" aria-labelledby="workspace-editor-title"
           @cancel.prevent="finishEdit" @keydown.esc.stop>

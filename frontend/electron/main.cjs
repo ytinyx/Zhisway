@@ -128,10 +128,22 @@ function handlers() {
     const failure = await shell.openPath(directory)
     return failure ? { ok: false, message: '无法打开工作区文件夹。' } : { ok: true, value: null }
   })
-  handle('listSessions', wid => backend.request(ws(wid) + '/sessions'))
+  handle('listSessions', (wid, archived = false) => {
+    if (typeof archived !== 'boolean') throw Error('Invalid archive filter')
+    return backend.request(ws(wid) + '/sessions' + (archived ? '?archived=true' : ''))
+  })
   handle('createSession', (wid, requestId) =>
     backend.request(ws(wid) + '/sessions', { request_id: identifier(requestId) }))
   handle('getSession', (wid, sid) => backend.request(session(wid, sid)))
+  handle('renameSession', (wid, sid, title) => {
+    if (typeof title !== 'string') throw Error('Invalid title')
+    return backend.request(session(wid, sid), { title }, 'PATCH')
+  })
+  handle('setSessionArchived', (wid, sid, archived) => {
+    if (typeof archived !== 'boolean') throw Error('Invalid archive state')
+    return backend.request(session(wid, sid), { archived }, 'PATCH')
+  })
+  handle('deleteSession', (wid, sid) => backend.request(session(wid, sid), undefined, 'DELETE'))
   handle('startRun', (wid, sid, data) => {
     if (typeof data?.text !== 'string' || !Number.isInteger(data.model_id)) throw Error('Invalid input')
     return backend.request(session(wid, sid) + '/runs', {

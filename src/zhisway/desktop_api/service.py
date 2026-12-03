@@ -2,7 +2,7 @@ import asyncio
 import json
 from collections import deque
 from contextlib import aclosing
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -20,6 +20,9 @@ from ..compact.state import SessionContext
 from ..llm import Message, ProviderError, mask_credentials
 from ..permission import Mode, Outcome
 from ..session import list_sessions, load_session
+from ..session.list import session_info
+from ..session.manage import SessionBusy, cleanup_deleted, remove_session
+from ..session.presentation import SessionPresentation, presentation_lock
 from ..worktree.models import WorktreeError
 from ..worktree.session import Selection
 from .run_changes import ObservedWrite
@@ -58,6 +61,7 @@ class DesktopService:
         self.runs: dict[str, Run] = {}
         self.current: tuple[tuple[str, str], SharedSession] | None = None
         self.active: Run | None = None
+        self.deleting: set[tuple[str, str]] = set()
         self.closing = False
         self.redactions: dict[str, set[str]] = {}
 
@@ -111,6 +115,7 @@ class DesktopService:
                 else "无法打开所选目录。"
             )
             raise RequestError(400, "path", message) from None
+        await asyncio.to_thread(cleanup_deleted, workspace.root)
         workspace_id = self.paths.setdefault(workspace.root, uuid4().hex)
         self.workspaces[workspace_id] = workspace
         self.redactions.setdefault(workspace_id, set()).update(
@@ -118,14 +123,17 @@ class DesktopService:
         )
         return self.workspace_info(workspace_id)
 
-    async def sessions(self, wid: str) -> list[dict]:
+    async def sessions(self, wid: str, *, archived: bool = False) -> list[dict]:
         workspace = self.workspace(wid)
         items = [
             asdict(item)
-            for item in await asyncio.to_thread(list_sessions, workspace.root)
+            for item in await asyncio.to_thread(
+                list_sessions, workspace.root, archived=archived
+            )
         ]
         if (
-            self.current
+            not archived
+            and self.current
             and self.current[0][0] == wid
             and not self.current[1].runtime.saved
         ):
@@ -142,6 +150,7 @@ class DesktopService:
                         "modified_at": 0,
                         "size_bytes": 0,
                         "saved": False,
+                        "archived": False,
                     },
                 )
         return public(items, self.secrets(wid))
@@ -157,6 +166,8 @@ class DesktopService:
 
     def context(self, wid: str, sid: str) -> SessionContext:
         workspace = self.workspace(wid)
+        if (wid, sid) in self.deleting:
+            raise RequestError(409, "busy", "正在删除该会话。")
         if (draft := self.drafts.get((wid, sid))) is not None:
             return draft[0]
         try:
@@ -185,6 +196,12 @@ class DesktopService:
             if (wid, sid) not in self.drafts:
                 raise RequestError(404, "session", "会话存档不存在。") from None
             loaded = None
+        try:
+            presentation = SessionPresentation.load(context)
+        except (OSError, RuntimeError):
+            raise RequestError(
+                409, "session_state", "无法读取会话标题和归档状态。"
+            ) from None
         secrets = self.secrets(wid)
         run = self.latest(wid, sid)
         activity_run_id = run.id if run else None
@@ -200,7 +217,8 @@ class DesktopService:
         return public(
             {
                 "id": sid,
-                "title": loaded.title if loaded else None,
+                "title": presentation.title or (loaded.title if loaded else None),
+                "archived": presentation.archived,
                 "model": loaded.model if loaded else None,
                 "operation_path": directory,
                 "saved": current.runtime.saved if current else bool(loaded),
@@ -219,6 +237,107 @@ class DesktopService:
             },
             secrets,
         )
+
+    def check_session_idle(self, wid: str, sid: str) -> None:
+        run = self.active
+        if run and (run.workspace_id, run.session_id) == (wid, sid):
+            raise RequestError(409, "busy", "请等待该会话的回合结束。")
+        if self.current and self.current[0] == (wid, sid) and self.runtime()["unsaved"]:
+            raise RequestError(409, "unsaved", "该会话有未保存内容。")
+
+    def update_session(
+        self,
+        wid: str,
+        sid: str,
+        *,
+        title: str | None = None,
+        archived: bool | None = None,
+    ) -> dict:
+        context = self.context(wid, sid)
+        if archived is not None:
+            self.check_session_idle(wid, sid)
+        secrets = self.secrets(wid)
+        try:
+            lock = presentation_lock(context)
+            if lock is None:
+                raise SessionBusy
+            try:
+                details = SessionPresentation.load(context)
+                row = session_info(context, details)
+                if row is None:
+                    raise FileNotFoundError
+                updated = (
+                    replace(
+                        details, title=mask_credentials(title, secrets)[:120].rstrip()
+                    )
+                    if title is not None
+                    else replace(details, archived=archived)
+                )
+                if updated != details:
+                    updated.save(context)
+            finally:
+                lock.close()
+        except FileNotFoundError:
+            raise RequestError(404, "session", "会话存档不存在。") from None
+        except SessionBusy:
+            raise RequestError(409, "busy", "该会话正在进行其他操作。") from None
+        except (OSError, RuntimeError):
+            raise RequestError(409, "session_state", "会话更新失败。") from None
+        return public(
+            asdict(
+                replace(
+                    row, title=updated.title or row.title, archived=updated.archived
+                )
+            ),
+            secrets,
+        )
+
+    async def delete_session(self, wid: str, sid: str) -> dict:
+        context = self.context(wid, sid)
+        self.check_session_idle(wid, sid)
+        key = wid, sid
+        is_current = self.current is not None and self.current[0] == key
+        # Activation may still be releasing the previous current session.
+        if is_current and self.active is not None:
+            raise RequestError(409, "busy", "请等待当前回合结束。")
+        is_draft = key in self.drafts
+        self.deleting.add(key)
+        lock = None
+        try:
+            on_disk = context.session_dir.exists()
+            if on_disk:
+                lock = presentation_lock(context)
+                if lock is None:
+                    raise SessionBusy("该会话正在进行其他操作。")
+            elif not is_draft:
+                raise FileNotFoundError
+            if is_current and self.current is not None:
+                _, current = self.current
+                self.current = None
+                await current.close()
+            if on_disk:
+                await asyncio.to_thread(remove_session, context, allow_empty=is_draft)
+            self.drafts.pop(key, None)
+            for create_key, identifier in tuple(self.creates.items()):
+                if create_key[0] == wid and identifier == sid:
+                    del self.creates[create_key]
+            for request_key in tuple(self.requests):
+                if request_key[:2] == key:
+                    del self.requests[request_key]
+            for rid, run in tuple(self.runs.items()):
+                if (run.workspace_id, run.session_id) == key:
+                    del self.runs[rid]
+            return {"removed": True}
+        except (FileNotFoundError, ValueError):
+            raise RequestError(404, "session", "会话不存在。") from None
+        except SessionBusy as error:
+            raise RequestError(409, "busy", str(error)) from None
+        except (OSError, RuntimeError):
+            raise RequestError(409, "session_state", "无法删除会话。") from None
+        finally:
+            if lock is not None:
+                lock.close()
+            self.deleting.remove(key)
 
     def runtime(self) -> dict:
         run = self.active
@@ -260,7 +379,7 @@ class DesktopService:
         workspace = self.workspace(wid)
         if not 0 <= request.model_id < len(workspace.providers):
             raise RequestError(400, "model", "请先选择可用模型。")
-        if self.active or self.closing:
+        if self.active or self.closing or self.deleting:
             raise RequestError(409, "busy", "已有回合正在运行。")
         if (
             self.current
@@ -273,6 +392,8 @@ class DesktopService:
             )
 
         detail = self.session(wid, sid)
+        if detail["archived"]:
+            raise RequestError(409, "archived", "请先恢复已归档的会话。")
         secrets = self.secrets(wid)
         run = Run(
             wid,

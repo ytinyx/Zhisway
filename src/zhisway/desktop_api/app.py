@@ -7,8 +7,16 @@ from typing import Annotated, Literal
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictStr,
+    field_validator,
+)
 
+from ..session.presentation import validate_title
 from .service import DesktopService, RequestError
 
 
@@ -36,6 +44,21 @@ class StartRequest(KeyedRequest):
 
 class DecideRequest(BaseModel):
     decision: Literal["allow", "deny", "always"]
+
+
+class RenameSessionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: StrictStr
+
+    @field_validator("title")
+    @classmethod
+    def clean_title(cls, value: str) -> str:
+        return validate_title(value)
+
+
+class ArchiveSessionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    archived: StrictBool
 
 
 def create_app(token: str) -> FastAPI:
@@ -90,8 +113,8 @@ def create_app(token: str) -> FastAPI:
         return await service.register(body.path)
 
     @app.get(workspace + "/sessions")
-    async def sessions(wid: str):
-        return await service.sessions(wid)
+    async def sessions(wid: str, archived: bool = False):
+        return await service.sessions(wid, archived=archived)
 
     @app.post(workspace + "/sessions")
     async def create(wid: str, body: KeyedRequest):
@@ -100,6 +123,16 @@ def create_app(token: str) -> FastAPI:
     @app.get(session)
     async def read(wid: str, sid: str):
         return service.session(wid, sid)
+
+    @app.patch(session)
+    async def patch(
+        wid: str, sid: str, body: RenameSessionRequest | ArchiveSessionRequest
+    ):
+        return service.update_session(wid, sid, **body.model_dump())
+
+    @app.delete(session)
+    async def delete(wid: str, sid: str):
+        return await service.delete_session(wid, sid)
 
     @app.post(session + "/runs")
     async def start(wid: str, sid: str, body: StartRequest):

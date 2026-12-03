@@ -20,7 +20,7 @@ import wordmark from '../../docs/superpowers/sprint-15-桌面版基础/品牌素
 const {
   workspaces, rows, wid, sid, detail, run, activity, submittingApproval, active, ready, connecting, reconnecting,
   error, submitBusy, archiveUnsaved, workspace, draft, model, viewKey, runningHere,
-  runningElsewhere, bootstrap, pick, reload, send, openSession, approve, stop, retryDraft,
+  runningElsewhere, bootstrap, pick, reload, send, openSession, changeSession, approve, stop, retryDraft,
 } = useDesktop()
 const md = new MarkdownIt({ html: false, linkify: false, typographer: false })
 md.disable(['image', 'link', 'autolink'])
@@ -84,7 +84,8 @@ const chatSizing = computed(() => {
   const min = Math.min(280, max)
   return { min, max, width: Math.min(max, Math.max(min, chatWidth.value ?? 820)) }
 })
-const title = computed(() => detail.value?.title ?? (run.value?.timeline.find(item => item.type === 'user.message')?.text?.slice(0, 50) || '新会话'))
+const title = computed(() => rows.value[wid.value]?.find(row => row.session_id === sid.value)?.title
+  ?? detail.value?.title ?? (run.value?.timeline.find(item => item.type === 'user.message')?.text?.slice(0, 50) || '新会话'))
 const prompts = [
   { name: '读一份文件', icon: 'doc', text: '请读取 README.md，告诉我当前标题。' },
   { name: '梳理项目结构', icon: 'folder', text: '请梳理当前工作区的目录结构。' },
@@ -293,7 +294,7 @@ onBeforeUnmount(() => {
              :role="narrow ? 'dialog' : undefined" :aria-modal="narrow || undefined">
         <WorkspaceSidebar :workspaces="presentedWorkspaces" :rows="rows" :selected-workspace="wid"
                           :selected-session="sid" :active="active" :ready="ready"
-                          :expanded-workspace="displayedExpansion"
+                          :expanded-workspace="displayedExpansion" :change-session="changeSession"
                           @expand="expandedWorkspace = $event" @pick="pickWorkspace" @select="select"
                           @toggle-pin="workspacePresentation.togglePin"
                           @rename="workspacePresentation.rename" />

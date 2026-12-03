@@ -83,9 +83,9 @@ class LocalBackend {
     })
   }
 
-  async request(route, body) {
-    const response = await this.fetch(route, body === undefined ? {} : {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  async request(route, body, method = body === undefined ? 'GET' : 'POST') {
+    const response = await this.fetch(route, body === undefined ? { method } : {
+      method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
     })
     const value = await response.json()
     return response.ok ? { ok: true, value } : {

@@ -844,6 +844,122 @@ test('Windows Electron previews sidebar entries and keeps workspace actions sepa
   }
 })
 
+test('Windows Electron manages saved conversations from hover-only sidebar actions', {
+  timeout: 35000, skip: process.platform !== 'win32',
+}, async () => {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'zhisway-session-actions-'))
+  const workspace = path.join(temp, '会话管理样例')
+  const model = await modelFixture()
+  let app
+  try {
+    await fixtureWorkspace(workspace, model.port)
+    const opened = await pilot(path.join(temp, 'profile'))
+    app = opened.app
+    const page = opened.page
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1280, 820))
+    await pick(app, page, workspace)
+    const original = '需要管理的会话'
+    await send(page, original)
+    const sidebar = page.locator('.workspace-sidebar')
+    const conversation = title => sidebar.locator('.session-row').filter({ hasText: title })
+    const actions = title => button(page, `会话操作：${title}`)
+    const menu = page.getByRole('menu')
+    await conversation(original).waitFor()
+    await button(page, '发送消息').waitFor()
+    const rows = await page.evaluate(async () => {
+      const { value } = await window.zhisway.bootstrap()
+      const { id } = value.workspaces[0]
+      const result = await window.zhisway.listSessions(id)
+      return { id, sessions: result.value }
+    })
+    const { id: wid, sessions } = rows
+    const sid = sessions.find(row => row.title === original)?.session_id
+    assert.ok(sid, 'the test only manages a saved conversation in the temporary workspace')
+    const archiveFile = path.join(workspace, '.zhisway', 'sessions', sid, 'conversation.jsonl')
+    await fs.access(archiveFile)
+
+    await page.mouse.move(620, 70)
+    const dots = actions(original)
+    if (await dots.count()) {
+      const exposed = await dots.evaluate(node => {
+        for (let current = node; current && current.tagName !== 'UL'; current = current.parentElement) {
+          const style = getComputedStyle(current)
+          if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false
+        }
+        return true
+      })
+      assert.equal(exposed, false, 'session actions have no visible ellipsis while idle')
+    }
+    async function openActions(title) {
+      await conversation(title).hover()
+      const trigger = actions(title)
+      await trigger.waitFor({ timeout: 3000 })
+      assert.equal(await trigger.getAttribute('aria-haspopup'), 'menu')
+      await trigger.click()
+      await menu.waitFor()
+    }
+    await openActions(original)
+    for (const name of ['重命名', '归档', '删除']) {
+      assert.equal(await menu.getByRole('menuitem', { name, exact: true }).count(), 1)
+    }
+    assert.equal(await conversation(original).evaluate(node => node.classList.contains('selected')), true)
+    await page.keyboard.press('Escape')
+    await sidebar.getByRole('button', { name: original, exact: true }).press('Tab')
+    assert.equal(await dots.evaluate(node => document.activeElement === node), true,
+      'keyboard navigation reaches session actions from the title')
+    await dots.press('Enter')
+    await menu.waitFor()
+    await menu.getByRole('menuitem', { name: '重命名', exact: true }).click()
+    const rename = page.getByRole('dialog', { name: '重命名会话' })
+    const sessionName = rename.getByRole('textbox', { name: '会话名称' })
+    const renamed = '已保存的新会话名称'
+    await sessionName.fill(renamed)
+    await button(rename, '保存').click()
+    await conversation(renamed).waitFor()
+    assert.equal(await conversation(renamed).evaluate(node => node.classList.contains('selected')), true)
+    await page.reload()
+    await conversation(renamed).waitFor()
+
+    await openActions(renamed)
+    await menu.getByRole('menuitem', { name: '归档', exact: true }).click()
+    await conversation(renamed).waitFor({ state: 'hidden' })
+    await page.reload()
+    await sidebar.getByRole('button', { name: '会话管理样例', exact: true }).waitFor()
+    assert.equal(await conversation(renamed).isVisible(), false)
+    const archivedRows = await page.evaluate(id => window.zhisway.listSessions(id, true), wid)
+    assert.equal(archivedRows.ok, true)
+    assert.equal(archivedRows.value.some(row => row.session_id === sid && row.title === renamed), true)
+    await button(page, '工作区操作：会话管理样例').click()
+    await menu.getByRole('menuitem', { name: '已归档会话', exact: true }).click()
+    const archived = page.getByRole('dialog', { name: '已归档会话' })
+    await button(archived, `恢复会话：${renamed}`).click()
+    await archived.getByText('暂无已归档会话。', { exact: true }).waitFor()
+    const done = button(archived, '完成')
+    assert.equal(await done.evaluate(node => document.activeElement === node), true)
+    await done.click()
+    await conversation(renamed).waitFor()
+
+    await openActions(renamed)
+    await menu.getByRole('menuitem', { name: '删除', exact: true }).click()
+    const confirmation = page.getByRole('dialog', { name: '删除会话' })
+    await button(confirmation, '取消').click()
+    await conversation(renamed).waitFor()
+    await fs.access(archiveFile)
+
+    await openActions(renamed)
+    await menu.getByRole('menuitem', { name: '删除', exact: true }).click()
+    await button(confirmation, '永久删除').click()
+    await conversation(renamed).waitFor({ state: 'hidden' })
+    await assert.rejects(fs.access(archiveFile), { code: 'ENOENT' })
+    const deleted = await page.evaluate(([wid, sid]) => window.zhisway.getSession(wid, sid), [wid, sid])
+    assert.equal(deleted.ok, false)
+  } finally {
+    if (app) await app.evaluate(({ app }) => app.exit(0)).catch(() => {})
+    model.close()
+    await fs.rm(temp, { recursive: true, force: true, maxRetries: 4, retryDelay: 250 })
+  }
+})
+
 test('startup recovers after unavailable Python and rejects another window', {
   timeout: 50000, skip: process.platform !== 'win32',
 }, async () => {
