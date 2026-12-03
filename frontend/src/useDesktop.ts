@@ -1,5 +1,5 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { applyEvent, newestSnapshot, type Active, type ChangeSession, type Decision, type Delivery, type Run, type SendRequest,
+import { applyEvent, newestSnapshot, type Active, type ChangeSession, type Decision, type Delivery, type RemoveWorkspace, type Run, type SendRequest,
   type SessionDetail, type SessionRow, type Workspace } from './protocol'
 
 const bridge = window.zhisway
@@ -193,6 +193,20 @@ export function useDesktop() {
     return selected.id
   }
 
+  const removeWorkspace: RemoveWorkspace = async id => {
+    const response = await bridge.removeWorkspace(id)
+    if (!response.ok) return response
+    workspaces.value = workspaces.value.filter(item => item.id !== id)
+    rowRequests.set(id, (rowRequests.get(id) ?? 0) + 1)
+    delete rows.value[id]
+    if (wid.value === id) {
+      await openSession('')
+      try { localStorage.removeItem('zhisway.selection') }
+      catch { /* The saved selection is advisory. */ }
+    }
+    return response
+  }
+
   async function reload() {
     const response = await bridge.reloadWorkspace(wid.value)
     if (response.ok) {
@@ -360,6 +374,6 @@ export function useDesktop() {
   return {
     workspaces, rows, wid, sid, detail, run, activity, submittingApproval, active, ready, connecting, reconnecting, error,
     submitBusy, archiveUnsaved, workspace, draft, model, viewKey, runningHere, runningElsewhere,
-    bootstrap, pick, reload, send, openSession, changeSession, approve, stop, retryDraft,
+    bootstrap, pick, reload, send, openSession, removeWorkspace, changeSession, approve, stop, retryDraft,
   }
 }

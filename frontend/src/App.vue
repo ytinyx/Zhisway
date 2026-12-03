@@ -21,7 +21,7 @@ import wordmark from '../../docs/superpowers/sprint-15-桌面版基础/品牌素
 const {
   workspaces, rows, wid, sid, detail, run, activity, submittingApproval, active, ready, connecting, reconnecting,
   error, submitBusy, archiveUnsaved, workspace, draft, model, viewKey, runningHere,
-  runningElsewhere, bootstrap, pick, reload, send, openSession, changeSession, approve, stop, retryDraft,
+  runningElsewhere, bootstrap, pick, reload, send, openSession, removeWorkspace, changeSession, approve, stop, retryDraft,
 } = useDesktop()
 const md = new MarkdownIt({ html: false, linkify: false, typographer: false })
 md.disable(['image', 'link', 'autolink'])
@@ -303,7 +303,7 @@ onBeforeUnmount(() => {
              :role="narrow ? 'dialog' : undefined" :aria-modal="narrow || undefined">
         <WorkspaceSidebar :workspaces="presentedWorkspaces" :rows="rows" :selected-workspace="wid"
                           :selected-session="sid" :active="active" :ready="ready"
-                          :expanded-workspace="displayedExpansion" :change-session="changeSession"
+                          :expanded-workspace="displayedExpansion" :change-session="changeSession" :remove-workspace="removeWorkspace"
                           @expand="expandedWorkspace = $event" @pick="pickWorkspace" @select="select"
                           @toggle-pin="workspacePresentation.togglePin"
                           @rename="workspacePresentation.rename" />

@@ -1,4 +1,5 @@
 const { app, BrowserWindow, dialog, ipcMain, shell } = require('electron')
+const { randomUUID } = require('node:crypto')
 const fs = require('node:fs/promises')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
@@ -7,9 +8,10 @@ const { LocalBackend } = require('./backend.cjs')
 const root = path.resolve(__dirname, '../..')
 const page = path.join(__dirname, '../dist/index.html')
 const pageUrl = pathToFileURL(page).href
+const selectedPaths = new Map()
 let window, backend, stream, quitting, closing
 let recent = []
-let preferenceWrite = Promise.resolve()
+let workspaceQueue = Promise.resolve()
 
 function frameAllowed(event) {
   return window && event.sender === window.webContents
@@ -32,7 +34,11 @@ const identifier = value => {
   if (typeof value !== 'string' || !/^[\w-]{1,128}$/.test(value)) throw Error('Invalid identifier')
   return value
 }
-const ws = id => '/workspaces/' + identifier(id)
+const ws = value => {
+  const id = identifier(value)
+  if (!selectedPaths.has(id)) throw Error('Workspace is not registered')
+  return '/workspaces/' + id
+}
 const session = (wid, sid) => ws(wid) + '/sessions/' + identifier(sid)
 const run = (wid, sid, rid) => session(wid, sid) + '/runs/' + identifier(rid)
 
@@ -41,22 +47,64 @@ function publish(value) {
     window.webContents.send('desktop:event', value)
 }
 
+function workspaceOperation(operation) {
+  const result = workspaceQueue.then(operation)
+  workspaceQueue = result.catch(() => {})
+  return result
+}
+
+function matchesWorkspace(item, id, selection) {
+  if (typeof item.root !== 'string' || !item.root) return item.path === selection.path || item.id === id
+  return item.root === selection.root || (process.platform === 'win32' && item.root.toLowerCase() === selection.root.toLowerCase())
+}
+
+async function writeRecent(entries) {
+  const file = path.join(app.getPath('userData'), 'workspaces.json')
+  const scratch = file + '.' + randomUUID() + '.tmp'
+  try {
+    await fs.writeFile(scratch, JSON.stringify(entries), { flag: 'wx' })
+    await fs.rename(scratch, file)
+  } finally {
+    await fs.unlink(scratch).catch(() => {})
+  }
+}
+
 async function register(directory) {
   const result = await backend.request('/workspaces', { path: directory })
   if (result.ok) {
-    selectedPaths.set(result.value.id, directory)
-    const rootKey = result.value.path
-    recent = [{ path: directory, root: rootKey }, ...recent.filter(item => item.root !== rootKey)].slice(0, 20)
-    const content = JSON.stringify(recent)
-    preferenceWrite = preferenceWrite.catch(() => {}).then(async () => {
-      const file = path.join(app.getPath('userData'), 'workspaces.json')
-      const scratch = file + '.tmp'
-      await fs.writeFile(scratch, content)
-      await fs.rename(scratch, file)
-    })
-    await preferenceWrite.catch(() => {})
+    const { id, path: root } = result.value
+    const selection = { path: directory, root }
+    selectedPaths.set(id, selection)
+    recent = [selection, ...recent.filter(item => !matchesWorkspace(item, id, selection))].slice(0, 20)
+    await writeRecent(recent).catch(() => {})
   }
   return result
+}
+
+async function removeWorkspace(value) {
+  const id = identifier(value)
+  const selection = selectedPaths.get(id)
+  if (!selection) return { ok: false, code: 'workspace', message: '工作区未登记。' }
+
+  const runtime = await backend.request('/runtime')
+  if (!runtime.ok) return runtime
+  if (runtime.value.active?.workspace_id === id) {
+    return { ok: false, code: 'busy', message: '该工作区仍有回合正在运行。' }
+  }
+  const unsavedOwner = runtime.value.unsaved_workspace_id
+  if (runtime.value.unsaved && (!unsavedOwner || unsavedOwner === id)) {
+    return { ok: false, code: 'unsaved', message: '有未保存的会话内容。' }
+  }
+
+  const remaining = recent.filter(item => !matchesWorkspace(item, id, selection))
+  try {
+    await writeRecent(remaining)
+  } catch {
+    return { ok: false, code: 'workspace_preferences', message: '无法保存工作区列表，请重试。' }
+  }
+  recent = remaining
+  selectedPaths.delete(id)
+  return { ok: true, value: null }
 }
 
 function unsubscribe() {
@@ -98,31 +146,32 @@ async function forward(route, cursor, signal, subscription) {
 }
 
 function handlers() {
-  handle('bootstrap', async () => {
+  handle('bootstrap', () => workspaceOperation(async () => {
     try { await backend.start() } catch (error) { return { ok: false, message: error.message } }
-    const workspaces = []
+    const workspaces = new Map()
     for (const item of [...recent].reverse()) {
-      if (typeof item.path !== 'string' || !path.isAbsolute(item.path)) continue
       const registered = await register(item.path)
-      if (registered.ok) workspaces.unshift(registered.value)
+      if (registered.ok) {
+        workspaces.delete(registered.value.id)
+        workspaces.set(registered.value.id, registered.value)
+      }
     }
     const runtime = await backend.request('/runtime')
-    return runtime.ok ? { ok: true, value: { workspaces, runtime: runtime.value } } : runtime
-  })
+    return runtime.ok ? { ok: true, value: { workspaces: [...workspaces.values()].reverse(), runtime: runtime.value } } : runtime
+  }))
   handle('pickWorkspace', async () => {
     const picked = await dialog.showOpenDialog(window, { title: '打开工作区', properties: ['openDirectory'] })
-    return picked.canceled ? { ok: true, value: null } : register(picked.filePaths[0])
+    return picked.canceled ? { ok: true, value: null } : workspaceOperation(() => register(picked.filePaths[0]))
   })
-  handle('reloadWorkspace', async id => {
-    const item = recent.find(item => item.id === id)
-    if (item) return register(item.path)
-    // Reload only paths already selected in this host.
-    const directory = selectedPaths.get(identifier(id))
-    return directory ? register(directory) : { ok: false, message: '工作区未登记。' }
-  })
+  handle('reloadWorkspace', id => workspaceOperation(() => {
+    const selection = selectedPaths.get(identifier(id))
+    return selection ? register(selection.path) : { ok: false, message: '工作区未登记。' }
+  }))
+  handle('removeWorkspace', id => workspaceOperation(() => removeWorkspace(id)))
   handle('openWorkspaceFolder', async id => {
-    const directory = selectedPaths.get(identifier(id))
-    if (!directory) return { ok: false, message: '工作区未登记。' }
+    const selection = selectedPaths.get(identifier(id))
+    if (!selection) return { ok: false, message: '工作区未登记。' }
+    const directory = selection.path
     const entry = await fs.stat(directory).catch(() => null)
     if (!entry?.isDirectory()) return { ok: false, message: '工作区文件夹不可用。' }
     const failure = await shell.openPath(directory)
@@ -144,13 +193,13 @@ function handlers() {
     return backend.request(session(wid, sid), { archived }, 'PATCH')
   })
   handle('deleteSession', (wid, sid) => backend.request(session(wid, sid), undefined, 'DELETE'))
-  handle('startRun', (wid, sid, data) => {
+  handle('startRun', (wid, sid, data) => workspaceOperation(() => {
     if (typeof data?.text !== 'string' || !Number.isInteger(data.model_id)) throw Error('Invalid input')
     return backend.request(session(wid, sid) + '/runs', {
       request_id: identifier(data.request_id), model_id: data.model_id,
       text: data.text, use_original: data.use_original === true, discard_unsaved: data.discard_unsaved === true,
     })
-  })
+  }))
   handle('getRun', (wid, sid, rid) => backend.request(run(wid, sid, rid)))
   handle('subscribe', (wid, sid, rid, cursor, subscription) => {
     identifier(subscription)
@@ -172,8 +221,6 @@ function handlers() {
   handle('stop', (wid, sid, rid) => backend.request(run(wid, sid, rid) + '/stop', {}))
   handle('runtime', () => backend.request('/runtime'))
 }
-
-const selectedPaths = new Map()
 
 async function createWindow() {
   let width = 1360, height = 820
@@ -237,7 +284,7 @@ if (!app.requestSingleInstanceLock()) {
   app.whenReady().then(async () => {
     try {
       const data = JSON.parse(await fs.readFile(path.join(app.getPath('userData'), 'workspaces.json'), 'utf8'))
-      if (Array.isArray(data)) recent = data
+      if (Array.isArray(data)) recent = data.filter(item => typeof item?.path === 'string' && path.isAbsolute(item.path))
     } catch { /* First launch. */ }
     backend = new LocalBackend(root, () => {
       selectedPaths.clear()

@@ -852,6 +852,80 @@ test('Windows Electron previews sidebar entries and keeps workspace actions sepa
   }
 })
 
+test('Windows Electron removes workspace registration without deleting local files or conversations', {
+  timeout: 35000, skip: process.platform !== 'win32',
+}, async () => {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'zhisway-remove-workspace-'))
+  const profile = path.join(temp, 'profile')
+  const label = '保留目录的工作区'
+  const workspace = path.join(temp, label)
+  const retainedWorkspace = path.join(temp, '继续保留的工作区')
+  const model = await modelFixture()
+  let app, page
+  try {
+    await fixtureWorkspace(workspace, model.port)
+    await fixtureWorkspace(retainedWorkspace, model.port)
+    ;({ app, page } = await pilot(profile))
+    await pick(app, page, retainedWorkspace)
+    await pick(app, page, workspace)
+    const project = button(page, label)
+    const other = button(page, '继续保留的工作区')
+    const title = '移除并重新添加后仍可打开的会话'
+    const session = button(page, title)
+    await send(page, title)
+    await session.waitFor()
+    const { workspaces } = await state(page)
+    const id = workspaces.find(item => item.name === label)?.id
+    assert.ok(id)
+    const sessions = await page.evaluate(id => window.zhisway.listSessions(id), id)
+    const sid = sessions.value.find(row => row.title === title)?.session_id
+    assert.ok(sid)
+    const readme = path.join(workspace, 'README.md')
+    const archive = path.join(workspace, '.zhisway', 'sessions', sid, 'conversation.jsonl')
+    const beforeReadme = await fs.readFile(readme, 'utf8')
+    const beforeArchive = await fs.readFile(archive, 'utf8')
+    assert.ok(beforeArchive.includes(title))
+
+    const actions = button(page, '工作区操作：' + label)
+    await actions.click()
+    const remove = page.getByRole('menuitem', { name: '移除工作区', exact: true })
+    assert.equal(await remove.count(), 1, 'workspace actions include unregistering the directory')
+    await remove.click()
+    const confirm = page.getByRole('dialog', { name: '移除工作区', exact: true })
+    await button(confirm, '取消').click()
+    await confirm.waitFor({ state: 'hidden' })
+    await project.waitFor()
+    assert.equal(await session.evaluate(node => node.classList.contains('selected')), true)
+    assert.equal(await fs.readFile(readme, 'utf8'), beforeReadme)
+    assert.equal(await fs.readFile(archive, 'utf8'), beforeArchive)
+
+    await actions.click()
+    await remove.click()
+    await button(confirm, '移除工作区').click()
+    await confirm.waitFor({ state: 'hidden' })
+    await project.waitFor({ state: 'hidden' })
+    await other.waitFor()
+    assert.equal(await session.isVisible(), false)
+    assert.equal(await fs.readFile(readme, 'utf8'), beforeReadme)
+    assert.equal(await fs.readFile(archive, 'utf8'), beforeArchive)
+
+    const closed = app.waitForEvent('close')
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close())
+    await closed
+    ;({ app, page } = await pilot(profile))
+    await button(page, '继续保留的工作区').waitFor()
+    assert.equal(await button(page, label).count(), 0, 'deregistration persists across restart')
+    await pick(app, page, workspace)
+    await button(page, title).click()
+    await page.locator('.messages').getByText(title, { exact: true }).waitFor()
+    assert.equal(await fs.readFile(archive, 'utf8'), beforeArchive, 'reselecting the directory opens the original archive')
+  } finally {
+    if (app) await app.evaluate(({ app }) => app.exit(0)).catch(() => {})
+    model.close()
+    await fs.rm(temp, { recursive: true, force: true, maxRetries: 4, retryDelay: 250 })
+  }
+})
+
 test('Windows Electron manages saved conversations from hover-only sidebar actions', {
   timeout: 35000, skip: process.platform !== 'win32',
 }, async () => {

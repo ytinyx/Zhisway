@@ -187,6 +187,9 @@ def test_archive_and_delete_refuse_to_discard_current_unsaved_messages(
         monkeypatch.setattr(SessionWriter, "append_async", fail_archive)
         run = submit(http, session, "Unsaved addition", "next")
         assert not poll(http, run, lambda snap: snap["status"] == "finished")["saved"]
+        runtime = http.get("/v1/runtime").json()
+        assert runtime["unsaved"]
+        assert runtime["unsaved_workspace_id"] == sessions.split("/")[-2]
         blocked = http.patch(session, json={"archived": True})
         assert blocked.status_code == 409 and blocked.json()["code"] == "unsaved"
         blocked = http.delete(session)

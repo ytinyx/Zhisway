@@ -159,7 +159,8 @@ pre { margin: 0; }
 .sidebar-flyout.menu svg { color: #a9b5c5; }
 .sidebar-flyout.session-menu { width: 120px; padding: 4px; }
 .sidebar-flyout.session-menu button { min-height: 30px; padding: 4px 7px; gap: 8px; }
-.sidebar-flyout.menu .session-menu-delete, .sidebar-flyout.menu .session-menu-delete svg { color: #f4a6a6; }
+.sidebar-flyout.menu :is(.session-menu-delete, .sidebar-menu-danger),
+.sidebar-flyout.menu :is(.session-menu-delete, .sidebar-menu-danger) svg { color: #f4a6a6; }
 .workspace-editor {
   width: min(460px, calc(100vw - 32px)); padding: 0; color: #e9eef6;
   background: #25282e; border: 1px solid #3f454f; border-radius: 13px;

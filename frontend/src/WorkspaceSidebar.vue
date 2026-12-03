@@ -2,7 +2,8 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, type CSSProperties } from 'vue'
 import Icon from './Icon.vue'
 import SessionManagementDialog from './SessionManagementDialog.vue'
-import type { Active, ChangeSession, SessionRow } from './protocol'
+import WorkspaceRemovalDialog from './WorkspaceRemovalDialog.vue'
+import type { Active, ChangeSession, RemoveWorkspace, SessionRow } from './protocol'
 import type { PresentedWorkspace } from './workspacePresentation'
 
 const props = defineProps<{
@@ -14,6 +15,7 @@ const props = defineProps<{
   active: Active | null
   ready: boolean
   changeSession: ChangeSession
+  removeWorkspace: RemoveWorkspace
 }>()
 const emit = defineEmits<{
   pick: []
@@ -44,6 +46,8 @@ const flyout = ref<HTMLDivElement>()
 const position = ref<CSSProperties>({ left: '0px', top: '0px', visibility: 'hidden' })
 const editing = shallowRef<PresentedWorkspace | null>(null)
 const sessionDialog = shallowRef<SessionDialog | null>(null)
+const workspaceToRemove = shallowRef<PresentedWorkspace | null>(null)
+const pickButton = ref<HTMLButtonElement>()
 const searchField = ref<HTMLInputElement>()
 const editor = ref<HTMLDialogElement>()
 const field = ref<HTMLInputElement>()
@@ -119,7 +123,7 @@ async function openOverlay(next: SidebarOverlay) {
 }
 
 function preview(event: PointerEvent | FocusEvent, workspace: PresentedWorkspace, session?: SessionRow) {
-  if (editing.value || sessionDialog.value || overlay.value?.kind === 'menu') return
+  if (editing.value || sessionDialog.value || workspaceToRemove.value || overlay.value?.kind === 'menu') return
   const anchor = event.currentTarget as HTMLElement
   if (event instanceof PointerEvent && event.pointerType === 'touch') return
   if (event instanceof FocusEvent && !anchor.matches(':focus-visible')) return
@@ -184,6 +188,26 @@ function select(workspace: string, session?: string) {
 function toggleWorkspace(id: string) {
   dismiss()
   emit('expand', props.expandedWorkspace === id ? '' : id)
+}
+
+function requestWorkspaceRemoval(workspace: PresentedWorkspace) {
+  if (!props.ready || props.active?.workspace_id === workspace.id) return
+  dialogTrigger = overlay.value?.anchor
+  dismiss()
+  workspaceToRemove.value = workspace
+}
+
+function workspaceRemoved() {
+  if (workspaceToRemove.value) notice.value = `已从侧栏移除「${workspaceToRemove.value.label}」。`
+}
+
+async function closeWorkspaceRemoval() {
+  workspaceToRemove.value = null
+  const trigger = dialogTrigger
+  dialogTrigger = undefined
+  await nextTick()
+  if (trigger?.isConnected) trigger.focus()
+  else pickButton.value?.focus()
 }
 
 function sessionRunning(workspace: PresentedWorkspace, session: SessionRow) {
@@ -280,7 +304,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="workspace-sidebar-content" @scroll.passive="dismiss()">
-    <header><span>工作区</span><button class="icon-button" type="button" aria-label="打开工作区" title="打开工作区" :disabled="!ready" @click="emit('pick')"><Icon name="plus" /></button></header>
+    <header><span>工作区</span><button ref="pickButton" class="icon-button" type="button" aria-label="打开工作区" title="打开工作区" :disabled="!ready" @click="emit('pick')"><Icon name="plus" /></button></header>
     <div class="search"><Icon name="search" /><input ref="searchField" v-model="query" type="search" placeholder="搜索会话" aria-label="搜索会话" @input="dismiss()"></div>
     <p v-if="error" class="sidebar-error" role="alert">{{ error }}</p>
     <p v-if="notice" class="workspace-search-label" role="status">{{ notice }}</p>
@@ -358,10 +382,16 @@ onBeforeUnmount(() => {
       <button type="button" role="menuitem" tabindex="-1" @click="edit(overlay.workspace)"><Icon name="edit" />编辑工作区</button>
       <div class="sidebar-menu-separator" role="separator" />
       <button type="button" role="menuitem" tabindex="-1" @click="openFolder(overlay.workspace)"><Icon name="folder-open" />在资源管理器中打开</button>
+      <div class="sidebar-menu-separator" role="separator" />
+      <button type="button" role="menuitem" tabindex="-1" class="sidebar-menu-danger"
+              :disabled="!ready || active?.workspace_id === overlay.workspace.id"
+              @click="requestWorkspaceRemoval(overlay.workspace)"><Icon name="trash" />移除工作区</button>
     </template>
   </div>
 
   <SessionManagementDialog v-if="sessionDialog" v-bind="sessionDialog" :change-session="changeSession" @close="closeSessionDialog" />
+  <WorkspaceRemovalDialog v-if="workspaceToRemove" :workspace="workspaceToRemove" :remove-workspace="removeWorkspace"
+                          @removed="workspaceRemoved" @close="closeWorkspaceRemoval" />
 
   <dialog v-if="editing" ref="editor" class="workspace-editor" aria-labelledby="workspace-editor-title"
           @cancel.prevent="finishEdit" @keydown.esc.stop>

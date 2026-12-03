@@ -341,6 +341,12 @@ class DesktopService:
 
     def runtime(self) -> dict:
         run = self.active
+        current = self.current
+        unsaved_workspace_id = (
+            current[0][0]
+            if current and not current[1].runtime.saved and current[1].conversation.messages()
+            else None
+        )
         return {
             "id": self.id,
             "active": {
@@ -353,11 +359,8 @@ class DesktopService:
             }
             if run
             else None,
-            "unsaved": bool(
-                self.current
-                and not self.current[1].runtime.saved
-                and self.current[1].conversation.messages()
-            ),
+            "unsaved": unsaved_workspace_id is not None,
+            "unsaved_workspace_id": unsaved_workspace_id,
         }
 
     def start(self, wid: str, sid: str, request) -> dict:

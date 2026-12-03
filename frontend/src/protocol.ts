@@ -118,6 +118,7 @@ export interface SessionDetail {
 export type Active = { workspace_id: string; session_id: string; run_id: string; pending: boolean }
 
 type Response<T> = Promise<{ ok: true; value: T } | { ok: false; code?: string; message: string }>
+export type RemoveWorkspace = (workspace: string) => Response<null>
 export type SessionChange = { title: string } | { archived: boolean } | { remove: true }
 export type ChangeSession = (
   workspace: string, session: string, change: SessionChange,
@@ -146,6 +147,7 @@ interface Bridge {
   bootstrap(): Response<{ workspaces: Workspace[]; runtime: Runtime }>
   pickWorkspace(): Response<Workspace | null>
   reloadWorkspace(wid: string): Response<Workspace>
+  removeWorkspace: RemoveWorkspace
   openWorkspaceFolder(wid: string): Response<null>
   listSessions(wid: string, archived?: boolean): Response<SessionRow[]>
   renameSession(wid: string, sid: string, title: string): Response<SessionRow>
