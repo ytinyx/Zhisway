@@ -483,3 +483,61 @@ def test_invalid_calendar_id_is_excluded_even_with_parseable_archive(tmp_path):
     assert api.list_sessions(tmp_path) == []
     assert api.cleanup_sessions(tmp_path, now=2_000_000_000) == 0
     assert invalid.is_dir()
+
+
+def test_queued_archive_owns_messages_and_nested_tool_state_after_cancellation(
+    tmp_path, monkeypatch
+):
+    ctx = SessionContext.create(tmp_path)
+    writer = api.SessionWriter.open(ctx)
+    entered, release = threading.Event(), threading.Event()
+    fsync = os.fsync
+
+    def delayed(fd):
+        entered.set()
+        assert release.wait(5)
+        fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", delayed)
+    question = Message("user", "原问题")
+    request = Message("assistant", tool_calls=[ToolCall("read1", "read", "{}")])
+    result = Message("tool", tool_results=[ToolResult("read1", "原结果")])
+
+    async def run():
+        writing = asyncio.create_task(writer.append_async(msg("user", "首条")))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            pending = [
+                asyncio.create_task(
+                    writer.append_async(api.Record("message", message=question))
+                ),
+                asyncio.create_task(
+                    writer.append_async(
+                        api.Record(
+                            "resume_boundary", messages=(question, request, result)
+                        )
+                    )
+                ),
+            ]
+            await asyncio.sleep(0)
+            for observer in pending:
+                observer.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await observer
+            question.content = "调用方修改了问题"
+            request.tool_calls[0].input = '{"changed":true}'
+            result.tool_results[0].content = "调用方修改了结果"
+            result.tool_results.clear()
+        finally:
+            release.set()
+            await writing
+            await writer.aclose()
+
+    asyncio.run(run())
+    raw = (ctx.session_dir / "conversation.jsonl").read_bytes().splitlines()
+    assert json.loads(raw[1])["content"] == "原问题"
+    assert api.load_session(ctx).messages == [
+        Message("user", "原问题"),
+        Message("assistant", tool_calls=[ToolCall("read1", "read", "{}")]),
+        Message("tool", tool_results=[ToolResult("read1", "原结果")]),
+    ]

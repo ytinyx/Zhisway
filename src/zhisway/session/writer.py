@@ -5,6 +5,7 @@ import json
 import os
 import stat
 from concurrent.futures import Future, ThreadPoolExecutor
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock
@@ -206,7 +207,7 @@ class SessionWriter:
         with self._submit_lock:
             if self._closing is not None:
                 raise OSError("会话存档已关闭")
-            return self._executor.submit(self._write, record)
+            return self._executor.submit(self._write, deepcopy(record))
 
     def append(self, record: Record) -> None:
         self._submit(record).result()
