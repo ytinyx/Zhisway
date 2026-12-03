@@ -137,6 +137,16 @@ def _register_review(registry: CommandRegistry) -> None:
 def _register_management(registry: CommandRegistry) -> None:
     registry.register(
         Command(
+            "worktree",
+            "管理 Git 工作树",
+            lambda args: Kind.LOCAL if args.strip() == "list" else Kind.UI,
+            partial(_run, "worktree", accepts_args=True),
+            usage="/worktree [create <名称> | list | enter <名称> | exit [--remove] [--discard] | remove <名称> [--discard]]",
+            example="/worktree create release/fix",
+        )
+    )
+    registry.register(
+        Command(
             "hooks",
             "查看生命周期钩子或管理项目授权",
             lambda args: Kind.UI if args else Kind.LOCAL,

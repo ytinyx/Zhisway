@@ -376,12 +376,11 @@ class FileHistory:
                 return index
         raise HistoryError("该检查点已不在有效文件变更链上。")
 
-    @property
     def checkpoint_head(self) -> str:
         return (
-            f"{self.session.checkout_id}:{self.head}"
+            f"{self.session.checkout_id}:{self.head()}"
             if self.session.checkout_id
-            else self.head
+            else self.head()
         )
 
     def preview_checkpoint(self, head: str, namespace: str | None = None) -> FilePlan:

@@ -385,3 +385,11 @@ class Manager:
             if stale(tree, when) and (await self.cleanup(tree)).removed:
                 removed.append(tree.name)
         return removed
+
+
+async def ignored_worktree_directory(manager: Manager) -> bool:
+    try:
+        await git(manager.root, "check-ignore", "--quiet", "--", ".zhisway/worktrees/")
+    except WorktreeError:
+        return False
+    return True

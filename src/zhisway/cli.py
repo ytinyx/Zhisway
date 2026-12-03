@@ -5,7 +5,7 @@ from pathlib import Path
 from . import __version__
 from .command.registry import RegistrationError
 from .compact.state import SessionContext
-from .config import ConfigError, ProviderConfig, load
+from .config import ConfigError, ProviderConfig, WorktreeConfig, load
 from .hooks.engine import HookEngine
 from .instructions import load_instructions
 from .llm.call_log import ModelCallLog
@@ -23,12 +23,22 @@ from .tui.app import ZhiswayApp
 from .tui.view import NoAltScreenDriver
 
 
+def _launch_paths(cwd: Path) -> tuple[Path, Path | None]:
+    for parent in cwd.parents:
+        if parent.name != "worktrees" or parent.parent.name != ".zhisway":
+            continue
+        root = parent.parent.parent
+        if (root / ".git").exists():
+            return root, cwd
+    return cwd, None
+
+
 def main() -> None:
     if sys.argv[1:] == ["--version"]:
         print(f"Zhisway {__version__}")
         return
 
-    work_dir = Path.cwd()
+    work_dir, initial_worktree = _launch_paths(Path.cwd().resolve())
     try:
         config = load(work_dir / ".zhisway" / "config.yaml")
     except ConfigError as error:
@@ -47,6 +57,8 @@ def main() -> None:
                     call_log,
                     mcp,
                     subagent_background=config.enable_subagent_background,
+                    worktree_config=config.worktree,
+                    initial_worktree=initial_worktree,
                 )
             )
         else:
@@ -56,6 +68,8 @@ def main() -> None:
                 call_log,
                 new_default_registry(work_dir),
                 subagent_background=config.enable_subagent_background,
+                worktree_config=config.worktree,
+                initial_worktree=initial_worktree,
             ).run()
     except KeyboardInterrupt:
         return
@@ -77,6 +91,8 @@ def _app(
     mcp_manager: Manager | None = None,
     *,
     subagent_background: bool = True,
+    worktree_config: WorktreeConfig | None = None,
+    initial_worktree: Path | None = None,
 ) -> ZhiswayApp:
     secrets = tuple(p.api_key for p in providers)
     return ZhiswayApp(
@@ -100,6 +116,8 @@ def _app(
             },
         ),
         subagent_background=subagent_background,
+        worktree_config=worktree_config,
+        initial_worktree=initial_worktree,
     )
 
 
@@ -110,6 +128,8 @@ async def _run_with_mcp(
     config: McpConfig,
     *,
     subagent_background: bool = True,
+    worktree_config: WorktreeConfig | None = None,
+    initial_worktree: Path | None = None,
 ) -> None:
     registry = new_default_registry(work_dir)
     async with Manager(config, work_dir) as manager:
@@ -127,4 +147,6 @@ async def _run_with_mcp(
             registry,
             manager,
             subagent_background=subagent_background,
+            worktree_config=worktree_config,
+            initial_worktree=initial_worktree,
         ).run_async()

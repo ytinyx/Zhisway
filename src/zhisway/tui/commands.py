@@ -88,6 +88,8 @@ class TerminalCommands:
                 await self._permission(args)
             case "mcp":
                 self._mcp()
+            case "worktree":
+                await app._worktrees.run(args)
             case "rewind":
                 await RewindCommands(app, self.output).run(args)
             case "skill":
@@ -476,6 +478,9 @@ class TerminalCommands:
             ("Tools:", str(len(tools))),
             ("Memories:", str(count)),
             ("Model:", app.provider.model if app.provider else "未选定"),
-            ("Directory:", str(app._session.work_dir if app._session else Path.cwd())),
+            (
+                "Directory:",
+                str(app._session.operation_root if app._session else Path.cwd()),
+            ),
         )
         self.output("\n".join(f"{key:<11} {value}" for key, value in fields))

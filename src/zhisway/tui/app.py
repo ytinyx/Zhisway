@@ -26,7 +26,7 @@ from ..command.markdown import discover_markdown
 from ..command.mcp_prompts import command_name, prompt_command
 from ..command.skills import dynamic_commands, management_command
 from ..compact.state import SessionContext
-from ..config import ProviderConfig, effective_context_window
+from ..config import ProviderConfig, WorktreeConfig, effective_context_window
 from ..conversation import Conversation
 from ..hooks.engine import HookEngine, HookScope
 from ..hooks.events import Event as HookEvent
@@ -75,6 +75,7 @@ from .view import (
     tool_result_summary,
     user_block,
 )
+from .worktrees import WorktreeCommands
 
 
 class SessionState(Enum):
@@ -252,6 +253,8 @@ class ZhiswayApp(App[None]):
         hooks: HookEngine | None = None,
         catalog: Catalog | None = None,
         subagent_background: bool = True,
+        worktree_config: WorktreeConfig | None = None,
+        initial_worktree: Path | None = None,
     ) -> None:
         super().__init__(driver_class=driver_class)
         self.providers = providers
@@ -292,6 +295,7 @@ class ZhiswayApp(App[None]):
         self._compact_activity = ""
         self._permission_engine = permission_engine
         self._session = session
+        self._worktrees = WorktreeCommands(self, worktree_config, initial_worktree)
         self._runtime: SessionRuntime | None = None
         self._instructions = instructions
         self._memory = memory
@@ -347,6 +351,7 @@ class ZhiswayApp(App[None]):
 
     async def on_mount(self) -> None:
         if self._session is not None:
+            await self._worktrees.open(self._session)
             self._cleanup_task = asyncio.create_task(
                 asyncio.to_thread(cleanup_sessions, self._session.work_dir)
             )
@@ -403,6 +408,7 @@ class ZhiswayApp(App[None]):
                 scheduler=self._scheduler,
             )
             self._runtime.tasks.enabled = self._subagent_background
+            await self._worktrees.start_initial(self._runtime)
             if writer is None:
                 self._append_log(
                     Text("会话存档不可用，本次对话将继续保存在内存中。", style="dim")
@@ -536,7 +542,10 @@ class ZhiswayApp(App[None]):
 
     def _update_prompt_commands(self, *, force: bool = False) -> None:
         manager = self._mcp_manager
-        definitions = manager.prompts() if manager is not None else ()
+        in_worktree = self._session is not None and bool(self._session.checkout_id)
+        definitions = (
+            manager.prompts() if manager is not None and not in_worktree else ()
+        )
         if not force and definitions == self._mcp_definitions:
             return
         groups: dict[str, list[PromptInfo]] = {}
@@ -689,6 +698,7 @@ class ZhiswayApp(App[None]):
             self._usage_incomplete = candidate.usage_incomplete
             self._refresh_status()
             self._replay_history()
+            await self._worktrees.restore(candidate.runtime)
             for notice in candidate.notices:
                 self._append_log(Text(notice, style="dim"))
             try:
@@ -727,6 +737,7 @@ class ZhiswayApp(App[None]):
         runtime.tasks.enabled = self._subagent_background
         await self._end_hooks(previous)
         self._runtime, self._session, self.conv = runtime, session, Conversation()
+        await self._worktrees.reset(runtime)
         self._scheduler.activate(runtime)
         self._usage = Usage()
         self._usage_incomplete = False
@@ -968,6 +979,7 @@ class ZhiswayApp(App[None]):
                 await self._runtime.close_writer()
             except OSError:
                 notice = "关闭会话存档时出错，请在下次启动时核对最后一轮记录。"
+        await self._worktrees.close()
         if self._cleanup_task is not None:
             await self._cleanup_task
         if self.provider is not None:
