@@ -65,6 +65,31 @@ class _Scope:
         return target
 
 
+def _find_git(project_dir: Path) -> Path | None:
+    excluded = (Path.cwd().resolve(), project_dir)
+    name = "git.exe" if os.name == "nt" else "git"
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        folder = Path(os.path.normpath(entry.strip('"')))
+        if not folder.is_absolute() or any(
+            folder.is_relative_to(root) for root in excluded
+        ):
+            continue
+        try:
+            folder = folder.resolve(strict=True)
+            if any(folder.is_relative_to(root) for root in excluded):
+                continue
+            program = (folder / name).resolve(strict=True)
+            if any(program.is_relative_to(root) for root in excluded):
+                continue
+            if os.name == "nt" and program.suffix.casefold() != ".exe":
+                continue
+            if program.is_file() and os.access(program, os.X_OK):
+                return program
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return None
+
+
 def _project_directories(work_dir: Path) -> tuple[Path, ...]:
     directories = (work_dir, *work_dir.parents)
     for index, directory in enumerate(directories):
@@ -83,8 +108,12 @@ def _project_directories(work_dir: Path) -> tuple[Path, ...]:
         }
         env = {key: value for key, value in os.environ.items() if key not in overrides}
         try:
+            git = _find_git(directory)
+            if git is None:
+                break
             root = subprocess.run(
-                ["git", "rev-parse", "--show-toplevel"],
+                [str(git), "rev-parse", "--show-toplevel"],
+                executable=str(git),
                 cwd=directory,
                 capture_output=True,
                 check=True,

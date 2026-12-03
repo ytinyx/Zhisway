@@ -1,4 +1,4 @@
-import shutil
+import os
 import subprocess
 from pathlib import Path
 
@@ -10,8 +10,19 @@ def _write(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8", newline="\n")
 
 
-@pytest.mark.skipif(shutil.which("git") is None, reason="Git unavailable")
-def test_loads_local_project_and_user_instructions_in_priority_order(tmp_path):
+@pytest.fixture
+def git_program(tmp_path):
+    from zhisway.instructions.loader import _find_git
+
+    program = _find_git(tmp_path)
+    if program is None:
+        pytest.skip("Git unavailable")
+    return str(program)
+
+
+def test_loads_local_project_and_user_instructions_in_priority_order(
+    tmp_path, git_program
+):
     from zhisway.instructions import load_instructions
 
     root = tmp_path / "repo"
@@ -31,7 +42,7 @@ def test_loads_local_project_and_user_instructions_in_priority_order(tmp_path):
         _write(file, content)
     subprocess.run(
         [
-            "git",
+            git_program,
             "init",
             "--quiet",
             "--separate-git-dir",
@@ -89,18 +100,19 @@ def test_invalid_git_marker_does_not_extend_the_workspace(tmp_path, marker):
     assert "路径越界" in rendered
 
 
-@pytest.mark.skipif(shutil.which("git") is None, reason="Git unavailable")
-def test_linked_worktree_loads_its_own_root_instructions(tmp_path):
+def test_linked_worktree_loads_its_own_root_instructions(tmp_path, git_program):
     from zhisway.instructions import load_instructions
 
     repository = tmp_path / "repo"
     worktree = tmp_path / "工作树"
     subprocess.run(
-        ["git", "init", "--quiet", str(repository)], check=True, capture_output=True
+        [git_program, "init", "--quiet", str(repository)],
+        check=True,
+        capture_output=True,
     )
     subprocess.run(
         [
-            "git",
+            git_program,
             "-C",
             str(repository),
             "-c",
@@ -120,7 +132,7 @@ def test_linked_worktree_loads_its_own_root_instructions(tmp_path):
     )
     subprocess.run(
         [
-            "git",
+            git_program,
             "-C",
             str(repository),
             "worktree",
@@ -141,6 +153,100 @@ def test_linked_worktree_loads_its_own_root_instructions(tmp_path):
 
     assert rendered.index("工作树当前目录指令") < rendered.index("真实工作树根指令")
     assert "主仓库指令" not in rendered
+
+
+@pytest.mark.parametrize("trusted_available", [True, False])
+def test_git_program_search_requires_an_absolute_path_outside_workspace(
+    tmp_path, monkeypatch, trusted_available
+):
+    from zhisway.instructions import load_instructions
+
+    process_dir = tmp_path / "process-dir"
+    project = tmp_path / "repo"
+    project_bin = project / "tools"
+    external_bin = tmp_path / "external-bin"
+    redirected_bin = tmp_path / "redirected-bin"
+    linked_bin = tmp_path / "linked-bin"
+    work_dir = project / "src"
+    _write(project / "AGENTS.md", "验证后的仓库根指令")
+    _write(work_dir / "AGENTS.md", "启动目录指令")
+    (project / ".git").mkdir()
+    for directory in (
+        process_dir / "relative",
+        project_bin,
+        external_bin,
+        redirected_bin,
+    ):
+        directory.mkdir(parents=True)
+    try:
+        linked_bin.symlink_to(project_bin, target_is_directory=True)
+    except OSError:
+        # The project and its executable-target checks still run on hosts without symlink access.
+        linked_bin = project_bin
+
+    monkeypatch.chdir(process_dir)
+    entries = [
+        "",
+        ".",
+        "relative",
+        str(process_dir),
+        str(project_bin),
+        str(linked_bin),
+        str(redirected_bin),
+    ]
+    if trusted_available:
+        entries.append(str(external_bin))
+    monkeypatch.setenv("PATH", os.pathsep.join(entries))
+
+    # Model executable metadata without creating or running any executable fixtures.
+    name = "git.exe" if os.name == "nt" else "git"
+    redirected_program = redirected_bin / name
+    expected = external_bin / name
+    virtual_programs = {
+        directory / name
+        for directory in (
+            process_dir,
+            process_dir / "relative",
+            project_bin,
+            external_bin,
+        )
+    }
+    real_resolve = Path.resolve
+    real_is_file = Path.is_file
+    real_access = os.access
+
+    def resolve(path, *args, **kwargs):
+        if path == redirected_program:
+            return project_bin / name
+        if path in virtual_programs:
+            return path
+        return real_resolve(path, *args, **kwargs)
+
+    def is_file(path):
+        return path in virtual_programs or real_is_file(path)
+
+    def access(path, mode, **kwargs):
+        return Path(path) in virtual_programs or real_access(path, mode, **kwargs)
+
+    def run(command, **kwargs):
+        assert trusted_available, (
+            "Git discovery must stop when every PATH entry is untrusted"
+        )
+        assert Path(command[0]) == expected
+        assert command[1:] == ["rev-parse", "--show-toplevel"]
+        assert Path(kwargs["executable"]) == expected
+        assert kwargs["cwd"] == project
+        return subprocess.CompletedProcess(command, 0, stdout=str(project) + "\n")
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    monkeypatch.setattr(Path, "is_file", is_file)
+    monkeypatch.setattr(os, "access", access)
+    monkeypatch.setattr(subprocess, "run", run)
+
+    rendered = load_instructions(work_dir, user_home=tmp_path / "home")
+
+    assert "启动目录指令" in rendered
+    assert ("验证后的仓库根指令" in rendered) is trusted_available
 
 
 def test_keeps_fenced_examples_and_expands_includes_outside_fences(tmp_path):
