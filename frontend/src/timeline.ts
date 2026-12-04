@@ -6,6 +6,7 @@ export interface ToolItem {
   callId: string
   name: string
   args: string
+  filePath?: string
   result?: ToolResult
   approval?: Approval
   decision?: string
@@ -16,9 +17,33 @@ export interface ThinkingItem {
   key: string
   text: string
   status: '正在处理' | '正在执行工具' | '等待审批' | '正在回答' | ''
+  elapsedMs?: number
+  clockRunning: boolean
 }
 
 export type Item = { type: 'user' | 'assistant' | 'notice'; key: string; text: string } | ToolItem | ThinkingItem
+
+type ReadGroup = { type: 'read-group'; key: string; tools: ToolItem[] }
+
+function isSuccessfulRead(item: Item | ReadGroup | undefined): item is ToolItem {
+  return item?.type === 'tool' && item.name === 'read_file' && !item.approval && !item.decision
+    && !!item.result && !item.result.is_error && (item.result.status ?? 'succeeded') === 'succeeded'
+}
+
+export function groupReadReceipts(items: Item[]): (Item | ReadGroup)[] {
+  const groups: (Item | ReadGroup)[] = []
+  for (const item of items) {
+    const previous = groups.at(-1)
+    if (isSuccessfulRead(item) && previous?.type === 'read-group') {
+      previous.tools.push(item)
+    } else if (isSuccessfulRead(item) && isSuccessfulRead(previous)) {
+      groups[groups.length - 1] = { type: 'read-group', key: `reads-${previous.key}`, tools: [previous, item] }
+    } else {
+      groups.push(item)
+    }
+  }
+  return groups
+}
 
 function brief(input: string): string {
   try {
@@ -58,7 +83,11 @@ function thinkingItem(run: Run, live: boolean): ThinkingItem | null {
     else status = answering ? '正在回答' : '正在处理'
   }
   const text = segments.join('').trim()
-  return text || status ? { type: 'thinking', key: `${run.id}-thinking`, text, status } : null
+  const elapsedMs = run.elapsed_ms
+  const clockRunning = live && run.status !== 'finished'
+  return text || status || elapsedMs != null
+    ? { type: 'thinking', key: `${run.id}-thinking`, text, status, elapsedMs, clockRunning }
+    : null
 }
 
 function matchesSavedTurn(items: Item[], turnStart: number, run: Run): boolean {
@@ -117,6 +146,7 @@ export function timeline(history: Message[], run: Run | null, retained: Run | nu
     } else if (event.type === 'tool.start' || event.type === 'tool.end') {
       const tool = run ? toolFor(event.call_id || key, event.name ?? '', brief(event.args ?? ''))
         : applied.get(event.call_id ?? '')
+      if (tool && event.file_path) tool.filePath = event.file_path
       if (tool && event.result) tool.result = event.result
     } else if (event.type === 'approval.requested' && event.approval) {
       const approval = event.approval

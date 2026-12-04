@@ -948,6 +948,7 @@ class DesktopService:
                     "call_id": tool.call_id,
                     "name": tool.name,
                     "args": tool.args_preview,
+                    "file_path": tool.file_path,
                     "result": {
                         "text": result.content,
                         "is_error": result.is_error,

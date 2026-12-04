@@ -18,7 +18,7 @@ import { resolvePaneWidths } from './paneWidths'
 import { useDesktop } from './useDesktop'
 import { useWorkspaceTabs } from './workspaceTabs'
 import { proposedDiff } from './fileDiff'
-import { timeline } from './timeline'
+import { groupReadReceipts, timeline } from './timeline'
 import type { Decision, EditWorkspace } from './protocol'
 import mark from '../../docs/superpowers/sprint-15-桌面版基础/品牌素材/银色标志.png'
 import wordmark from '../../docs/superpowers/sprint-15-桌面版基础/品牌素材/手写字标.png'
@@ -87,7 +87,9 @@ let followDecision = ''
 const scrollPositions = new Map<string, number>()
 let pendingScroll: string | null = null
 const items = computed(() => timeline(detail.value?.history ?? [], run.value, activity.value))
-const visibleItems = computed(() => items.value.filter(item => item.type !== 'notice' || item.text !== run.value?.message))
+const visibleItems = computed(() => groupReadReceipts(
+  items.value.filter(item => item.type !== 'notice' || item.text !== run.value?.message),
+))
 const review = computed(() => {
   const id = reviewId.value || activeApproval.value?.id
   if (!id) return null
@@ -420,6 +422,10 @@ onBeforeUnmount(() => {
                   <ThinkingDetails v-else-if="item.type === 'thinking'" :item="item" />
                   <article v-else-if="item.type === 'assistant'" class="assistant" v-html="md.render(item.text)" />
                   <p v-else-if="item.type === 'notice'" class="notice">{{ item.text }}</p>
+                  <details v-else-if="item.type === 'read-group'" class="read-group">
+                    <summary><Icon name="right" /><span>读取文件</span><small>{{ item.tools.length }} 次</small></summary>
+                    <ToolReceipt v-for="tool in item.tools" :key="tool.key" :item="tool" :can-locate="false" />
+                  </details>
                   <ToolReceipt v-else-if="item.type === 'tool'" :item="item"
                                :can-locate="!!activeApproval && item.approval?.id === activeApproval.id"
                                @locate="focusApproval" @review="item.approval && showReview(item.approval.id, $event)" />

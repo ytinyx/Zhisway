@@ -566,6 +566,7 @@ def test_agent_exposes_line_read_range_in_tool_event(tmp_path):
         event.tool for event in events if event.tool and event.tool.phase is Phase.END
     ]
     assert "offset=2" in tool.args_preview and "limit=1" in tool.args_preview
+    assert tool.file_path == "notes.txt"
     assert tool.result is not None and "3\tthird" in tool.result.content
 
 

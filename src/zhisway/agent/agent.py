@@ -737,7 +737,11 @@ class Agent:
                     for index, (name, args) in zip(batch, descriptions, strict=True):
                         yield Event(
                             tool=ToolEvent(
-                                Phase.START, name, args, call_id=calls[index].id
+                                Phase.START,
+                                name,
+                                args,
+                                call_id=calls[index].id,
+                                file_path=prepared[index][3],
                             )
                         )
                     refused: dict[int, Result] = {}
@@ -972,7 +976,13 @@ class Agent:
                         )
                         yield Event(
                             tool=ToolEvent(
-                                Phase.END, name, args, result, calls[index].id, status
+                                Phase.END,
+                                name,
+                                args,
+                                result,
+                                calls[index].id,
+                                status,
+                                file_path=prepared[index][3],
                             )
                         )
                 if cancel is not None and cancel.is_set():
@@ -1877,16 +1887,23 @@ class Agent:
             else None,
         )
 
-    def _prepare_call(self, call: ToolCall) -> tuple[str, ToolCall, Result | None]:
+    def _prepare_call(
+        self, call: ToolCall
+    ) -> tuple[str, ToolCall, Result | None, str | None]:
         try:
             values = parse_arguments(call.input)
         except (TypeError, ValueError):
             values = {}
         parameter_error = None
+        file_path = None
         try:
             safe_values = _mask_arguments(values, self._secrets)
             arguments = json.dumps(safe_values, ensure_ascii=False)
             arguments.encode("utf-8")
+            if call.name in {"read_file", "write_file", "edit_file"}:
+                path = safe_values.get("path")
+                if isinstance(path, str) and 0 < len(path) <= 4096:
+                    file_path = path
             preview_parts = [
                 str(safe_values[key])
                 for key in ("path", "command", "pattern", "glob")
@@ -1910,7 +1927,7 @@ class Agent:
         name = mask_credentials(call.name, self._secrets)
         if name != call.name:
             name = "redacted_tool"
-        return preview, ToolCall(call.id, name, arguments), parameter_error
+        return preview, ToolCall(call.id, name, arguments), parameter_error, file_path
 
 
 def _mask_arguments(value: Any, secrets: tuple[str, ...]) -> Any:

@@ -1,6 +1,7 @@
 import asyncio
 from collections import deque
 from dataclasses import dataclass, field
+from time import monotonic_ns
 from typing import Any
 
 from ..agent.event import ApprovalRequest
@@ -61,12 +62,21 @@ class Run:
     effects_possible: bool = False
     events: deque = field(init=False)
     changes: RunChanges = field(init=False)
+    _started_ns: int | None = field(default=None, init=False, repr=False)
+    _finished_elapsed_ms: int | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.events = deque(maxlen=self.buffer_size)
         self.changes = RunChanges(self.id)
 
     def emit(self, kind: str, **payload: Any) -> None:
+        if kind == "run.started":
+            if self._started_ns is None:
+                self._started_ns = monotonic_ns()
+            payload["elapsed_ms"] = 0
+        elif kind == "run.finished":
+            self._finished_elapsed_ms = self._elapsed_ms()
+            payload["elapsed_ms"] = self._finished_elapsed_ms
         self.sequence += 1
         event = {
             "seq": self.sequence,
@@ -103,6 +113,13 @@ class Run:
     def expired(self, after: int) -> bool:
         return bool(self.events and after < self.events[0]["seq"] - 1)
 
+    def _elapsed_ms(self) -> int:
+        if self._finished_elapsed_ms is not None:
+            return self._finished_elapsed_ms
+        if self._started_ns is None:
+            return 0
+        return (monotonic_ns() - self._started_ns) // 1_000_000
+
     def snapshot(self) -> dict:
         return {
             "id": self.id,
@@ -110,6 +127,7 @@ class Run:
             "session_id": self.session_id,
             "status": self.status,
             "outcome": self.outcome,
+            "elapsed_ms": self._elapsed_ms(),
             "last_seq": self.sequence,
             "model": self.model_name,
             "mode": str(self.mode),

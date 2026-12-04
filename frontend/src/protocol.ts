@@ -120,12 +120,14 @@ export interface FileChange {
 export interface TimelineEvent {
   seq: number
   type: string
+  elapsed_ms?: number
   workspace_id?: string
   session_id?: string
   run_id?: string
   text?: string
   name?: string
   args?: string
+  file_path?: string | null
   call_id?: string
   result?: ToolResult | null
   key?: string
@@ -148,6 +150,7 @@ export interface Run {
   outcome: string | null
   message: string
   last_seq: number
+  elapsed_ms?: number
   model: string
   mode: PermissionMode
   saved: boolean
@@ -267,11 +270,15 @@ export function applyEvent(run: Run, event: TimelineEvent): void {
   if (event.seq <= run.last_seq) return
   run.last_seq = event.seq
   switch (event.type) {
+    case 'run.started':
+      run.elapsed_ms = event.elapsed_ms
+      break
     case 'run.stopping':
       run.status = 'stopping'
       break
     case 'run.finished':
       run.status = 'finished'
+      run.elapsed_ms = event.elapsed_ms
       run.outcome = event.outcome ?? 'error'
       run.message = event.message ?? ''
       run.saved = event.saved ?? run.saved
@@ -307,7 +314,6 @@ export function applyEvent(run: Run, event: TimelineEvent): void {
       break
     }
     case 'usage':
-    case 'run.started':
       break
     default:
       run.timeline.push(event)

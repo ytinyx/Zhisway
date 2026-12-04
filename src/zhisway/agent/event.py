@@ -26,6 +26,7 @@ class ToolEvent:
     result: Result | None = None
     call_id: str = ""
     status: ToolStatus | None = None
+    file_path: str | None = None
 
 
 @dataclass

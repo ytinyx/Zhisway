@@ -1689,3 +1689,4 @@ test('Windows Electron keeps workspace files and changes in separate closable ta
 
 require('./file-rewind-case.cjs')({ button, fixtureWorkspace, openChanges, pick, pilot, send, wait })
 require('./thinking-case.cjs')({ button, fixtureWorkspace, pick, send, wait })
+require('./round-clock-case.cjs')({ button, fixtureWorkspace, pick, pilot, send, wait })
