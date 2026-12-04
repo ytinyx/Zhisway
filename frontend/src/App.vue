@@ -6,6 +6,7 @@ import ReviewPane from './ReviewPane.vue'
 import FileRewindDialog from './FileRewindDialog.vue'
 import ApprovalCard from './ApprovalCard.vue'
 import ToolReceipt from './ToolReceipt.vue'
+import ThinkingDetails from './ThinkingDetails.vue'
 import PaneResizeHandle from './PaneResizeHandle.vue'
 import WorkspaceSidebar from './WorkspaceSidebar.vue'
 import DesktopSettings from './DesktopSettings.vue'
@@ -416,6 +417,7 @@ onBeforeUnmount(() => {
               <div class="messages">
                 <template v-for="item in visibleItems" :key="item.key">
                   <article v-if="item.type === 'user'" class="user"><div>{{ item.text }}</div></article>
+                  <ThinkingDetails v-else-if="item.type === 'thinking'" :item="item" />
                   <article v-else-if="item.type === 'assistant'" class="assistant" v-html="md.render(item.text)" />
                   <p v-else-if="item.type === 'notice'" class="notice">{{ item.text }}</p>
                   <ToolReceipt v-else-if="item.type === 'tool'" :item="item"

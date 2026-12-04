@@ -19,6 +19,33 @@ from . import (
 )
 from .call_log import ModelCallLog
 
+_PUBLIC_REASONING_TARGETS = frozenset(
+    {
+        ("api.deepseek.com", "/chat/completions"),
+        ("api.deepseek.com", "/v1/chat/completions"),
+        ("api.xiaomimimo.com", "/v1/chat/completions"),
+        ("token-plan-cn.xiaomimimo.com", "/v1/chat/completions"),
+    }
+)
+
+
+def _public_reasoning_target(
+    endpoint: str, *, base: bool = False
+) -> tuple[str, str] | None:
+    url = urlsplit(endpoint)
+    host = url.hostname
+    if (
+        url.scheme != "https"
+        or host is None
+        or url.netloc.lower() not in (host, f"{host}:443")
+        or url.query
+        or url.fragment
+    ):
+        return None
+    path = f"{url.path.rstrip('/')}/chat/completions" if base else url.path
+    target = (host, path)
+    return target if target in _PUBLIC_REASONING_TARGETS else None
+
 
 def _to_openai_tools(tools: list[ToolDefinition]) -> list[dict[str, Any]]:
     return [
@@ -95,6 +122,7 @@ class OpenAIProvider:
         self._call_log = call_log
         endpoint = cfg.base_url or "https://api.openai.com/v1"
         self._is_deepseek = urlsplit(endpoint).hostname == "api.deepseek.com"
+        self._public_reasoning_target = _public_reasoning_target(endpoint, base=True)
         self._client = AsyncOpenAI(
             api_key=cfg.api_key,
             base_url=endpoint,
@@ -138,6 +166,16 @@ class OpenAIProvider:
                     params["extra_body"] = {"thinking": {"type": "disabled"}}
             request.mark_dispatched()
             response = await self._client.chat.completions.create(**params)
+            response_url = getattr(getattr(response, "response", None), "url", None)
+            publish_reasoning = (
+                request.include_public_reasoning
+                and request.purpose == "chat"
+                and self._reasoning_effort not in ("off", "none")
+                and self._public_reasoning_target is not None
+                and response_url is not None
+                and _public_reasoning_target(str(response_url))
+                == self._public_reasoning_target
+            )
             async with response as chunks:
                 async for chunk in chunks:
                     choices = chunk.choices
@@ -167,6 +205,9 @@ class OpenAIProvider:
                     finish_reason = choice.finish_reason or finish_reason
                     delta = choice.delta
                     if delta is not None:
+                        thought = getattr(delta, "reasoning_content", None)
+                        if publish_reasoning and isinstance(thought, str) and thought:
+                            yield StreamEvent(public_reasoning=thought)
                         for fragment in delta.tool_calls or ():
                             parts = partial.setdefault(fragment.index, _CallParts())
                             parts.id = parts.id or fragment.id or ""

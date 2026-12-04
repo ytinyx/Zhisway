@@ -35,9 +35,10 @@ test('archived and live receipts with the same call identifier have separate row
     { seq: 2, type: 'tool.start', call_id: 'tool', name: 'edit_file', args: 'new' },
     { seq: 3, type: 'approval.requested', approval: { id: 'a', call_id: 'tool', name: 'edit_file' } },
   ]
-  const [archived, user, live] = timeline(history, current)
+  const [archived, user, thinking, live] = timeline(history, current)
   assert.equal(archived.result.text, 'old result')
   assert.equal(user.text, 'new')
+  assert.equal(thinking.type, 'thinking')
   assert.equal(live.approval.id, 'a')
   assert.notEqual(archived.key, live.key)
 })

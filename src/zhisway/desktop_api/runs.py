@@ -84,7 +84,7 @@ class Run:
     def project(self, event: dict) -> None:
         kind = event["type"]
         if (
-            kind == "assistant.delta"
+            kind in {"assistant.delta", "reasoning.delta"}
             and self.timeline
             and self.timeline[-1]["type"] == kind
         ):

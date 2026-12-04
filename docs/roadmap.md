@@ -28,6 +28,7 @@ Zhisway 提供终端版和 Windows 桌面版，两端复用同一 Python 核心�
 | 18 右侧工作区标签 | 可同时打开文件和变更标签。文件按当前工作区浏览，变更沿用原有差异和审批入口。 | [设计](superpowers/sprint-18-右侧工作区标签/设计.md) · [实施计划](superpowers/sprint-18-右侧工作区标签/实施计划.md) · [验收记录](superpowers/sprint-18-右侧工作区标签/验收记录.md) | 目录浏览、键盘切换、标签状态及窄窗回退通过 Windows Electron 验证。目录限制有桌面 API 回归。 |
 | 19 桌面连接器 | 在设置中切换内置工具、登记和授权工作区 MCP、查看和导入 Skill。 | [设计](superpowers/sprint-19-桌面连接器/设计.md) · [实施计划](superpowers/sprint-19-桌面连接器/实施计划.md) | Electron 验证三页交互及导入。本机 stdio 服务与模拟模型完成真实工具调用，Skill 激活和文件审批回归通过。第三方 MCP 与真实模型联调待验 · [验收记录](superpowers/sprint-19-桌面连接器/验收记录.md) |
 | 20 桌面文件回退 | 在右侧「变更」选择会话检查点，预览并确认受管文件回退，保留对话。 | [设计](superpowers/sprint-20-桌面文件回退/设计.md) · [实施计划](superpowers/sprint-20-桌面文件回退/实施计划.md) · [验收记录](superpowers/sprint-20-桌面文件回退/验收记录.md) | Windows Electron 与本机模拟模型通过取消、重启后回退以及对话保留。Python 51 项定向回归通过。真实模型端点未复跑。 |
+| 23 桌面推理展示 | 复用旧版折叠区块，显示实际处理状态。官方 DeepSeek 与小米 MiMo 返回可展示推理文本时可展开。 | [设计](superpowers/sprint-23-桌面推理展示/设计.md) · [实施计划](superpowers/sprint-23-桌面推理展示/实施计划.md) | Windows Electron 与本机模拟接口验证显示和会话切换，Python 覆盖端点、脱敏与截断。真实供应商端点待复验 · [验收记录](superpowers/sprint-23-桌面推理展示/验收记录.md) |
 
 第一阶段的基础对话通过两套 SDK 的联调和 DeepSeek 的真实对话验收。Windows Terminal 的组合键、退出清理、缩放、滚轮和退出后的原生回滚由用户完成实机复验。
 

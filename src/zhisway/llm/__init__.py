@@ -65,6 +65,8 @@ class Request:
         default=None, repr=False, compare=False
     )
 
+    include_public_reasoning: bool = False
+
     def mark_dispatched(self) -> None:
         callback = self.on_dispatch
         self.on_dispatch = None
@@ -74,6 +76,7 @@ class Request:
 
 @dataclass
 class StreamEvent:
+    public_reasoning: str = field(default="", repr=False, kw_only=True)
     text: str = ""
     done: bool = False
     err: Exception | None = None

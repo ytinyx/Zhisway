@@ -205,6 +205,7 @@ class Agent:
         skill_args: str | None = None,
         submission_notes: tuple[tuple[int, str], ...] = (),
         turn_id: str | None = None,
+        include_public_reasoning: bool = False,
     ) -> AsyncGenerator[Event, None]:
         guard = self._runtime.lock if self._runtime is not None else nullcontext()
         async with guard:
@@ -222,7 +223,14 @@ class Agent:
                 )
             else:
                 stream = self._run(
-                    conv, question, mode, cancel, origin, skill_args, turn_id
+                    conv,
+                    question,
+                    mode,
+                    cancel,
+                    origin,
+                    skill_args,
+                    turn_id,
+                    include_public_reasoning=include_public_reasoning,
                 )
             if self._runtime and self._skills:
                 self._registry = self._base_registry
@@ -412,6 +420,8 @@ class Agent:
         origin: Origin,
         skill_args: str | None,
         turn_id: str | None = None,
+        *,
+        include_public_reasoning: bool = False,
     ) -> AsyncGenerator[Event, None]:
         runtime = self._runtime
         if self._team is not None:
@@ -583,6 +593,7 @@ class Agent:
                         if self._task is not None
                         or (self._team is not None and self._team.member is not None)
                         else ("skill_fork" if self._ancestors else "chat"),
+                        include_public_reasoning=include_public_reasoning,
                         on_dispatch=(
                             lambda captured=(notices if not attempt else ()), delivery=inbox: (
                                 self._confirm_dispatch(captured, delivery)
@@ -602,6 +613,8 @@ class Agent:
                     usage = None
                     async with aclosing(self._stream_once(request, cancel)) as events:
                         async for event in events:
+                            if include_public_reasoning and event.public_reasoning:
+                                yield Event(public_reasoning=event.public_reasoning)
                             if event.text:
                                 pieces.append(event.text)
                                 yield Event(text=event.text)

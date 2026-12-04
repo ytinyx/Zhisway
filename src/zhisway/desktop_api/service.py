@@ -784,8 +784,17 @@ class DesktopService:
         outcome = "error"
         secrets = self.secrets(run.workspace_id)
         redactor = TextRedactor(secrets)
+        reasoning_redactor = TextRedactor(secrets)
+        reasoning_remaining = 12_000
         observations: deque[ObservedWrite | None] = deque()
         loop = asyncio.get_running_loop()
+
+        def publish_reasoning(text: str):
+            nonlocal reasoning_remaining
+            delta = text[:reasoning_remaining]
+            if delta:
+                reasoning_remaining -= len(delta)
+                run.emit("reasoning.delta", text=delta)
 
         def enqueue(observation: ObservedWrite | None):
             observations.append(observation)
@@ -834,10 +843,27 @@ class DesktopService:
                     run.cancel,
                     submission_notes=notes,
                     turn_id=run.id,
+                    include_public_reasoning=True,
                 )
                 async with aclosing(events):
                     async for event in events:
                         drain_observations()
+                        if event.public_reasoning and reasoning_remaining:
+                            if delta := redactor.flush():
+                                run.emit("assistant.delta", text=delta)
+                            publish_reasoning(
+                                reasoning_redactor.push(event.public_reasoning)
+                            )
+                        if (
+                            event.text
+                            or event.tool
+                            or event.approval
+                            or event.compact
+                            or event.notice
+                            or event.done
+                            or event.err
+                        ):
+                            publish_reasoning(reasoning_redactor.flush())
                         if event.text and (delta := redactor.push(event.text)):
                             run.emit("assistant.delta", text=delta)
                         if (
@@ -890,6 +916,7 @@ class DesktopService:
             reason = "本轮无法完成，请检查工作区或模型配置。"
         finally:
             drain_observations()
+            publish_reasoning(reasoning_redactor.flush())
             if delta := redactor.flush():
                 run.emit("assistant.delta", text=delta)
             if session is not None:

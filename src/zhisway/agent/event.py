@@ -1,5 +1,5 @@
 from asyncio import Future
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Literal
 
@@ -44,6 +44,7 @@ class ApprovalRequest:
 
 @dataclass
 class Event:
+    public_reasoning: str = field(default="", repr=False, kw_only=True)
     text: str = ""
     tool: ToolEvent | None = None
     done: bool = False

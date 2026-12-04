@@ -299,6 +299,7 @@ export function applyEvent(run: Run, event: TimelineEvent): void {
     case 'file.coverage':
       run.changes_incomplete = event.incomplete ?? true
       break
+    case 'reasoning.delta':
     case 'assistant.delta': {
       const last = run.timeline.at(-1)
       if (last?.type === event.type) last.text = (last.text ?? '') + (event.text ?? '')
