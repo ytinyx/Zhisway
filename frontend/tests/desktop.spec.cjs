@@ -407,8 +407,12 @@ test('Windows Electron selects, streams, audits, approves, stops, and resumes th
     assert.equal(new Set(await page.locator('.tool[data-call-id]').evaluateAll(nodes => nodes.map(node => node.dataset.callId))).size, 2)
 
     await pick(app, page, missingConfig)
-    await button(page, '重新读取').waitFor()
+    await button(page, '配置模型').waitFor()
+    assert.equal(await page.getByText(/配置文件不存在/).count(), 0)
     assert.equal(await page.locator('.workspace-row').count(), 2)
+    await fs.writeFile(path.join(missingConfig, '.zhisway', 'config.yaml'), 'providers: [\n')
+    await pick(app, page, missingConfig)
+    await page.getByText(/YAML 格式或值有误/).waitFor()
     await fixtureWorkspace(missingConfig, model.port)
     await button(page, '重新读取').click()
     await button(page, '重新读取').waitFor({ state: 'hidden' })

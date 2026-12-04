@@ -6,7 +6,7 @@ Zhisway 是一个 Python 编程助手，可在 Windows 桌面窗口或终端中�
 
 ## Windows 桌面版
 
-在源码根目录运行以下命令。窗口打开后点工作区栏的“＋”选择目录。该目录里的 `.zhisway/config.yaml` 提供模型配置，会话写入同一工作区的 `.zhisway/sessions/`。文件改动可以在右侧审阅后批准或拒绝。
+在源码根目录运行以下命令。窗口打开后点工作区栏的“＋”选择任意已有目录。首次使用时，点击输入框右下角的「配置模型」，添加供应商和模型并设为默认，之后各工作区都可使用该模型。工作区也可通过可选的 `.zhisway/config.yaml` 提供专用模型。会话写入同一工作区的 `.zhisway/sessions/`。文件改动可以在右侧审阅后批准或拒绝。
 
 ```powershell
 uv sync --locked --extra desktop

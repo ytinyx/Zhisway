@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..config import Config, ConfigError, ProviderConfig, load
+from ..config import Config, ConfigError, MissingConfigError, ProviderConfig, load
 from ..hooks.engine import HookEngine
 from ..instructions import load_instructions
 from ..memory import MemoryManager
@@ -54,6 +54,8 @@ class Workspace:
         try:
             config = load(root / ".zhisway" / "config.yaml")
             error = ""
+        except MissingConfigError:
+            config, error = None, ""
         except ConfigError as exc:
             config, error = None, str(exc)
         return cls(

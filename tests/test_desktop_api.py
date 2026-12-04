@@ -16,6 +16,7 @@ def test_auth_workspace_and_idempotent_creation(tmp_path):
         assert client.get("/v1/health").json()["ready"]
         workspace = client.post("/v1/workspaces", json={"path": str(tmp_path)}).json()
         assert workspace["models"] == []
+        assert workspace["config_error"] == ""
         path = f"/v1/workspaces/{workspace['id']}/sessions"
         assert client.get(path).json() == []
         one = client.post(path, json={"request_id": "draft"})

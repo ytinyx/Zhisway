@@ -140,9 +140,6 @@ class DesktopService:
     def workspace_info(self, workspace_id: str) -> dict:
         workspace = self.workspace(workspace_id)
         options, default_index = self.model_options(workspace)
-        config_error = workspace.config_error
-        if options and config_error.startswith("配置文件不存在 "):
-            config_error = ""
         secrets = self.secrets(workspace_id)
         info = public(
             {
@@ -150,7 +147,7 @@ class DesktopService:
                 "name": workspace.root.name or str(workspace.root),
                 "selected_path": str(workspace.path),
                 "operation_path": workspace.binding or str(workspace.root),
-                "config_error": config_error,
+                "config_error": workspace.config_error,
                 "mode": str(Mode.DEFAULT),
             },
             secrets,

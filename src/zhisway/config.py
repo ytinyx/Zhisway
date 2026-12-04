@@ -56,12 +56,16 @@ class ConfigError(Exception):
     """Raised for an unreadable or invalid startup configuration."""
 
 
+class MissingConfigError(ConfigError):
+    """Raised when the requested configuration file does not exist."""
+
+
 def load(path: str | Path) -> Config:
     path = Path(path)
     try:
         source = path.read_text(encoding="utf-8")
     except FileNotFoundError:
-        raise ConfigError(f"配置文件不存在 {path}") from None
+        raise MissingConfigError(f"配置文件不存在 {path}") from None
     except (OSError, UnicodeError):
         raise ConfigError(f"无法读取配置文件 {path}，请检查权限和 UTF-8 编码") from None
 
