@@ -293,9 +293,9 @@ onMounted(() => {
 .archive-list { list-style: none; margin: 0; padding: 0; border: 1px solid #3d3f44; border-radius: 9px; }
 .archive-list li { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 11px; }
 .archive-list li + li { border-top: 1px solid #3d3f44; }
-.archive-title { min-width: 0; overflow-wrap: anywhere; font-size: 13px; }
+.archive-title { min-width: 0; overflow-wrap: anywhere; font-size: 14px; }
 .archive-actions { display: flex; flex: none; gap: 6px; align-items: center; }
-.archive-action { flex: none; min-height: 30px; padding: 4px 9px; border: 1px solid #494c53; background: #303237; font-size: 12px; white-space: nowrap; }
+.archive-action { flex: none; min-height: 30px; padding: 4px 9px; border: 1px solid #494c53; background: #303237; font-size: 13px; white-space: nowrap; }
 .archive-remove { border-color: transparent; background: transparent; color: #ffb6b2; }
 @media (max-width: 600px) {
   .desktop-settings { width: calc(100vw - 20px); height: min(590px, calc(100dvh - 20px)); border-radius: 13px; }

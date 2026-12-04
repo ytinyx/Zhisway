@@ -99,12 +99,12 @@ onBeforeUnmount(() => { revision++ })
 }
 .files-path { flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: thin; }
 .files-path ol { display: flex; align-items: center; gap: 3px; width: max-content; margin: 0; padding: 0; list-style: none; }
-.files-path li { display: flex; align-items: center; gap: 4px; font-size: 12px; }
+.files-path li { display: flex; align-items: center; gap: 4px; font-size: 13px; }
 .files-path svg { flex: none; width: 14px; height: 14px; color: #a0afc8; }
 .files-path .files-crumb-separator { width: 11px; height: 11px; color: #8994a7; }
 .files-path li > span, .files-crumb { max-width: 18ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .files-crumb, .files-refresh {
-  padding: 3px 5px; border: 0; border-radius: 5px; background: transparent; color: #aebbd1; font-size: 12px;
+  padding: 3px 5px; border: 0; border-radius: 5px; background: transparent; color: #aebbd1; font-size: 13px;
 }
 .files-refresh { flex: none; }
 .files-refresh[aria-disabled='true'] { cursor: default; opacity: .55; }

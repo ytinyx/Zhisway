@@ -355,7 +355,8 @@ onBeforeUnmount(() => {
         </div>
       </div>
       <p v-else class="workspace-search-label" :title="item.path">{{ item.label }}</p>
-      <ul v-show="search || expandedWorkspace === item.id" :id="'workspace-sessions-' + item.id">
+      <ul v-show="search || expandedWorkspace === item.id" :id="'workspace-sessions-' + item.id"
+          :class="{ 'session-search-results': search }">
         <li v-for="row in visibleSessions(item.id)" :key="row.session_id" class="session-entry"
             :class="{ 'menu-open': overlay?.kind === 'menu' && overlay.workspace.id === item.id && overlay.session?.session_id === row.session_id }">
           <button type="button" class="session-row" :class="{ selected: item.id === selectedWorkspace && row.session_id === selectedSession }"

@@ -124,7 +124,7 @@ onBeforeUnmount(() => { disposed = true })
 select { width: 100%; min-width: 0; min-height: 36px; padding: 5px 9px; background: #1c222b; border-color: #424e60; }
 .rewind-message { color: #aeb9cb; font-size: 13px; }
 .rewind-preview ul { margin: 12px 0 0; max-height: 38vh; overflow-y: auto; padding: 4px 10px; list-style: none; border: 1px solid #3a424f; border-radius: 7px; background: #20242c; }
-.rewind-preview li { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 12px; padding: 7px 0; font-size: 12px; }
+.rewind-preview li { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 12px; padding: 7px 0; font-size: 13px; }
 .rewind-preview li + li { border-top: 1px solid #373d48; }
 .rewind-preview code { overflow-wrap: anywhere; }
 .rewind-preview .restore { color: #a9d0bb; }
