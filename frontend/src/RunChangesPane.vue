@@ -7,7 +7,11 @@ import PaneResizeHandle from './PaneResizeHandle.vue'
 import { usePaneSize } from './paneSizePreference'
 import type { FileChange } from './protocol'
 
-const props = defineProps<{ changes: FileChange[]; incomplete: boolean; available: boolean }>()
+const props = defineProps<{
+  changes: FileChange[]; incomplete: boolean; available: boolean
+  rewindAvailable: boolean; rewindDisabledReason: string; rewindNotice: string
+}>()
+const emit = defineEmits<{ rewind: [event: MouseEvent] }>()
 const listId = useId()
 const { size: listPreference, save: saveListSize, reset: resetListSize } = usePaneSize('change-list-height')
 const split = ref<HTMLDivElement>()
@@ -64,6 +68,12 @@ const labels: Record<string, string> = {
 
 <template>
   <div class="review-body run-changes">
+    <header v-if="rewindAvailable" class="file-rewind-bar">
+      <p v-if="rewindNotice" class="file-rewind-notice" role="status">{{ rewindNotice }}</p>
+      <button type="button" class="flat file-rewind-trigger" aria-haspopup="dialog"
+              :disabled="!!rewindDisabledReason" :title="rewindDisabledReason || undefined"
+              @click="emit('rewind', $event)">回退文件</button>
+    </header>
     <div v-if="incomplete" class="notice review-note">本轮可能包含未记录的文件变更。</div>
     <div v-if="!available || !selected" class="review-placeholder">
       <p v-if="!available" class="why">出于保留期限或服务重启，本轮运行快照不可用。可从对话查看已保存的工具回执。</p>
@@ -100,3 +110,9 @@ const labels: Record<string, string> = {
     <footer class="review-footer scope-hint">统计本轮内置文件工具的已确认提交。Shell 和钩子造成的改动需单独核对。</footer>
   </div>
 </template>
+
+<style scoped>
+.file-rewind-bar { display: flex; flex: none; align-items: center; gap: 8px; padding: 6px 12px; border-bottom: 1px solid #343943; }
+.file-rewind-trigger { margin-left: auto; white-space: nowrap; font-size: 12px; }
+.file-rewind-notice { margin: 0; color: #adcfbf; font-size: 12px; }
+</style>

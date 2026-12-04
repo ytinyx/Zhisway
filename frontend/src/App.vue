@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import MarkdownIt from 'markdown-it'
 import Icon from './Icon.vue'
 import ReviewPane from './ReviewPane.vue'
+import FileRewindDialog from './FileRewindDialog.vue'
 import ApprovalCard from './ApprovalCard.vue'
 import ToolReceipt from './ToolReceipt.vue'
 import PaneResizeHandle from './PaneResizeHandle.vue'
@@ -25,6 +26,7 @@ const {
   workspaces, rows, wid, sid, detail, run, activity, submittingApproval, active, ready, connecting, reconnecting,
   error, submitBusy, archiveUnsaved, workspace, draft, model, reasoning, permissionMode, viewKey, runningHere,
   runningElsewhere, bootstrap, pick, reload, refreshModels, send, openSession, removeWorkspace, replaceWorkspaceDirectory, changeSession, approve, stop, retryDraft,
+  listFileCheckpoints, previewFileRewind, applyFileRewind,
 } = useDesktop()
 const md = new MarkdownIt({ html: false, linkify: false, typographer: false })
 md.disable(['image', 'link', 'autolink'])
@@ -68,6 +70,17 @@ const pendingTotals = computed(() => activeApproval.value?.name === 'edit_file' 
   ? pendingDiff.value ?? undefined : undefined)
 const changes = computed(() => activity.value?.changes ?? [])
 const changesAvailable = computed(() => !!activity.value || !detail.value?.history.length)
+const rewindOpen = ref(false)
+const rewindNotice = ref('')
+const rewindAvailable = computed(() => !!sid.value && detail.value?.id === sid.value && !detail.value.archived)
+const rewindDisabledReason = computed(() => {
+  if (!ready.value) return '连接本机服务后可回退文件。'
+  if (active.value || runningHere.value || submitBusy.value) return '当前回合结束后可回退文件。'
+  if (permissionMode.value === 'plan') return '切换权限模式后可回退文件。'
+  if (!detail.value?.saved || archiveUnsaved.value) return '会话保存后可回退文件。'
+  return ''
+})
+let rewindTrigger: HTMLButtonElement | undefined
 let reviewTrigger: HTMLElement | null = null
 let followDecision = ''
 const scrollPositions = new Map<string, number>()
@@ -176,6 +189,23 @@ function closePanelTab(id: string) {
   panel.close(id)
   if (!rightOpen.value) void closeReview()
 }
+function openFileRewind(event: MouseEvent) {
+  if (!rewindAvailable.value || rewindDisabledReason.value) return
+  rewindTrigger = event.currentTarget as HTMLButtonElement
+  rewindNotice.value = ''
+  rewindOpen.value = true
+}
+async function closeFileRewind() {
+  const trigger = rewindTrigger
+  rewindTrigger = undefined
+  rewindOpen.value = false
+  await nextTick()
+  if (trigger?.isConnected && !trigger.disabled) trigger.focus()
+}
+function finishFileRewind() {
+  rewindNotice.value = '已回退文件改动。'
+  void closeFileRewind()
+}
 function decide(id: string, decision: Decision) {
   if (decision !== 'deny' && reviewTab.value === 'request' && review.value?.approval?.id === id) {
     reviewId.value = id
@@ -212,7 +242,7 @@ function focusApproval() {
   document.querySelector<HTMLElement>('.approval-card .approval-details')?.focus()
 }
 function keyboard(event: KeyboardEvent) {
-  if (settingsOpen.value || event.defaultPrevented) return
+  if (settingsOpen.value || rewindOpen.value || event.defaultPrevented) return
   const modal = rightOpen.value && overlay.value ? document.querySelector('.review')
     : narrow.value && sidebar.value ? document.querySelector('.workspace-sidebar') : null
   if (event.key === 'Escape') {
@@ -270,6 +300,9 @@ watch([() => chatSizing.value.width, composerHeight], () => {
   if (follow.value && pendingScroll !== viewKey.value) latest()
 }, { flush: 'post' })
 watch(viewKey, (next, previous) => {
+  rewindOpen.value = false
+  rewindNotice.value = ''
+  rewindTrigger = undefined
   if (chat.value && previous) scrollPositions.set(previous, chat.value.scrollTop)
   pendingScroll = next
   reviewId.value = ''
@@ -443,11 +476,15 @@ onBeforeUnmount(() => {
                   :width-range="paneWidths.review"
                   :tabs="rightTabs" :selected="activeRightTab" :changes="changes" :incomplete="activity?.changes_incomplete ?? false"
                   :diff="reviewDiff" :active="reviewingActive" :busy="!!submittingApproval"
+                  :rewind-available="rewindAvailable" :rewind-disabled-reason="rewindDisabledReason" :rewind-notice="rewindNotice"
                   :available="changesAvailable" @select-tab="panel.select" @new-tab="panel.add()" @close-tab="closePanelTab"
-                  @launch-tab="launchTab" @close="closeReview"
+                  @launch-tab="launchTab" @close="closeReview" @rewind="openFileRewind"
                   @return-approval="returnApproval" @always="activeApproval && decide(activeApproval.id, 'always')"
                   @resize="applyReviewWidth" @save-width="saveReviewWidth" @reset-width="restoreReviewWidth" />
     </div>
+    <FileRewindDialog v-if="rewindOpen" :list-checkpoints="listFileCheckpoints" :preview-rewind="previewFileRewind"
+                      :apply-rewind="applyFileRewind" :disabled-reason="rewindDisabledReason"
+                      @close="closeFileRewind" @success="finishFileRewind" />
     <DesktopSettings v-if="settingsOpen" :ready="ready" :workspaces="presentedWorkspaces"
                      :change-session="changeSession" @close="closeSettings" @models-changed="refreshModels" />
   </div>

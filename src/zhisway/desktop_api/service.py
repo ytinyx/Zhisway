@@ -1,10 +1,11 @@
 import asyncio
 import json
 from collections import Counter, deque
-from contextlib import aclosing
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from pathlib import Path
+from time import monotonic
 from uuid import uuid4
 
 from ..agent.event import Phase
@@ -25,10 +26,18 @@ from ..session import list_sessions, load_session
 from ..session.list import session_info
 from ..session.manage import SessionBusy, cleanup_deleted, remove_session
 from ..session.presentation import SessionPresentation, presentation_lock
+from ..tool.file_history import HistoryError
 from ..worktree.models import WorktreeError
 from ..worktree.session import Selection
+from .file_rewind import (
+    FileRewindError,
+    FileRewindPreview,
+    file_rewind_scope,
+    history_error,
+    saved_checkpoints,
+)
 from .model_providers import ModelProviders
-from .run_changes import ObservedWrite
+from .run_changes import ObservedWrite, RunChanges
 from .runs import Approval, Run, TextRedactor
 from .workspace_files import InvalidFileDirectory, list_workspace_files
 
@@ -76,6 +85,8 @@ class DesktopService:
         self.active: Run | None = None
         self.deleting: set[tuple[str, str]] = set()
         self.closing = False
+        self.file_rewind_lock = asyncio.Lock()
+        self.file_rewind_previews: dict[str, FileRewindPreview] = {}
         self.redactions: dict[str, set[str]] = {}
 
     def secrets(self, workspace_id: str) -> tuple[str, ...]:
@@ -334,11 +345,167 @@ class DesktopService:
         )
 
     def check_session_idle(self, wid: str, sid: str) -> None:
+        if self.file_rewind_lock.locked():
+            raise RequestError(409, "busy", "正在处理文件回退。")
         run = self.active
         if run and (run.workspace_id, run.session_id) == (wid, sid):
             raise RequestError(409, "busy", "请等待该会话的回合结束。")
         if self.current and self.current[0] == (wid, sid) and self.runtime()["unsaved"]:
             raise RequestError(409, "unsaved", "该会话有未保存内容。")
+
+    @asynccontextmanager
+    async def file_rewind_operation(self, wid: str, sid: str):
+        context = self.context(wid, sid)
+        if (
+            self.active
+            or self.closing
+            or self.deleting
+            or self.file_rewind_lock.locked()
+        ):
+            raise RequestError(409, "busy", "请等待当前操作结束后再回退文件。")
+        current = (
+            self.current[1] if self.current and self.current[0] == (wid, sid) else None
+        )
+        peer = self.current[1] if self.current and self.current[0][0] == wid else None
+        if current and not current.runtime.saved:
+            raise RequestError(409, "unsaved", "该会话有未保存内容。")
+        if peer and any(
+            not task.readonly and (task.status == "running" or task.settling)
+            for task in peer.runtime.tasks.list()
+        ):
+            raise RequestError(409, "busy", "请等待后台写入任务结束后再回退文件。")
+        async with self.file_rewind_lock:
+            try:
+                yield context, current, peer
+            except FileRewindError as error:
+                raise RequestError(error.status, error.code, error.message) from None
+            except HistoryError as error:
+                failure = history_error(error)
+                raise RequestError(
+                    failure.status, failure.code, failure.message
+                ) from None
+            except WorktreeError:
+                raise RequestError(
+                    409, "file_rewind", "无法验证该会话的工作树。"
+                ) from None
+            except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+                raise RequestError(
+                    409, "file_rewind", "无法读取会话存档或完成文件回退。"
+                ) from None
+
+    async def file_checkpoints(self, wid: str, sid: str) -> list[dict]:
+        async with self.file_rewind_operation(wid, sid) as (context, _, _):
+            archive = await asyncio.to_thread(saved_checkpoints, context)
+            return public(
+                [
+                    {
+                        "id": item.identifier,
+                        "label": item.label,
+                        "timestamp": item.timestamp,
+                    }
+                    for item in reversed(archive.checkpoints)
+                ],
+                self.secrets(wid),
+            )
+
+    async def preview_file_rewind(
+        self, wid: str, sid: str, checkpoint_id: str, mode: Mode
+    ) -> dict:
+        if mode is Mode.PLAN:
+            raise RequestError(403, "permissions", "计划模式下不能回退文件。")
+        async with self.file_rewind_operation(wid, sid) as (context, current, peer):
+            secrets = self.secrets(wid)
+            async with file_rewind_scope(
+                self.workspace(wid), context, current, peer, secrets
+            ) as scope:
+                checkpoint = scope.checkpoint(checkpoint_id)
+                plan, asks = await scope.plan(checkpoint, mode)
+                now = monotonic()
+                for token, old_preview in tuple(self.file_rewind_previews.items()):
+                    if old_preview.expires_at <= now:
+                        del self.file_rewind_previews[token]
+                if len(self.file_rewind_previews) >= 64:
+                    del self.file_rewind_previews[next(iter(self.file_rewind_previews))]
+                preview_id = uuid4().hex
+                self.file_rewind_previews[preview_id] = FileRewindPreview(
+                    (wid, sid),
+                    checkpoint,
+                    mode,
+                    scope.history.session,
+                    plan,
+                    asks,
+                    now + 300,
+                )
+                return {
+                    "preview_id": preview_id,
+                    "checkpoint_id": checkpoint_id,
+                    "changes": public(
+                        [
+                            {
+                                "path": change.path,
+                                "action": (
+                                    "remove" if change.after is None else "restore"
+                                ),
+                            }
+                            for change in plan.changes
+                        ],
+                        secrets,
+                    ),
+                }
+
+    async def confirm_file_rewind(
+        self, wid: str, sid: str, preview_id: str, mode: Mode
+    ) -> dict:
+        if mode is Mode.PLAN:
+            raise RequestError(403, "permissions", "计划模式下不能回退文件。")
+        task = asyncio.create_task(self._commit_file_rewind(wid, sid, preview_id, mode))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+
+    async def _commit_file_rewind(
+        self, wid: str, sid: str, preview_id: str, mode: Mode
+    ) -> dict:
+        async with self.file_rewind_operation(wid, sid) as (context, current, peer):
+            preview = self.file_rewind_previews.get(preview_id)
+            if preview is None or not preview.matches((wid, sid), mode):
+                raise RequestError(
+                    409, "file_rewind_preview", "当前回退预览已失效，请重新预览。"
+                )
+            del self.file_rewind_previews[preview_id]
+            secrets = self.secrets(wid)
+            async with file_rewind_scope(
+                self.workspace(wid), context, current, peer, secrets
+            ) as scope:
+                checkpoint = scope.checkpoint(preview.checkpoint.identifier)
+                plan, asks = await scope.plan(checkpoint, mode)
+                if (
+                    scope.history.session != preview.context
+                    or checkpoint.file_head != preview.checkpoint.file_head
+                    or plan != preview.plan
+                    or not asks.issubset(preview.asks)
+                    or not preview.matches((wid, sid), mode)
+                ):
+                    raise RequestError(
+                        409, "file_rewind_preview", "文件状态或权限已变化，请重新预览。"
+                    )
+                if plan.changes:
+                    await scope.commit(preview, current)
+                    if (
+                        peer
+                        and peer is not current
+                        and peer.runtime.session.operation_root == scope.history.root
+                    ):
+                        peer.registry.invalidate_file_reads()
+                    for run in self.runs.values():
+                        if (run.workspace_id, run.session_id) == (wid, sid):
+                            run.changes = RunChanges(run.id)
+                return {
+                    "checkpoint_id": checkpoint.identifier,
+                    "paths": public([change.path for change in plan.changes], secrets),
+                }
 
     def update_session(
         self,
@@ -493,6 +660,8 @@ class DesktopService:
         option = options[index]
         if request.reasoning_effort and not option.reasoning:
             raise RequestError(400, "model_reasoning", "所选模型未启用推理等级。")
+        if self.file_rewind_lock.locked():
+            raise RequestError(409, "busy", "正在处理文件回退。")
         if self.active or self.closing or self.deleting:
             raise RequestError(409, "busy", "已有回合正在运行。")
         if (
@@ -849,7 +1018,8 @@ class DesktopService:
             self.stop(run)
             if run.task is not None:
                 await run.task
-        if self.current:
-            _, session = self.current
-            self.current = None
-            await session.close()
+        async with self.file_rewind_lock:
+            if self.current:
+                _, session = self.current
+                self.current = None
+                await session.close()

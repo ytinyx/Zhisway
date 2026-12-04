@@ -182,6 +182,23 @@ export type ChangeSession = (
 ) => Response<SessionRow | { removed: boolean }>
 export type Decision = 'allow' | 'deny' | 'always'
 
+export interface FileCheckpoint {
+  id: string
+  label: string
+  timestamp: number
+}
+
+export interface FileRewindPreview {
+  preview_id: string
+  checkpoint_id: string
+  changes: { path: string; action: 'restore' | 'remove' }[]
+}
+
+export interface FileRewindResult {
+  checkpoint_id: string
+  paths: string[]
+}
+
 export interface SendRequest {
   request_id: string
   model_id: number
@@ -225,6 +242,9 @@ interface Bridge {
   deleteSession(wid: string, sid: string): Response<{ removed: boolean }>
   createSession(wid: string, key: string): Response<{ id: string }>
   getSession(wid: string, sid: string): Response<SessionDetail>
+  listFileCheckpoints(wid: string, sid: string): Response<FileCheckpoint[]>
+  previewFileRewind(wid: string, sid: string, checkpointId: string, mode: PermissionMode): Response<FileRewindPreview>
+  applyFileRewind(wid: string, sid: string, previewId: string, mode: PermissionMode): Response<FileRewindResult>
   startRun(wid: string, sid: string, body: SendRequest): Response<{ run_id: string }>
   getRun(wid: string, sid: string, rid: string): Response<Run>
   subscribe(wid: string, sid: string, rid: string, cursor: number, subscription: string): Response<null>

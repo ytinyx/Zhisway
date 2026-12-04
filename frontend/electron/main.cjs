@@ -285,6 +285,11 @@ function handlers() {
   handle('createSession', (wid, requestId) =>
     backend.request(ws(wid) + '/sessions', { request_id: identifier(requestId) }))
   handle('getSession', (wid, sid) => backend.request(session(wid, sid)))
+  handle('listFileCheckpoints', (wid, sid) => backend.request(session(wid, sid) + '/checkpoints'))
+  handle('previewFileRewind', (wid, sid, checkpointId, mode) =>
+    backend.request(session(wid, sid) + '/file-rewind/preview', { checkpoint_id: identifier(checkpointId), mode }))
+  handle('applyFileRewind', (wid, sid, previewId, mode) => workspaceOperation(() =>
+    backend.request(session(wid, sid) + '/file-rewind', { preview_id: identifier(previewId), mode })))
   handle('renameSession', (wid, sid, title) => {
     if (typeof title !== 'string') throw Error('Invalid title')
     return backend.request(session(wid, sid), { title }, 'PATCH')

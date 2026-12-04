@@ -5,6 +5,7 @@ const operations = ['bootstrap', 'pickWorkspace', 'reloadWorkspace', 'removeWork
   'setDefaultModel', 'getWorkspace', 'listWorkspaceFiles',
   'pickWorkspaceDirectory', 'replaceWorkspaceDirectory', 'listSessions', 'createSession',
   'getSession', 'renameSession', 'setSessionArchived', 'deleteSession', 'startRun', 'getRun',
+  'listFileCheckpoints', 'previewFileRewind', 'applyFileRewind',
   'subscribe', 'unsubscribe', 'approve', 'stop', 'runtime']
 const bridge = Object.fromEntries(operations.map(name => [name, (...args) =>
   ipcRenderer.invoke('desktop:' + name, ...args)]))

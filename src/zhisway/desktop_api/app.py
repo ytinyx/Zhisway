@@ -17,6 +17,7 @@ from pydantic import (
     field_validator,
 )
 
+from ..permission import parse_mode
 from ..session.presentation import validate_title
 from .model_providers import (
     CatalogError,
@@ -38,6 +39,19 @@ class RegisterWorkspaceRequest(WorkspaceRequest):
 
 class KeyedRequest(BaseModel):
     request_id: str = Field(min_length=1, max_length=128)
+
+
+class FileRewindRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    mode: Literal["default", "acceptEdits", "plan", "bypassPermissions"] = "default"
+
+
+class PreviewFileRewindRequest(FileRewindRequest):
+    checkpoint_id: str = Field(pattern=r"^[0-9a-f]{12}$")
+
+
+class ConfirmFileRewindRequest(FileRewindRequest):
+    preview_id: str = Field(pattern=r"^[0-9a-f]{32}$")
 
 
 class StartRequest(KeyedRequest):
@@ -187,6 +201,22 @@ def create_app(token: str, *, profile_dir: Path | None = None) -> FastAPI:
     @app.delete(session)
     async def delete(wid: str, sid: str):
         return await service.delete_session(wid, sid)
+
+    @app.get(session + "/checkpoints")
+    async def file_checkpoints(wid: str, sid: str):
+        return await service.file_checkpoints(wid, sid)
+
+    @app.post(session + "/file-rewind/preview")
+    async def preview_file_rewind(wid: str, sid: str, body: PreviewFileRewindRequest):
+        return await service.preview_file_rewind(
+            wid, sid, body.checkpoint_id, parse_mode(body.mode)[0]
+        )
+
+    @app.post(session + "/file-rewind")
+    async def confirm_file_rewind(wid: str, sid: str, body: ConfirmFileRewindRequest):
+        return await service.confirm_file_rewind(
+            wid, sid, body.preview_id, parse_mode(body.mode)[0]
+        )
 
     @app.post(session + "/runs")
     async def start(wid: str, sid: str, body: StartRequest):

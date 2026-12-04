@@ -415,6 +415,32 @@ export function useDesktop() {
     draft.value = run.value.effects_possible ? '' : retryText || run.value.timeline.find(item => item.type === 'user.message')?.text || ''
   }
 
+  function listFileCheckpoints() {
+    return bridge.listFileCheckpoints(wid.value, sid.value)
+  }
+
+  function previewFileRewind(checkpointId: string) {
+    return bridge.previewFileRewind(wid.value, sid.value, checkpointId, permissionMode.value)
+  }
+
+  async function applyFileRewind(previewId: string) {
+    const revision = viewRevision.value
+    const workspaceId = wid.value
+    const sessionId = sid.value
+    const result = await bridge.applyFileRewind(workspaceId, sessionId, previewId, permissionMode.value)
+    if (result.ok && viewRevision.value === revision) {
+      if (run.value) run.value = { ...run.value, changes: [], changes_incomplete: false }
+      if (retained.value) retained.value = { ...retained.value, changes: [], changes_incomplete: false }
+      const updated = await bridge.getSession(workspaceId, sessionId).catch(() => null)
+      if (updated?.ok && viewRevision.value === revision) {
+        detail.value = updated.value
+        run.value = updated.value.run
+        if (retained.value?.id !== updated.value.activity_run_id) retained.value = null
+      }
+    }
+    return result
+  }
+
   onMounted(() => {
     if (bridge) {
       removeListener = bridge.onEvent(delivered)
@@ -433,5 +459,6 @@ export function useDesktop() {
     workspaces, rows, wid, sid, detail, run, activity, submittingApproval, active, ready, connecting, reconnecting, error,
     submitBusy, archiveUnsaved, workspace, draft, model, reasoning, permissionMode, viewKey, runningHere, runningElsewhere,
     bootstrap, pick, reload, refreshModels, send, openSession, removeWorkspace, replaceWorkspaceDirectory, changeSession, approve, stop, retryDraft,
+    listFileCheckpoints, previewFileRewind, applyFileRewind,
   }
 }

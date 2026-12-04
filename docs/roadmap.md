@@ -26,6 +26,8 @@ Zhisway 提供终端版和 Windows 桌面版，两端复用同一 Python 核心�
 | 16 桌面审批与变更 | 输入框上方审批、工具执行回执与右侧本轮实际变更。 | [设计](superpowers/sprint-16-桌面审批与变更/设计.md) · [实施计划](superpowers/sprint-16-桌面审批与变更/实施计划.md) · [验收记录](superpowers/sprint-16-桌面审批与变更/验收记录.md) | 真实 Electron 与本机模拟模型核对 18 项。两行审批卡、长差异与实际写入已用三文件混合裁决复验。紧凑目录和三条面板分隔线已用 16 文件实机核对，覆盖滚动、差异切换与窄窗拖动。聊天内容区可独立伸缩。输入区悬浮和细滚动条已用长对话实机复验。侧栏摘要、工作区操作、放大镜搜索和会话菜单右侧展开已通过 Electron 回归。Plan 与权限模式归入下一阶段。 |
 | 17 桌面权限模式 | 输入框权限菜单切换四档，每轮使用发送时所选的模式。 | [设计](superpowers/sprint-17-桌面权限模式/设计.md) · [实施计划](superpowers/sprint-17-桌面权限模式/实施计划.md) · [验收记录](superpowers/sprint-17-桌面权限模式/验收记录.md) | Windows Electron 与本机模拟模型通过四档审批、写入、只读工具和命令执行回归。桌面 API 验证旧请求、非法模式和重试。真实模型端点待复验。 |
 | 18 右侧工作区标签 | 可同时打开文件和变更标签。文件按当前工作区浏览，变更沿用原有差异和审批入口。 | [设计](superpowers/sprint-18-右侧工作区标签/设计.md) · [实施计划](superpowers/sprint-18-右侧工作区标签/实施计划.md) · [验收记录](superpowers/sprint-18-右侧工作区标签/验收记录.md) | 目录浏览、键盘切换、标签状态及窄窗回退通过 Windows Electron 验证。目录限制有桌面 API 回归。 |
+| 19 桌面连接器 | 在设置中切换内置工具、登记和授权工作区 MCP、查看和导入 Skill。 | [设计](superpowers/sprint-19-桌面连接器/设计.md) · [实施计划](superpowers/sprint-19-桌面连接器/实施计划.md) | Electron 验证三页交互及导入。本机 stdio 服务与模拟模型完成真实工具调用，Skill 激活和文件审批回归通过。第三方 MCP 与真实模型联调待验 · [验收记录](superpowers/sprint-19-桌面连接器/验收记录.md) |
+| 20 桌面文件回退 | 在右侧「变更」选择会话检查点，预览并确认受管文件回退，保留对话。 | [设计](superpowers/sprint-20-桌面文件回退/设计.md) · [实施计划](superpowers/sprint-20-桌面文件回退/实施计划.md) · [验收记录](superpowers/sprint-20-桌面文件回退/验收记录.md) | Windows Electron 与本机模拟模型通过取消、重启后回退以及对话保留。Python 51 项定向回归通过。真实模型端点未复跑。 |
 
 第一阶段的基础对话通过两套 SDK 的联调和 DeepSeek 的真实对话验收。Windows Terminal 的组合键、退出清理、缩放、滚轮和退出后的原生回滚由用户完成实机复验。
 

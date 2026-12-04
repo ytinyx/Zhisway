@@ -14,6 +14,7 @@ const props = defineProps<{
   approval?: Approval; decision?: string; overlay: boolean
   workspace: Workspace; tabs: WorkspaceTab[]; selected: string
   changes: FileChange[]; incomplete: boolean; available: boolean
+  rewindAvailable: boolean; rewindDisabledReason: string; rewindNotice: string
   diff?: FileDiff | null; active: boolean; busy: boolean
   widthRange: ReturnType<typeof resolvePaneWidths>['review']
 }>()
@@ -21,6 +22,7 @@ const emit = defineEmits<{
   close: []; selectTab: [id: string]; newTab: []; closeTab: [id: string]
   launchTab: [id: string, kind: 'files' | 'changes']; returnApproval: []; always: []
   resize: [width: number]; saveWidth: []; resetWidth: []
+  rewind: [event: MouseEvent]
 }>()
 const wide = computed(() => props.widthRange.width > props.widthRange.defaultWidth)
 const launchOptions = [
@@ -121,7 +123,9 @@ const status = computed(() => {
         </button>
       </div>
       <WorkspaceFilesPane v-else-if="tab.kind === 'files'" :workspace="workspace" />
-      <RunChangesPane v-else-if="tab.kind === 'changes'" v-bind="{ changes, incomplete, available }" />
+      <RunChangesPane v-else-if="tab.kind === 'changes'"
+                      v-bind="{ changes, incomplete, available, rewindAvailable, rewindDisabledReason, rewindNotice }"
+                      @rewind="emit('rewind', $event)" />
       <div v-else-if="approval" :key="approval.id" class="review-body request-review">
         <header class="review-file">
           <Icon :name="path ? 'doc' : 'code'" />
