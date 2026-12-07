@@ -56,7 +56,9 @@ def _url_ok(value: str) -> bool:
         return False
 
 
-def _server(name: str, entry: Any) -> ServerConfig | None:
+def parse_server(
+    name: str, entry: Any, *, warn_missing_variables: bool = True
+) -> ServerConfig | None:
     if not isinstance(entry, dict):
         return None
     kind = entry.get("type")
@@ -97,8 +99,9 @@ def _server(name: str, entry: Any) -> ServerConfig | None:
             key: _VARIABLE.sub(expand, value) for key, value in source.items()
         }
 
-    for key in sorted(missing):
-        warn(f"{name} 引用了未定义的环境变量 {key}")
+    if warn_missing_variables:
+        for key in sorted(missing):
+            warn(f"{name} 引用了未定义的环境变量 {key}")
     return ServerConfig(
         kind,
         command,
@@ -110,7 +113,9 @@ def _server(name: str, entry: Any) -> ServerConfig | None:
     )
 
 
-def load_config(root: Path, *, user_home: Path | None = None) -> Config:
+def load_config_layers(
+    root: Path, *, user_home: Path | None = None
+) -> tuple[dict, dict]:
     if user_home is None:
         try:
             user_home = Path.home()
@@ -120,11 +125,20 @@ def load_config(root: Path, *, user_home: Path | None = None) -> Config:
         _read_layer(user_home / ".zhisway/config.yaml", "用户级") if user_home else {}
     )
     project = _read_layer(root / ".zhisway.yaml", "项目级")
+    return user, project
+
+
+def valid_server_name(name: object) -> bool:
+    return isinstance(name, str) and _VALID_NAME.fullmatch(name) is not None
+
+
+def load_config(root: Path, *, user_home: Path | None = None) -> Config:
+    user, project = load_config_layers(root, user_home=user_home)
     servers = {}
     for name, entry in (user | project).items():
-        if not isinstance(name, str) or _VALID_NAME.fullmatch(name) is None:
+        if not valid_server_name(name):
             warn("跳过名称无效的 MCP 服务")
-        elif (config := _server(name, entry)) is not None:
+        elif (config := parse_server(name, entry)) is not None:
             servers[name] = config
         else:
             warn(f"跳过字段无效的 MCP 服务 {name}")

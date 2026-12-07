@@ -8,6 +8,7 @@ import io
 import re
 import shutil
 import stat
+import zlib
 from contextlib import suppress
 from dataclasses import dataclass
 from html.parser import HTMLParser
@@ -19,7 +20,7 @@ from zipfile import BadZipFile, ZipFile
 import httpx
 
 from ..storage import try_file_lock
-from .parser import Skill, SkillError, parse_skill
+from .parser import MAX_MANIFEST, Skill, SkillError, parse_skill
 
 MAX_DOWNLOAD = 8 * 1024 * 1024
 MAX_EXPANDED = 16 * 1024 * 1024
@@ -136,6 +137,25 @@ def _zip(data: bytes) -> dict[tuple[str, ...], bytes]:
             if not entry.is_dir():
                 files[parts] = archive.read(entry)
     return _package(files)
+
+
+def local_package(filename: str, data: bytes) -> dict[tuple[str, ...], bytes]:
+    """Read a chosen local package using the same path and size checks as downloads."""
+    if not data or len(data) > MAX_DOWNLOAD:
+        raise SkillError("技能包为空或超过大小上限")
+    name = filename.casefold()
+    if name == "skill.md":
+        if len(data) > MAX_MANIFEST:
+            raise SkillError("SKILL.md 超过容量上限")
+        return {("SKILL.md",): data}
+    if not name.endswith(".zip"):
+        raise SkillError("请选择 SKILL.md 或 ZIP 技能包")
+    try:
+        return _zip(data)
+    except SkillError:
+        raise
+    except (BadZipFile, EOFError, RuntimeError, OSError, ValueError, zlib.error):
+        raise SkillError("无法读取 ZIP 技能包") from None
 
 
 class _Links(HTMLParser):

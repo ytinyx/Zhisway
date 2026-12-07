@@ -279,7 +279,7 @@ class Manager:
                         discovered.prompts = await discover_prompts(
                             session,
                             name,
-                            _secrets(server.config),
+                            server_secrets(server.config),
                         )
             except Exception:  # noqa: BLE001
                 if server.connection.ready.done():
@@ -423,7 +423,7 @@ class Manager:
     ) -> None:
         failure = "无法建立传输"
         try:
-            secrets = _secrets(config)
+            secrets = server_secrets(config)
             async with (
                 _transport(config, self._work_dir) as streams,
                 _DiscoverySession(
@@ -529,7 +529,7 @@ class Manager:
                     task.cancel()
 
 
-def _secrets(config: ServerConfig) -> tuple[str, ...]:
+def server_secrets(config: ServerConfig) -> tuple[str, ...]:
     return tuple(
         sorted(
             {
