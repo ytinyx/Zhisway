@@ -4,6 +4,10 @@ Zhisway 提供终端版和 Windows 桌面版，两端复用同一 Python 核心�
 
 ## 功能与验收进度
 
+当前源码按目录分工。桌面界面和 Electron 宿主位于 [frontend/](../frontend/)，本机服务入口和两端共用的 Python 包位于 [backend/](../backend/)。Python 源码入口为 [backend/src/zhisway/](../backend/src/zhisway/)。
+
+复验旧提交时使用该提交中的目录和命令。早期阶段的历史快照及验收记录中，Python 包的原始路径为 `src/zhisway/`。
+
 实施计划给出任务顺序与预期结果。实际交付进度及仍待验证的场景见下表和各阶段验收记录。复跑自动化测试前，在仓库根目录运行 `uv sync --locked` 安装依赖。
 
 | 阶段 | 交付目标 | 技术文档 | 实际进度 |

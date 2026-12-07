@@ -109,7 +109,7 @@ if find_spec("httpx2") is not None:
     install_fixture_route(httpx2.AsyncClient)
 
 port = ${port}
-sys.path.insert(0, ${JSON.stringify(path.join(source, 'src'))})
+sys.path.insert(0, ${JSON.stringify(path.join(source, 'backend', 'src'))})
 runpy.run_path(${JSON.stringify(path.join(source, 'backend', 'serve.py'))}, run_name="__main__")
 `)
   return _electron.launch({

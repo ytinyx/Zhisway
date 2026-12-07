@@ -408,4 +408,6 @@ uv run --locked python -m common.eval_harness --evalset evalset_public.jsonl --m
 
 ## 项目文档
 
+桌面界面和 Electron 宿主位于 [frontend/](frontend/)。本机服务入口位于 [backend/serve.py](backend/serve.py)，桌面 API、终端入口和共用 Python 核心位于 [backend/src/zhisway/](backend/src/zhisway/)。源码开发时可从仓库根目录安装依赖并启动。
+
 [项目路线图](docs/roadmap.md)汇总各阶段的交付范围和验收进度。可从仓库根目录运行 `uv run --locked pytest -q` 复验自动化用例。
