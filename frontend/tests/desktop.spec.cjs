@@ -1738,3 +1738,5 @@ require('./chat-layout-case.cjs')({ button, fixtureWorkspace, pick, send, wait }
 require('./connector-settings-case.cjs')({ button, fixtureWorkspace, pick, pilot, send, wait })
 require('./subagent-case.cjs')({ button, fixtureWorkspace, pick, pilot, wait })
 require('./team-case.cjs')({ button, fixtureWorkspace, pick, pilot, send, wait })
+require('./conversation-usage-case.cjs')({ button, fixtureWorkspace, pick, pilot, wait })
+require('./runtime-logs-case.cjs')({ button, fixtureWorkspace, pick, pilot, send, wait })

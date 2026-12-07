@@ -3,21 +3,25 @@ import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import ConnectorSettings from './ConnectorSettings.vue'
 import Icon from './Icon.vue'
 import ModelProviderSettings from './ModelProviderSettings.vue'
+import RuntimeLogsPane from './RuntimeLogsPane.vue'
 import SessionManagementDialog from './SessionManagementDialog.vue'
-import type { ChangeSession, SessionRow } from './protocol'
+import type { ChangeSession, Run, SessionDetail, SessionRow } from './protocol'
 import type { PresentedWorkspace } from './workspacePresentation'
 
 const props = defineProps<{
   ready: boolean; workspaces: PresentedWorkspace[]; workspaceId: string; changeSession: ChangeSession;
+  detail?: SessionDetail | null; activity?: Run | null;
 }>()
 const emit = defineEmits<{ close: []; 'models-changed': [] }>()
 const sections = [
   { id: 'models', label: '模型', icon: 'database', description: '管理模型供应商，并选择默认用于聊天的模型。' },
   { id: 'connectors', label: '连接器', icon: 'link', description: '管理聊天中可用的工具、MCP 服务和技能。' },
+  { id: 'logs', label: '运行日志', icon: 'doc', description: '' },
   { id: 'archived', label: '已归档会话', icon: 'archive', description: '恢复后，会话将回到所属工作区。' },
 ] as const
 const section = ref<typeof sections[number]['id']>('models')
 const currentSection = computed(() => sections.find(item => item.id === section.value) ?? sections[0])
+const workspaceLabel = computed(() => props.workspaces.find(item => item.id === props.workspaceId)?.label)
 const saving = ref(false)
 const dialog = ref<HTMLDialogElement>()
 const heading = ref<HTMLHeadingElement>()
@@ -168,7 +172,8 @@ onMounted(() => {
     <section class="settings-content" aria-labelledby="settings-page-title">
       <header class="settings-header">
         <h1 id="settings-page-title" ref="heading" tabindex="-1">{{ currentSection.label }}</h1>
-        <p v-if="currentSection.description">{{ currentSection.description }}</p>
+        <p v-if="section === 'logs' && workspaceLabel">工作区 {{ workspaceLabel }}</p>
+        <p v-else-if="currentSection.description">{{ currentSection.description }}</p>
       </header>
       <div v-if="section === 'models'" class="settings-body">
         <ModelProviderSettings :ready="ready" @busy-change="saving = $event" @changed="emit('models-changed')" />
@@ -177,6 +182,8 @@ onMounted(() => {
         <ConnectorSettings :ready="ready" :workspaces="workspaces" :workspace-id="workspaceId"
                            @busy-change="saving = $event" />
       </div>
+      <RuntimeLogsPane v-else-if="section === 'logs'" :ready="ready" :workspace-id="workspaceId"
+                       :detail="detail ?? null" :activity="activity ?? null" />
       <div v-else class="settings-body" :aria-busy="loading">
         <p ref="status" class="archive-note" role="status" tabindex="-1">{{ loading ? '正在读取已归档会话…' : notice }}</p>
         <p v-if="!ready" class="archive-note archive-error" role="alert">本机服务连接已中断，关闭设置后可重新连接。</p>

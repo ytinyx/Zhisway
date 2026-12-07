@@ -15,6 +15,7 @@ import SideChatDeleteDialog from './SideChatDeleteDialog.vue'
 import AgentTeamsDialog from './AgentTeamsDialog.vue'
 import ComposerModelPicker from './ComposerModelPicker.vue'
 import ComposerPermissionPicker from './ComposerPermissionPicker.vue'
+import ConversationUsageBar from './ConversationUsageBar.vue'
 import { useWorkspacePresentation } from './workspacePresentation'
 import { usePaneSize } from './paneSizePreference'
 import { resolvePaneWidths } from './paneWidths'
@@ -70,6 +71,7 @@ const sendDisabled = computed(() => {
   if (runningHere.value) return run.value?.status === 'stopping'
   return !draft.value.trim() || model.value < 0 || submitBusy.value || runningElsewhere.value || !ready.value
 })
+const conversationStats = computed(() => run.value?.stats ?? detail.value?.stats)
 const sidebarButton = ref<HTMLButtonElement>()
 const settingsTrigger = ref<HTMLButtonElement>()
 const settingsOpen = ref(false)
@@ -705,6 +707,7 @@ onBeforeUnmount(() => {
                   <button class="send" type="submit" :aria-label="runningHere ? '停止本轮' : '发送消息'" :title="runningHere ? '停止本轮' : '发送消息'"
                           :disabled="sendDisabled"><Icon :name="runningHere ? 'stop' : 'send'" /></button>
                 </div>
+                <ConversationUsageBar v-if="sid && chatSizing.width > 300" :key="viewKey" :stats="conversationStats" />
               </div>
               <small v-if="detail?.model && workspace.models.find(item => item.id === model)?.model !== detail.model" class="archived-model">存档模型 {{ detail.model }} · 续写使用当前所选模型</small>
             </form>
@@ -739,7 +742,7 @@ onBeforeUnmount(() => {
                       :apply-rewind="applyFileRewind" :disabled-reason="rewindDisabledReason"
                       @close="closeFileRewind" @success="finishFileRewind" />
     <DesktopSettings v-if="settingsOpen" :ready="ready" :workspaces="presentedWorkspaces" :workspace-id="wid"
-                     :change-session="changeSession"
+                     :detail="detail" :activity="activity" :change-session="changeSession"
                      @close="closeSettings" @models-changed="refreshModels" />
     <SubagentDialog v-if="subagentOpen" :ready="ready" :workspace-id="wid"
                     :workspace-name="workspace ? workspacePresentation.label(workspace) : ''"
