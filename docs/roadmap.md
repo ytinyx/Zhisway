@@ -29,12 +29,25 @@ Zhisway 提供终端版和 Windows 桌面版，两端复用同一 Python 核心�
 | 15 桌面版基础 | Windows Electron 源码入口，原生工作区选择、流式对话、审阅审批、停止和 JSONL 恢复。桌面设置支持自定义模型供应商和默认模型。 | [设计](superpowers/sprint-15-桌面版基础/设计.md) · [实施计划](superpowers/sprint-15-桌面版基础/实施计划.md) | 18 项逐项记录。真实 Electron 配本机模拟端点完成核心闭环，OpenAI 与 Anthropic 兼容端点均实测读改和重启续写。两个终端入口通过 ConPTY，部分人工交互待复验。旧版字号对照通过 Windows Electron 检查。桌面供应商的加密保存、重启恢复、模型路由与推理等级已通过 Electron 和本机模拟端点验收，新设置入口的真实端点待复验 · [验收记录](superpowers/sprint-15-桌面版基础/验收记录.md) |
 | 16 桌面审批与变更 | 输入框上方审批、工具执行回执与右侧本轮实际变更。 | [设计](superpowers/sprint-16-桌面审批与变更/设计.md) · [实施计划](superpowers/sprint-16-桌面审批与变更/实施计划.md) · [验收记录](superpowers/sprint-16-桌面审批与变更/验收记录.md) | 真实 Electron 与本机模拟模型核对 18 项。两行审批卡、长差异与实际写入已用三文件混合裁决复验。紧凑目录和三条面板分隔线已用 16 文件实机核对，覆盖滚动、差异切换与窄窗拖动。聊天内容区可独立伸缩。输入区悬浮和细滚动条已用长对话实机复验。侧栏摘要、工作区操作、放大镜搜索和会话菜单右侧展开已通过 Electron 回归。Plan 与权限模式归入下一阶段。 |
 | 17 桌面权限模式 | 输入框权限菜单切换四档，每轮使用发送时所选的模式。 | [设计](superpowers/sprint-17-桌面权限模式/设计.md) · [实施计划](superpowers/sprint-17-桌面权限模式/实施计划.md) · [验收记录](superpowers/sprint-17-桌面权限模式/验收记录.md) | Windows Electron 与本机模拟模型通过四档审批、写入、只读工具和命令执行回归。桌面 API 验证旧请求、非法模式和重试。真实模型端点待复验。 |
-| 18 右侧工作区标签 | 可同时打开文件和变更标签。文件按当前工作区浏览，变更沿用原有差异和审批入口。 | [设计](superpowers/sprint-18-右侧工作区标签/设计.md) · [实施计划](superpowers/sprint-18-右侧工作区标签/实施计划.md) · [验收记录](superpowers/sprint-18-右侧工作区标签/验收记录.md) | 目录浏览、键盘切换、标签状态及窄窗回退通过 Windows Electron 验证。目录限制有桌面 API 回归。 |
+| 18 右侧工作区标签 | 可打开文件、变更和侧边聊天标签，可收起右栏并保留标签内容。 | [设计](superpowers/sprint-18-右侧工作区标签/设计.md) · [实施计划](superpowers/sprint-18-右侧工作区标签/实施计划.md) · [验收记录](superpowers/sprint-18-右侧工作区标签/验收记录.md) | 目录浏览、键盘切换和窄窗回退通过 Electron 验证。侧边聊天入口与关闭确认见 [Sprint 21 验收记录](superpowers/sprint-21-桌面子智能体/验收记录.md)。 |
 | 19 桌面连接器 | 在设置中切换内置工具、登记和授权工作区 MCP、查看和导入 Skill。 | [设计](superpowers/sprint-19-桌面连接器/设计.md) · [实施计划](superpowers/sprint-19-桌面连接器/实施计划.md) | Electron 验证三页交互及导入。本机 stdio 服务与模拟模型完成真实工具调用，Skill 激活和文件审批回归通过。第三方 MCP 与真实模型联调待验 · [验收记录](superpowers/sprint-19-桌面连接器/验收记录.md) |
 | 20 桌面文件回退 | 在右侧「变更」选择会话检查点，预览并确认受管文件回退，保留对话。 | [设计](superpowers/sprint-20-桌面文件回退/设计.md) · [实施计划](superpowers/sprint-20-桌面文件回退/实施计划.md) · [验收记录](superpowers/sprint-20-桌面文件回退/验收记录.md) | Windows Electron 与本机模拟模型通过取消、重启后回退以及对话保留。Python 51 项定向回归通过。真实模型端点未复跑。 |
+| 21 桌面子智能体 | 具名前台派发可带入主对话快照。右侧栏可直接创建持久化侧边聊天，与主对话独立保存历史并并行回复。 | [设计](superpowers/sprint-21-桌面子智能体/设计.md) · [实施计划](superpowers/sprint-21-桌面子智能体/实施计划.md) | Windows Electron 和本机模拟模型验证空会话直聊、子智能体 Fork、重启续聊、并行回复和分支删除。真实供应商端点待实测 · [验收记录](superpowers/sprint-21-桌面子智能体/验收记录.md) |
+| 22 桌面团队协作 | 左栏支持建队、工作树队员、任务板、邮箱、Plan 与工具审批、暂停和恢复。 | [设计](superpowers/sprint-22-桌面团队协作/设计.md) · [实施计划](superpowers/sprint-22-桌面团队协作/实施计划.md) | 使用 Electron、本机模拟模型与临时 Git 仓库验证建队、派员、报告和任务板。API 覆盖跨端点审批与未提交改动保护 · [验收记录](superpowers/sprint-22-桌面团队协作/验收记录.md) |
 | 23 桌面推理展示 | 复用旧版折叠区块，显示实际处理状态。官方 DeepSeek 与小米 MiMo 返回可展示推理文本时可展开。 | [设计](superpowers/sprint-23-桌面推理展示/设计.md) · [实施计划](superpowers/sprint-23-桌面推理展示/实施计划.md) | Windows Electron 与本机模拟接口验证显示和会话切换，Python 覆盖端点、脱敏与截断。真实供应商端点待复验 · [验收记录](superpowers/sprint-23-桌面推理展示/验收记录.md) |
-| 24 桌面处理过程 | 每轮一个连续计时器，结束后显示响应耗时。工具回执使用简短动作与目标，支持展开和读取分组。 | [设计](superpowers/sprint-24-桌面处理过程/设计.md) · [实施计划](superpowers/sprint-24-桌面处理过程/实施计划.md) | Windows Electron 与本机模拟模型验证持续计时及界面刷新，Python 覆盖回合计时和终止边界 · [验收记录](superpowers/sprint-24-桌面处理过程/验收记录.md) |
+| 24 桌面处理过程 | 显示整轮计时、工具回执和会话统计。「设置 → 运行日志」按 `run_id` 展开模型请求、工具、审批和续答，查看每步耗时与错误，可在重启后按会话或工作区查询。 | [设计](superpowers/sprint-24-桌面处理过程/设计.md) · [实施计划](superpowers/sprint-24-桌面处理过程/实施计划.md) | Windows Electron 与本机模拟模型验证计时、统计、工具失败、续答和重启后回合查询。Python 覆盖持久化、并发隔离、协议失败及重新压缩后续答。真实模型端点的统计和界面待复验 · [验收记录](superpowers/sprint-24-桌面处理过程/验收记录.md) |
+| 25 桌面对话委派 | 对话直接派子智能体或组队、分工和记录共享任务，队员回报后 Lead 可以自动续写。 | [设计](superpowers/sprint-25-桌面对话委派/设计.md) · [实施计划](superpowers/sprint-25-桌面对话委派/实施计划.md) | Windows Electron 与本机模拟模型验证一条消息组队、两名队员读取、Lead 自动汇总。桌面 API 覆盖文件审批、草稿暂缓所用的只读探测、Plan 限制、回报去重和失败重试。真实供应商端点待验 · [验收记录](superpowers/sprint-25-桌面对话委派/验收记录.md) |
+| 26 桌面对话排版 | 按顺序折叠推理和工具步骤，使用独立的 Markdown 组件排版正文。 | [设计](superpowers/sprint-26-桌面对话排版/设计.md) · [实施计划](superpowers/sprint-26-桌面对话排版/实施计划.md) | Windows Electron 用本机模拟模型验证步骤顺序、审批、整轮计时、会话切换及 650 像素窄窗滚动。复查覆盖空白回复、多工具取消和引用式链接，35 项前端非图形测试及 15 项桌面 API 定向测试通过 · [验收记录](superpowers/sprint-26-桌面对话排版/验收记录.md) |
+| 27 桌面技能补全 | 输入 `/` 查看当前工作区的技能，选择、补充参数并发送。 | [设计](superpowers/sprint-27-桌面技能补全/设计.md) · [实施计划](superpowers/sprint-27-桌面技能补全/实施计划.md) | Windows Electron 用本机模拟模型验证筛选、键鼠、工作区切换及实际技能入参。后端回归覆盖 Plan、隔离技能和审批 · [验收记录](superpowers/sprint-27-桌面技能补全/验收记录.md) |
+| 28 桌面手动压缩 | 在 `/` 菜单中或直接执行 `/compact`，显示估算 Token、支持停止和摘要恢复。 | [设计](superpowers/sprint-28-桌面手动压缩/设计.md) · [实施计划](superpowers/sprint-28-桌面手动压缩/实施计划.md) | Electron 用本机模拟模型验证菜单、停止、别名重试、Token 结果及摘要续聊。60 项 Python 定向回归、43 项前端非图形测试通过 · [验收记录](superpowers/sprint-28-桌面手动压缩/验收记录.md) |
+| 29 桌面内置命令 | 在命令菜单执行 `/clear`、`/status` 和 `/resume`，新建、查看及恢复会话。 | [设计](superpowers/sprint-29-桌面内置命令/设计.md) · [实施计划](superpowers/sprint-29-桌面内置命令/实施计划.md) | Electron 使用本机模拟模型验证旧存档保留、状态数据、按标题恢复和工作区隔离。45 项前端非图形和 11 项后端定向测试通过 · [验收记录](superpowers/sprint-29-桌面内置命令/验收记录.md) |
 
 第一阶段的基础对话通过两套 SDK 的联调和 DeepSeek 的真实对话验收。Windows Terminal 的组合键、退出清理、缩放、滚轮和退出后的原生回滚由用户完成实机复验。
 
 模型调用日志通过两种协议的模拟测试，以及 DeepSeek Chat Completions 的两轮成功和一次失败实测。第二阶段工具联调已取得 DeepSeek Anthropic Messages 兼容端点的真实用量。Windows Terminal 图形窗口的工具回滚待复验。[日志验收](superpowers/sprint-01-终端流式对话/验收记录.md#模型调用日志验收)
+
+## 2026-12-07 集成复验
+
+Windows 下使用独立的临时用户目录复验，Python 全量测试通过 857 项，前端与 Electron 测试通过 72 项。前端生产构建和 Python 源码包、Wheel 构建均通过。桌面会话的流式回复、审批、停止和重启续聊经实际 Electron 与本机模拟模型验证。
+
+真实模型端点和第三方 MCP 联调的进度参见各阶段验收记录。[工作区数据存储方案](superpowers/specs/2026-12-04-workspace-storage-design.md)仍待集成到主分支。
