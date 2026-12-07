@@ -78,8 +78,10 @@ async function openChanges(page) {
 }
 
 async function send(page, text) {
-  await page.getByRole('textbox', { name: '输入消息' }).fill(text)
-  await page.getByRole('textbox', { name: '输入消息' }).press('Enter')
+  const input = page.getByRole('textbox', { name: '输入消息' })
+  await input.fill(text)
+  await button(page, '发送消息').click({ trial: true })
+  await input.press('Enter')
 }
 
 const modelSettings = page => page.getByRole('dialog', { name: '模型设置', exact: true })
@@ -580,7 +582,6 @@ test('Windows Electron selects, streams, audits, approves, stops, and resumes th
     await wait(page, '占位值 [redacted] <img src=x onerror=alert(1)> 字符。')
     assert.equal(await page.locator('.assistant img').count(), 0)
     assert.equal(await page.locator('body').innerText().then(text => text.includes('fixture-token-secret')), false)
-    await button(page, '发送消息').waitFor()
     await send(page, '慢速退出测试')
     await wait(page, '正在逐字输出')
     await app.evaluate(({ BrowserWindow, dialog }) => {
