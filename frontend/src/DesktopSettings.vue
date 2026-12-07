@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import ConnectorSettings from './ConnectorSettings.vue'
 import Icon from './Icon.vue'
 import ModelProviderSettings from './ModelProviderSettings.vue'
 import SessionManagementDialog from './SessionManagementDialog.vue'
@@ -12,6 +13,7 @@ const props = defineProps<{
 const emit = defineEmits<{ close: []; 'models-changed': [] }>()
 const sections = [
   { id: 'models', label: '模型', icon: 'database', description: '管理模型供应商，并选择默认用于聊天的模型。' },
+  { id: 'connectors', label: '连接器', icon: 'link', description: '管理聊天中可用的工具、MCP 服务和技能。' },
   { id: 'archived', label: '已归档会话', icon: 'archive', description: '恢复后，会话将回到所属工作区。' },
 ] as const
 const section = ref<typeof sections[number]['id']>('models')
@@ -170,6 +172,10 @@ onMounted(() => {
       </header>
       <div v-if="section === 'models'" class="settings-body">
         <ModelProviderSettings :ready="ready" @busy-change="saving = $event" @changed="emit('models-changed')" />
+      </div>
+      <div v-else-if="section === 'connectors'" class="settings-body">
+        <ConnectorSettings :ready="ready" :workspaces="workspaces" :workspace-id="workspaceId"
+                           @busy-change="saving = $event" />
       </div>
       <div v-else class="settings-body" :aria-busy="loading">
         <p ref="status" class="archive-note" role="status" tabindex="-1">{{ loading ? '正在读取已归档会话…' : notice }}</p>

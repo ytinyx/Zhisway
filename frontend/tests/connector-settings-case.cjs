@@ -1,0 +1,92 @@
+const assert = require('node:assert/strict')
+const { test } = require('node:test')
+const fs = require('node:fs/promises')
+const os = require('node:os')
+const path = require('node:path')
+const { modelFixture } = require('./model_fixture.cjs')
+
+module.exports = ({ button, fixtureWorkspace, pick, pilot, send, wait }) => {
+  test('Windows Electron manages local tools, MCP, and Skill in connector settings', {
+    timeout: 65000, skip: process.platform !== 'win32',
+  }, async () => {
+    const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'zhisway-connector-test-'))
+    const workspace = path.join(temp, 'workspace')
+    const profile = path.join(temp, 'desktop')
+    const home = path.join(temp, 'home')
+    const source = path.join(temp, 'SKILL.md')
+    const installed = path.join(home, '.zhisway', 'skills', 'native-connector-demo', 'SKILL.md')
+    const fixture = await modelFixture()
+    let app, page
+    try {
+      await fs.mkdir(home)
+      await fixtureWorkspace(workspace, fixture.port)
+      await fs.writeFile(source, '---\nname: native-connector-demo\ndescription: Skill connector fixture\n---\n预览确认后方可安装。\n')
+      ;({ app, page } = await pilot(profile, { USERPROFILE: home, HOME: home }))
+      await pick(app, page, workspace)
+
+      const settings = page.getByRole('dialog', { name: '设置', exact: true })
+      const tabs = settings.getByRole('tablist', { name: '连接器类别' })
+      const tab = name => tabs.getByRole('tab', { name, exact: true })
+      const write = settings.getByRole('switch', { name: '写入文件', exact: true })
+      const openConnectors = async () => {
+        await button(page, '设置').click()
+        await button(settings, '连接器').click()
+      }
+      await openConnectors()
+      await write.waitFor()
+      assert.equal(await settings.getByRole('switch').count(), 6)
+      await write.click()
+      await write.and(page.locator('[aria-checked=false]')).waitFor()
+      await button(settings, '关闭设置').click()
+      await send(page, '权限验证 默认权限')
+      await wait(page, '权限样例完成。')
+      assert.equal(fixture.requests[0].tools.some(tool => tool.function.name === 'write_file'), false)
+      await assert.rejects(fs.stat(path.join(workspace, 'permission-mode.txt')), { code: 'ENOENT' })
+
+      await openConnectors()
+      assert.equal(await write.getAttribute('aria-checked'), 'false')
+      await write.click()
+      await write.and(page.locator('[aria-checked=true]')).waitFor()
+      await tab('本地工具').press('ArrowRight')
+      assert.equal(await tab('MCP').getAttribute('aria-selected'), 'true')
+      await button(settings, '添加 MCP 服务').click()
+      await settings.getByLabel('服务名称', { exact: true }).fill('sample-http')
+      await settings.getByLabel('传输方式', { exact: true }).selectOption('http')
+      await settings.getByLabel('服务地址', { exact: true }).fill('http://127.0.0.1:9919/mcp')
+      await button(settings, '保存服务').click()
+      const service = settings.getByRole('switch', { name: '启用 sample-http', exact: true })
+      await service.waitFor()
+      assert.equal(await service.getAttribute('aria-checked'), 'false')
+      await service.click()
+      await button(settings, '确认启用').click()
+      await service.and(page.locator('[aria-checked=true]')).waitFor()
+      await service.click()
+      await service.and(page.locator('[aria-checked=false]')).waitFor()
+
+      await app.evaluate(({ dialog }, source) => {
+        dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [source] })
+      }, source)
+      await tab('技能').click()
+      await button(settings, '导入 Skill').click()
+      await settings.getByRole('heading', { name: '安装 native-connector-demo', exact: true }).waitFor()
+      await assert.rejects(fs.stat(installed), { code: 'ENOENT' })
+      await button(settings, '取消导入').click()
+      await assert.rejects(fs.stat(installed), { code: 'ENOENT' })
+      await button(settings, '导入 Skill').click()
+      await button(settings, '安装到用户目录').click()
+      await wait(settings, '已安装 native-connector-demo。')
+      assert.equal(await fs.readFile(installed, 'utf8'), await fs.readFile(source, 'utf8'))
+      await settings.getByRole('heading', { name: 'native-connector-demo', exact: true }).waitFor()
+
+      await button(settings, '关闭设置').click()
+      await send(page, '权限验证 默认权限')
+      await button(page, '允许本次').click()
+      await page.getByText('权限样例完成。', { exact: true }).nth(1).waitFor()
+      assert.equal(await fs.readFile(path.join(workspace, 'permission-mode.txt'), 'utf8'), '权限验证 默认权限')
+    } finally {
+      if (app) await app.evaluate(({ app }) => app.exit(0)).catch(() => {})
+      await fixture.close()
+      await fs.rm(temp, { recursive: true, force: true, maxRetries: 4, retryDelay: 250 })
+    }
+  })
+}

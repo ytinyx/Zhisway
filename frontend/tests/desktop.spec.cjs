@@ -1735,5 +1735,6 @@ require('./file-rewind-case.cjs')({ button, fixtureWorkspace, openChanges, pick,
 require('./thinking-case.cjs')({ button, fixtureWorkspace, pick, send, wait })
 require('./round-clock-case.cjs')({ button, fixtureWorkspace, pick, pilot, send, wait })
 require('./chat-layout-case.cjs')({ button, fixtureWorkspace, pick, send, wait })
+require('./connector-settings-case.cjs')({ button, fixtureWorkspace, pick, pilot, send, wait })
 require('./subagent-case.cjs')({ button, fixtureWorkspace, pick, pilot, wait })
 require('./team-case.cjs')({ button, fixtureWorkspace, pick, pilot, send, wait })
