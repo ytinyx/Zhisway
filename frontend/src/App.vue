@@ -15,7 +15,10 @@ import SideChatDeleteDialog from './SideChatDeleteDialog.vue'
 import AgentTeamsDialog from './AgentTeamsDialog.vue'
 import ComposerModelPicker from './ComposerModelPicker.vue'
 import ComposerPermissionPicker from './ComposerPermissionPicker.vue'
+import ComposerSkillPicker from './ComposerSkillPicker.vue'
 import ConversationUsageBar from './ConversationUsageBar.vue'
+import DesktopCommandDialog from './DesktopCommandDialog.vue'
+import { composerSkillListId, composerSkillOptionId, parseComposerCommand, useComposerSkills } from './composerSkills'
 import { useWorkspacePresentation } from './workspacePresentation'
 import { usePaneSize } from './paneSizePreference'
 import { resolvePaneWidths } from './paneWidths'
@@ -28,12 +31,13 @@ import type { Decision, EditWorkspace, SubagentLaunch, SubagentTask } from './pr
 import mark from '../../docs/superpowers/sprint-15-桌面版基础/品牌素材/银色标志.png'
 import wordmark from '../../docs/superpowers/sprint-15-桌面版基础/品牌素材/手写字标.png'
 
+const commandDialog = ref<'status' | 'resume' | null>(null)
 const {
   workspaces, rows, wid, sid, detail, run, activity, submittingApproval, teamApprovalCount, active, sideActive, ready, connecting, reconnecting,
   error, submitBusy, archiveUnsaved, workspace, draft, model, reasoning, permissionMode, viewKey, viewRevision, runningHere,
   runningElsewhere, bootstrap, pick, reload, refreshModels, send, sendSubagent, retrySubagent, openSession, removeWorkspace, replaceWorkspaceDirectory, changeSession, approve, stop, retryDraft,
   listFileCheckpoints, previewFileRewind, applyFileRewind, ensureSideChatParent, refreshRuntime, readRows,
-} = useDesktop(() => !input.value?.value && !settingsOpen.value && !rewindOpen.value && !subagentOpen.value && !teamOpen.value && !sideChatDelete.value)
+} = useDesktop(() => !input.value?.value && !settingsOpen.value && !rewindOpen.value && !subagentOpen.value && !teamOpen.value && !commandDialog.value && !sideChatDelete.value)
 const sideChats = useSideChats({
   parent: () => ({ workspaceId: wid.value, sessionId: sid.value }),
   viewRevision: () => viewRevision.value,
@@ -67,11 +71,46 @@ const composer = ref<HTMLElement>()
 const composerHeight = ref(0)
 const input = ref<HTMLTextAreaElement>()
 const composerComposing = ref(false)
+const composerWorkspacePath = computed(() => workspace.value?.operation_path)
+const composerSkillScope = computed(() => {
+  const path = composerWorkspacePath.value
+  if (ready.value && path) return { workspaceId: wid.value, viewKey: viewKey.value, path }
+})
+const { focused: composerFocused, options: skillOptions, active: activeSkill, move: moveSkill, dismiss: dismissSkills } =
+  useComposerSkills(draft, composerSkillScope, id => window.zhisway.listSkillSettings(id))
+const skillPickerActive = computed(() => composerComposing.value ? undefined : activeSkill.value)
+const composerCommand = computed(() => parseComposerCommand(draft.value))
+const localCommand = computed(() => {
+  const command = composerCommand.value
+  return command?.name === 'compact' ? undefined : command
+})
+const commandNotice = ref('')
 const sendDisabled = computed(() => {
   if (runningHere.value) return run.value?.status === 'stopping'
+  if (localCommand.value) return false
   return !draft.value.trim() || model.value < 0 || submitBusy.value || runningElsewhere.value || !ready.value
 })
+const permissionLabels = {
+  default: '默认权限', acceptEdits: '接受编辑', plan: '计划模式', bypassPermissions: '跳过常规确认',
+}
 const conversationStats = computed(() => run.value?.stats ?? detail.value?.stats)
+const desktopCommandStatus = computed(() => {
+  const current = runningHere.value ? run.value : null
+  const selected = workspace.value?.models.find(item => item.id === model.value)
+  let running = '空闲'
+  if (!ready.value) running = '本机服务未连接'
+  else if (current?.status === 'stopping') running = '正在停止'
+  else if (runningElsewhere.value) running = '其他会话运行中'
+  else if (current || active.value) running = current?.pending.length || active.value?.pending ? '等待审批' : '运行中'
+  else if (submitBusy.value) running = '正在提交'
+  return {
+    model: selected?.model || current?.model || '未选择模型',
+    mode: permissionLabels[current?.mode ?? permissionMode.value],
+    directory: detail.value?.operation_path || workspace.value?.operation_path || '',
+    running,
+    stats: conversationStats.value,
+  }
+})
 const sidebarButton = ref<HTMLButtonElement>()
 const settingsTrigger = ref<HTMLButtonElement>()
 const settingsOpen = ref(false)
@@ -377,7 +416,7 @@ function isComposing(event: KeyboardEvent) {
   return event.isComposing || event.keyCode === 229 || (composerComposing.value && event.target === input.value)
 }
 function keyboard(event: KeyboardEvent) {
-  if (settingsOpen.value || rewindOpen.value || subagentOpen.value || teamOpen.value
+  if (settingsOpen.value || rewindOpen.value || subagentOpen.value || teamOpen.value || commandDialog.value
       || event.defaultPrevented || isComposing(event)) return
   const modal = rightOpen.value && overlay.value ? document.querySelector('.review')
     : narrow.value && sidebar.value ? document.querySelector('.workspace-sidebar') : null
@@ -396,10 +435,84 @@ function keyboard(event: KeyboardEvent) {
     ;(event.shiftKey ? last : first).focus()
   }
 }
-async function keyInput(event: KeyboardEvent) {
-  if (isComposing(event) || event.key !== 'Enter' || event.shiftKey) return
+async function chooseSkill(name: string) {
+  if (composerComposing.value || !skillOptions.value.some(option => option.name === name)) return
+  const view = viewKey.value
+  const text = `/${name} `
+  draft.value = text
+  await nextTick()
+  if (viewKey.value !== view || draft.value !== text) return
+  input.value?.focus({ preventScroll: true })
+  input.value?.setSelectionRange(text.length, text.length)
+}
+function skillKeyInput(event: KeyboardEvent) {
+  const active = skillPickerActive.value
+  if (!active || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return false
+  const command = composerCommand.value
+  if (event.key === 'Enter' && command?.name === active.name && !command.hasArguments) return false
+  switch (event.key) {
+    case 'ArrowUp': moveSkill(-1); break
+    case 'ArrowDown': moveSkill(1); break
+    case 'Enter':
+    case 'Tab': void chooseSkill(active.name); break
+    case 'Escape': dismissSkills(); break
+    default: return false
+  }
   event.preventDefault()
-  if (!runningHere.value) await send()
+  return true
+}
+async function keyInput(event: KeyboardEvent) {
+  if (isComposing(event) || skillKeyInput(event) || event.key !== 'Enter' || event.shiftKey) return
+  event.preventDefault()
+  if (!runningHere.value || localCommand.value) await sendMessage()
+}
+async function sendMessage(options: { use_original?: boolean; discard_unsaved?: boolean } = {}) {
+  const command = localCommand.value
+  if (!command) {
+    await send(options)
+    return
+  }
+  const { name, hasArguments } = command
+  if (hasArguments) {
+    commandNotice.value = `用法 /${name}（无需参数）。`
+    return
+  }
+  if (name === 'status') {
+    commandDialog.value = 'status'
+    draft.value = ''
+    return
+  }
+  if (!workspace.value) {
+    commandNotice.value = '请先打开工作区。'
+    return
+  }
+  if (rejectBusyCommand(name)) return
+  draft.value = ''
+  if (name === 'resume') commandDialog.value = 'resume'
+  else {
+    await select(wid.value)
+    input.value?.focus({ preventScroll: true })
+  }
+}
+function rejectBusyCommand(name: string) {
+  if (!active.value && !runningHere.value && !submitBusy.value) return false
+  commandNotice.value = `当前回合结束后可执行 /${name}。`
+  return true
+}
+async function closeCommandDialog() {
+  commandDialog.value = null
+  await nextTick()
+  input.value?.focus({ preventScroll: true })
+}
+async function resumeFromCommand(sessionId: string) {
+  if (commandDialog.value !== 'resume') return
+  if (rejectBusyCommand('resume')) {
+    await closeCommandDialog()
+    return
+  }
+  commandDialog.value = null
+  await select(wid.value, sessionId)
+  input.value?.focus({ preventScroll: true })
 }
 function scrollChanged() {
   if (!chat.value || pendingScroll === viewKey.value) return
@@ -432,9 +545,12 @@ watch(composer, (element, _, onCleanup) => {
 watch([() => chatSizing.value.width, composerHeight], () => {
   if (follow.value && pendingScroll !== viewKey.value) latest()
 }, { flush: 'post' })
+watch(draft, () => { commandNotice.value = '' }, { flush: 'sync' })
 watch(viewKey, (next, previous) => {
   rewindOpen.value = false
   rewindNotice.value = ''
+  commandDialog.value = null
+  commandNotice.value = ''
   rewindTrigger = undefined
   if (chat.value && previous) scrollPositions.set(previous, chat.value.scrollTop)
   pendingScroll = next
@@ -662,8 +778,9 @@ onBeforeUnmount(() => {
             <div v-if="workspace.config_error" class="notice controls"><span>{{ workspace.config_error }}</span><button type="button" class="flat" @click="reload">重新读取</button></div>
             <div v-if="!ready" class="notice controls"><button type="button" class="flat" @click="bootstrap">重新连接</button></div>
             <div v-if="error" class="notice controls" role="alert">{{ error }}
-              <button v-if="archiveUnsaved && draft.trim() && !runningHere" type="button" class="flat" @click="send({ discard_unsaved: true })">放弃未保存部分并发送</button>
+              <button v-if="archiveUnsaved && draft.trim() && !runningHere && !localCommand" type="button" class="flat" @click="sendMessage({ discard_unsaved: true })">放弃未保存部分并发送</button>
             </div>
+            <div v-if="commandNotice" class="notice controls" role="status">{{ commandNotice }}</div>
             <div v-if="run?.outcome && outcomes[run.outcome] && (run.operation !== 'compact' || run.outcome === 'binding_unavailable')"
                  class="notice controls" :role="run.operation !== 'compact' ? 'status' : undefined">
               <span v-if="run.operation !== 'compact'">{{ outcomes[run.outcome] }}{{ run.outcome !== 'cancelled' && run.message && !run.message.includes(outcomes[run.outcome]) ? ' · ' + run.message : '' }}</span>
@@ -673,8 +790,8 @@ onBeforeUnmount(() => {
               </button>
               <button v-else-if="run.outcome === 'error' && run.origin !== 'team' && !run.subagent" type="button" class="flat"
                       @click="retryDraft(); input?.focus()">{{ run.effects_possible ? '继续询问' : '编辑后重发' }}</button>
-              <button v-else-if="run.outcome === 'binding_unavailable' && run.origin !== 'team' && !run.subagent" type="button" class="flat"
-                      @click="send({ use_original: true })">回到原工作区并发送</button>
+              <button v-else-if="run.outcome === 'binding_unavailable' && run.origin !== 'team' && !run.subagent && !localCommand" type="button" class="flat"
+                      @click="sendMessage({ use_original: true })">回到原工作区并发送</button>
             </div>
             <div v-if="run?.status === 'stopping'" class="notice controls" role="status">正在停止</div>
             <div v-if="runningElsewhere" class="notice controls"><button type="button" class="flat" @click="busyLink">查看正在运行的会话</button></div>
@@ -693,10 +810,14 @@ onBeforeUnmount(() => {
             <ApprovalCard v-if="activeApproval" :key="activeApproval.id" :approval="activeApproval" :totals="pendingTotals"
                           :count="run?.pending.length ?? 0" :busy="submittingApproval === activeApproval.id"
                           @details="showReview(activeApproval.id, $event)" @decide="decide(activeApproval.id, $event)" />
-            <form class="composer" aria-label="输入区" @submit.prevent="runningHere ? stop() : send()">
-              <textarea ref="input" v-model="draft" rows="1" aria-label="输入消息"
+            <form class="composer" aria-label="输入区" @submit.prevent="runningHere ? stop() : sendMessage()">
+              <ComposerSkillPicker v-if="skillPickerActive" :options="skillOptions" :active-name="skillPickerActive.name"
+                                   @choose="chooseSkill" />
+              <textarea ref="input" v-model="draft" rows="1" aria-label="输入消息" aria-autocomplete="list"
+                        :aria-controls="skillPickerActive ? composerSkillListId : undefined"
+                        :aria-activedescendant="skillPickerActive ? composerSkillOptionId(skillPickerActive.name) : undefined"
                         :placeholder="runningHere ? '可以先写下后续问题…' : '发送消息'"
-                        @blur="composerComposing = false"
+                        @focus="composerFocused = true" @blur="composerFocused = false; composerComposing = false"
                         @compositionstart="composerComposing = true" @compositionend="composerComposing = false" @keydown="keyInput" />
               <div class="composer-bottom">
                 <div class="composer-controls">
@@ -753,6 +874,8 @@ onBeforeUnmount(() => {
                       :workspace-name="workspace ? workspacePresentation.label(workspace) : ''"
                       :mode="permissionMode" :model-key="workspace?.models.find(item => item.id === model)?.key"
                       :disabled-reason="teamDisabledReason" @close="closeTeamDialog" />
+    <DesktopCommandDialog v-if="commandDialog" :mode="commandDialog" :workspace-id="wid" :status="desktopCommandStatus"
+                          @close="closeCommandDialog" @resume="resumeFromCommand" />
   </div>
 </template>
 
