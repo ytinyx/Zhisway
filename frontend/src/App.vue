@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import MarkdownIt from 'markdown-it'
 import Icon from './Icon.vue'
 import ReviewPane from './ReviewPane.vue'
 import FileRewindDialog from './FileRewindDialog.vue'
 import ApprovalCard from './ApprovalCard.vue'
+import MarkdownReply from './MarkdownReply.vue'
 import ToolReceipt from './ToolReceipt.vue'
 import ThinkingDetails from './ThinkingDetails.vue'
 import PaneResizeHandle from './PaneResizeHandle.vue'
@@ -29,8 +29,6 @@ const {
   runningElsewhere, bootstrap, pick, reload, refreshModels, send, openSession, removeWorkspace, replaceWorkspaceDirectory, changeSession, approve, stop, retryDraft,
   listFileCheckpoints, previewFileRewind, applyFileRewind,
 } = useDesktop()
-const md = new MarkdownIt({ html: false, linkify: false, typographer: false })
-md.disable(['image', 'link', 'autolink'])
 const width = ref(innerWidth)
 const sidebar = ref(innerWidth > 760)
 const expandedWorkspace = ref<string | null>(null)
@@ -420,7 +418,7 @@ onBeforeUnmount(() => {
                 <template v-for="item in visibleItems" :key="item.key">
                   <article v-if="item.type === 'user'" class="user"><div>{{ item.text }}</div></article>
                   <ThinkingDetails v-else-if="item.type === 'thinking'" :item="item" />
-                  <article v-else-if="item.type === 'assistant'" class="assistant" v-html="md.render(item.text)" />
+                  <MarkdownReply v-else-if="item.type === 'assistant'" :source="item.text" />
                   <p v-else-if="item.type === 'notice'" class="notice">{{ item.text }}</p>
                   <details v-else-if="item.type === 'read-group'" class="read-group">
                     <summary><Icon name="right" /><span>读取文件</span><small>{{ item.tools.length }} 次</small></summary>

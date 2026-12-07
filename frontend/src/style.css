@@ -228,20 +228,9 @@ pre { margin: 0; }
 }
 .messages { width: var(--chat-content-width); margin: 28px auto 16px; }
 .messages > * { margin: 0 0 16px; }
-.messages .user, .assistant { font-size: 13px; }
-.messages .user { text-align: right; }
+.messages .user { text-align: right; font-size: 13px; }
 .messages .user div { display: inline-block; text-align: start; white-space: pre-wrap; max-width: 84%; padding: 10px 15px; border-radius: 14px; background: #303031; overflow-wrap: anywhere; }
-.assistant { line-height: 1.65; overflow-wrap: anywhere; }
-.assistant p { margin: 0 0 11px; }
-.assistant h1 { font-size: 17px; }
-.assistant h2 { font-size: 15px; }
-.assistant h3 { font-size: 14px; }
-.assistant :is(h4, h5, h6) { font-size: 1em; }
-.assistant code { font-size: .94em; }
-.assistant pre, .tool pre { max-width: 100%; overflow: auto; padding: 8px 10px; background: #111214; border-radius: 5px; }
-.assistant pre { margin: 9px 0; }
-.assistant table { display: block; overflow: auto; border-collapse: collapse; }
-.assistant td, .assistant th { border: 1px solid #48494d; padding: 5px 10px; }
+.tool pre { max-width: 100%; overflow: auto; padding: 8px 10px; background: #111214; border-radius: 5px; }
 .tool, .read-group { width: fit-content; max-width: 100%; color: #aeb5bf; font-size: 12px; margin-bottom: 8px; }
 .read-group > summary { display: flex; align-items: center; gap: 7px; width: fit-content; min-height: 24px; cursor: pointer; list-style: none; }
 .read-group > summary::-webkit-details-marker { display: none; }
