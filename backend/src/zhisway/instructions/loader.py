@@ -4,6 +4,7 @@ import subprocess
 from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
+from tempfile import TemporaryFile
 
 from rich.markdown import Markdown
 
@@ -124,16 +125,23 @@ def _project_directories(work_dir: Path) -> tuple[Path, ...]:
             git = _find_git(directory)
             if git is None:
                 break
-            root = subprocess.run(
-                [str(git), "rev-parse", "--show-toplevel"],
-                executable=str(git),
-                cwd=directory,
-                capture_output=True,
-                check=True,
-                encoding="utf-8",
-                env=env,
-                timeout=2,
-            ).stdout.rstrip("\r\n")
+            # A Windows Git launcher can leave a child holding pipe handles after
+            # a timeout. A file keeps the bounded probe from joining pipe readers.
+            with TemporaryFile() as output:
+                subprocess.run(
+                    [str(git), "rev-parse", "--show-toplevel"],
+                    executable=str(git),
+                    cwd=directory,
+                    stdin=subprocess.DEVNULL,
+                    stdout=output,
+                    stderr=subprocess.DEVNULL,
+                    check=True,
+                    env=env,
+                    timeout=2,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                output.seek(0)
+                root = output.read(131072).decode("utf-8").rstrip("\r\n")
             if Path(root).resolve(strict=True) == directory:
                 return directories[: index + 1]
         except (OSError, RuntimeError, UnicodeError, subprocess.SubprocessError):

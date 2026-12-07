@@ -236,7 +236,11 @@ def test_git_program_search_requires_an_absolute_path_outside_workspace(
         assert command[1:] == ["rev-parse", "--show-toplevel"]
         assert Path(kwargs["executable"]) == expected
         assert kwargs["cwd"] == project
-        return subprocess.CompletedProcess(command, 0, stdout=str(project) + "\n")
+        assert kwargs["stdin"] == subprocess.DEVNULL
+        assert kwargs["stderr"] == subprocess.DEVNULL
+        assert kwargs["timeout"] == 2
+        kwargs["stdout"].write((str(project) + "\n").encode("utf-8"))
+        return subprocess.CompletedProcess(command, 0)
 
     monkeypatch.setattr(Path, "resolve", resolve)
     monkeypatch.setattr(Path, "is_file", is_file)
