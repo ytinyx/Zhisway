@@ -45,6 +45,8 @@ class Inbox:
 
 
 class TeamContext:
+    foreground_only = False
+
     def __init__(
         self,
         manager: TeamManager | None,
@@ -99,20 +101,30 @@ class TeamContext:
         if name not in NAMES:
             return True
         if name == "team_create":
-            return self.manager is not None and self.member is None
+            return self.can_create_team()
         return self.team() is not None and (
             name != "team_delete" or self.member is None
         )
 
+    def can_create_team(self) -> bool:
+        return self.manager is not None and self.member is None
+
+    def can_start_member(self) -> bool:
+        return self.runtime.tasks.enabled
+
+    def delegation_agent(self, agent: Agent) -> Agent:
+        return agent
+
     def registry(self, registry: Registry) -> Registry:
         # Overlay the Lead's extended agent declaration without mutating the project registry.
         names = registry.names() - NAMES
-        excluded = (
-            {"agent"} if self.member is None and self.manager is not None else set()
+        extended = self.member is None and (
+            self.manager is not None or self.can_create_team()
         )
+        excluded = {"agent"} if extended else set()
         new = registry.scoped(names - excluded)
-        if excluded and registry.get("agent") is not None:
-            new.register(AgentTool(teams=True))
+        if extended and registry.get("agent") is not None:
+            new.register(AgentTool(teams=True, foreground_only=self.foreground_only))
         for name in sorted(NAMES):
             new.register(TeamTool(name))
         return new
@@ -318,11 +330,7 @@ class TeamContext:
         if self.manager is None:
             raise TeamError("当前仓库未启用团队管理。")
         if name == "team_create":
-            backend = args.get("backend", "in-process")
-            if backend in ("tmux", "iterm2", "pane"):
-                raise TeamError("分窗后端尚未启用。")
-            if backend != "in-process":
-                raise TeamError("未知团队后端。")
+            self.validate_backend(args.get("backend", "in-process"))
             team = await self.manager.create(self.runtime.session, args["name"])
             self.manager.notify()
             return {
@@ -389,6 +397,13 @@ class TeamContext:
                 team, board.get(task_id).required_commits, target
             )
         return asdict(board.update(task_id, actor, **args))
+
+    @staticmethod
+    def validate_backend(backend: str) -> None:
+        if backend in ("tmux", "iterm2", "pane"):
+            raise TeamError("分窗后端尚未启用。")
+        if backend != "in-process":
+            raise TeamError("未知团队后端。")
 
     def _message(self, team: Team, args: dict) -> dict:
         assert self.manager is not None

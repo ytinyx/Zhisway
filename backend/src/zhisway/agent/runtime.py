@@ -79,14 +79,18 @@ class SessionRuntime:
     def saved(self) -> bool:
         return self.writer is not None and not self._archive_failed
 
-    async def archive(self, record: Record) -> bool:
+    async def archive(self, record: Record, *, required: bool = True) -> bool:
         if self.writer is None or self._archive_failed:
             return False
         try:
-            await self.writer.append_async(record)
+            if required:
+                await self.writer.append_async(record)
+            else:
+                await self.writer.append_optional_async(record)
         except (OSError, ValueError):
-            self._archive_failed = True
-            self.archive_notice = "会话存档不可用，本次对话将继续保存在内存中。"
+            if required:
+                self._archive_failed = True
+                self.archive_notice = "会话存档不可用，本次对话将继续保存在内存中。"
             return False
         return True
 

@@ -1,10 +1,10 @@
 import { ref } from 'vue'
 
-export type WorkspaceTabKind = 'home' | 'files' | 'changes' | 'request'
+export type WorkspaceTabKind = 'home' | 'files' | 'changes' | 'request' | 'side-chat'
 export type WorkspaceTab = { id: string; kind: WorkspaceTabKind }
 
 export const workspaceTabLabels: Record<WorkspaceTabKind, string> = {
-  home: '新标签页', files: '文件', changes: '变更', request: '当前请求',
+  home: '新标签页', files: '文件', changes: '变更', request: '当前请求', 'side-chat': '侧边聊天',
 }
 
 export function useWorkspaceTabs() {

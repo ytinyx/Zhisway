@@ -1,10 +1,11 @@
 const { createServer } = require('node:http')
 const { once } = require('node:events')
 
-async function modelFixture() {
+async function modelFixture({ modelMetadata = {}, hold = [] } = {}) {
   const requests = []
   const authorization = []
   const modelLists = []
+  const pending = new Map()
   const server = createServer(async (req, res) => {
     if (req.method === 'GET') {
       modelLists.push({ path: req.url, authorization: req.headers.authorization })
@@ -12,7 +13,7 @@ async function modelFixture() {
         res.writeHead(404).end()
         return
       }
-      const data = ['desktop-light', 'desktop-deep', 'desktop-next'].map(id => ({ id, object: 'model' }))
+      const data = ['desktop-light', 'desktop-deep', 'desktop-next'].map(id => ({ id, object: 'model', ...modelMetadata[id] }))
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ object: 'list', data }))
       return
@@ -56,7 +57,13 @@ async function modelFixture() {
       finish('tool_calls')
     }
     send({ role: 'assistant' })
-    if (question === '生成目录变更样例') {
+    if (hold.includes(question)) {
+      pending.set(question, text => {
+        send({ content: text })
+        finish('stop')
+      })
+      res.on('close', () => pending.delete(question))
+    } else if (question === '生成目录变更样例') {
       const writes = [
         ['layout-defaults', 'write_file', { path: 'config/defaults.toml', content: 'enabled = true\n' }],
         ['layout-guide', 'write_file', { path: 'docs/guide.md', content: '# 使用指南\n' }],
@@ -116,7 +123,13 @@ async function modelFixture() {
   })
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
-  return { requests, authorization, modelLists, port: server.address().port, close: () => server.close() }
+  return {
+    requests, authorization, modelLists, pending, port: server.address().port,
+    close: () => {
+      server.close()
+      if (pending.size) server.closeAllConnections()
+    },
+  }
 }
 
 module.exports = { modelFixture }

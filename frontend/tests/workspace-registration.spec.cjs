@@ -138,6 +138,23 @@ test('a run accepted during a removal request still protects its workspace', asy
   assert.equal((await send('openWorkspaceFolder', 'a')).ok, true)
 })
 
+test('a side run and unsaved side changes protect their workspace independently', async t => {
+  const { send, readSettings, second, runtime } = await host(t)
+  await send('bootstrap')
+  runtime.active = { workspace_id: 'b', session_id: 'main', run_id: 'main-run' }
+  runtime.side_active = { workspace_id: 'a', session_id: 'branch', main_session_id: 'parent', run_id: 'side-run' }
+  assert.equal((await send('removeWorkspace', 'a')).code, 'busy')
+
+  runtime.side_active = null
+  runtime.side_unsaved = true
+  runtime.side_unsaved_workspace_id = 'a'
+  assert.equal((await send('removeWorkspace', 'a')).code, 'unsaved')
+
+  runtime.side_unsaved = false
+  assert.equal((await send('removeWorkspace', 'a')).ok, true)
+  assert.deepEqual(await readSettings(), [{ path: second, root: second }])
+})
+
 test('staging is read-only, native cancellation keeps an earlier choice and a new pick replaces it', async t => {
   const { send, readSettings, third, controls, calls } = await host(t)
   await send('bootstrap')

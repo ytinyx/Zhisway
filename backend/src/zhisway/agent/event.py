@@ -27,6 +27,7 @@ class ToolEvent:
     call_id: str = ""
     status: ToolStatus | None = None
     file_path: str | None = None
+    execution_ns: int | None = field(default=None, kw_only=True)
 
 
 @dataclass
@@ -43,6 +44,12 @@ class ApprovalRequest:
     operation_dir: str = ""
 
 
+@dataclass(frozen=True)
+class ModelCallTiming:
+    elapsed_ns: int
+    first_token_ns: int | None = None
+
+
 @dataclass
 class Event:
     public_reasoning: str = field(default="", repr=False, kw_only=True)
@@ -57,3 +64,4 @@ class Event:
     compact: CompactEvent | None = None
     outcome: TurnOutcome | None = None
     foreground_task: TaskRun | None = None
+    model_call: ModelCallTiming | None = field(default=None, kw_only=True)

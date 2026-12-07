@@ -65,6 +65,7 @@ class ChildRunner:
         self.role = role
         self.mode = effective_mode(mode, role)
         self.fork = fork
+        self.fork_context = fork or messages is not None
         self.model = model
         self.approve = approve
         self.parent_scope = parent._registry.names()
@@ -123,6 +124,15 @@ class ChildRunner:
         if self._last_tools and not current:
             raise ValueError("当前主回合无法提供原角色所需的工具范围")
 
+    async def prime_workspace(self) -> None:
+        if (
+            self.workspace.isolated
+            and self.workspace.manager is None
+            and self.parent._open_worktrees is not None
+        ):
+            self.workspace.manager = await self.parent._open_worktrees()
+        await self.workspace.prime()
+
     async def __call__(self, task: TaskRun, prompt: str) -> str:
         parent = self.parent
         checkout_hooks = self.origin_hooks
@@ -178,10 +188,16 @@ class ChildRunner:
                 file_session=self.runtime.session
                 if self.workspace.isolated
                 else self.file_session,
+                observe_write=None
+                if self.workspace.isolated
+                else parent._observe_write,
+                note_untracked=None
+                if self.workspace.isolated
+                else parent._note_untracked,
             )
             text = (
                 f"{FORK_BOILERPLATE}\n\n{prompt}"
-                if self.fork and task.round == 1
+                if self.fork_context and task.round == 1
                 else prompt
             )
             if self.workspace.isolated and task.workspace is not None:

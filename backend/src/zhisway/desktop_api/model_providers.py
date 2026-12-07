@@ -5,8 +5,10 @@ import json
 from base64 import b64decode, b64encode
 from collections.abc import Callable
 from dataclasses import dataclass
+from hashlib import sha256
 from ipaddress import ip_address
 from pathlib import Path
+from time import monotonic
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -15,6 +17,18 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from ..config import ProtocolName, ProviderConfig, effective_context_window
 from ..storage import atomic_write_text, try_file_lock
+from .model_capabilities import (
+    MANUAL_CAPABILITY,
+    PublicModelCatalog,
+    ReasoningCapability,
+    ReasoningMode,
+    allows_generic_reasoning,
+    effective_endpoint,
+    known_capability,
+    official_format,
+    provider_capability,
+    reasoning_fields,
+)
 from .provider_credentials import protect
 
 _CATALOG_SIZE_LIMIT = 8 * 1024 * 1024
@@ -38,6 +52,11 @@ class ModelEntry(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=128)
     context_window: int = Field(default=0, strict=True, ge=0, le=100_000_000)
     reasoning: bool = Field(default=False, strict=True)
+    reasoning_mode: ReasoningMode | None = None
+
+    @property
+    def mode(self) -> ReasoningMode:
+        return self.reasoning_mode or ("manual" if self.reasoning else "auto")
 
     @field_validator("model", "name")
     @classmethod
@@ -80,8 +99,27 @@ class ProviderInput(_ProviderConnection):
 
 class ProviderRecord(ProviderInput):
     id: str
+    capabilities: dict[str, ReasoningCapability] = Field(default_factory=dict)
+
+    def reasoning_mode_for(self, model: ModelEntry) -> ReasoningMode:
+        if model.mode == "manual" and not allows_generic_reasoning(
+            self.protocol, self.base_url
+        ):
+            return "auto"
+        return model.mode
+
+    def capability_for(self, model: ModelEntry) -> ReasoningCapability | None:
+        mode = self.reasoning_mode_for(model)
+        if mode == "disabled":
+            return None
+        if mode == "manual":
+            return MANUAL_CAPABILITY
+        return self.capabilities.get(model.model) or known_capability(
+            self.protocol, self.base_url, model.model
+        )
 
     def config_for(self, model: ModelEntry) -> ProviderConfig:
+        capability = self.capability_for(model)
         return ProviderConfig(
             name=model.name or model.model,
             protocol=self.protocol,
@@ -89,6 +127,9 @@ class ProviderRecord(ProviderInput):
             model=model.model,
             base_url=self.base_url,
             context_window=model.context_window,
+            reasoning_format=capability.format
+            if capability
+            else (official_format(self.protocol, self.base_url) or "openai"),
         )
 
 
@@ -194,7 +235,7 @@ def _valid_model_id(value: object, api_key: str) -> bool:
 
 async def _discover_models(
     protocol: ProtocolName, endpoint: str | None, api_key: str
-) -> list[str]:
+) -> dict[str, ReasoningCapability | None]:
     url = _discovery_url(protocol, endpoint)
     headers = {}
     if protocol == "anthropic":
@@ -204,7 +245,7 @@ async def _discover_models(
     elif api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
-    models: dict[str, None] = {}
+    models: dict[str, ReasoningCapability | None] = {}
     cursors: set[str] = set()
     params: dict[str, str] = {}
     try:
@@ -222,9 +263,11 @@ async def _discover_models(
                 for item in page["data"]:
                     model = item.get("id") if isinstance(item, dict) else None
                     if isinstance(model, str) and _valid_model_id(model, api_key):
-                        models[model] = None
+                        metadata = provider_capability(protocol, endpoint, item)
+                        if model not in models or metadata is not None:
+                            models[model] = metadata
                         if len(models) == _DISCOVERY_MAX_MODELS:
-                            return list(models)
+                            return models
                 if protocol != "anthropic" or page.get("has_more") is not True:
                     break
                 cursor = page.get("last_id")
@@ -246,7 +289,7 @@ async def _discover_models(
             "provider_discovery",
             "无法获取模型列表，请检查接口地址、API 密钥和网络。",
         ) from None
-    return list(models)
+    return models
 
 
 class ModelProviders:
@@ -255,6 +298,11 @@ class ModelProviders:
         self.data = _CatalogData()
         self.secrets: set[str] = set()
         self.error = False
+        self._catalog = PublicModelCatalog()
+        self._discoveries: dict[
+            tuple[ProtocolName, str, bytes],
+            tuple[float, dict[str, ReasoningCapability | None]],
+        ] = {}
         # An unreadable desktop profile must not prevent workspace YAML from loading.
         try:
             self._load()
@@ -332,16 +380,7 @@ class ModelProviders:
                     "base_url": provider.base_url,
                     "has_api_key": bool(provider.api_key),
                     "models": [
-                        {
-                            "model": model.model,
-                            "name": model.name or model.model,
-                            "context_window": effective_context_window(
-                                provider.config_for(model)
-                            ),
-                            "context_window_override": model.context_window,
-                            "reasoning": model.reasoning,
-                        }
-                        for model in provider.models
+                        self._model_info(provider, model) for model in provider.models
                     ],
                 }
                 for provider in self.data.providers
@@ -351,30 +390,132 @@ class ModelProviders:
             else None,
         }
 
+    def _model_info(self, provider: ProviderRecord, model: ModelEntry) -> dict:
+        capability = provider.capability_for(model)
+        return {
+            "model": model.model,
+            "name": model.name or model.model,
+            "context_window": effective_context_window(provider.config_for(model)),
+            "context_window_override": model.context_window,
+            "reasoning": bool(capability and capability.levels),
+            "reasoning_mode": provider.reasoning_mode_for(model),
+            **reasoning_fields(capability),
+        }
+
+    def _discovery_key(
+        self, protocol: ProtocolName, endpoint: str | None, api_key: str
+    ) -> tuple[ProtocolName, str, bytes]:
+        return (
+            protocol,
+            effective_endpoint(protocol, endpoint),
+            sha256(api_key.encode()).digest(),
+        )
+
+    def _recent_discovery(
+        self, protocol: ProtocolName, endpoint: str | None, api_key: str
+    ) -> dict[str, ReasoningCapability | None]:
+        key = self._discovery_key(protocol, endpoint, api_key)
+        saved = self._discoveries.get(key)
+        if saved is None:
+            return {}
+        received, models = saved
+        if monotonic() - received > 900:
+            self._discoveries.pop(key, None)
+            return {}
+        return models
+
+    async def _lookup(
+        self, protocol: ProtocolName, endpoint: str | None, api_key: str
+    ) -> dict[str, ReasoningCapability | None]:
+        models = await _discover_models(protocol, endpoint, api_key)
+        unresolved = {
+            model for model, capability in models.items() if capability is None
+        }
+        public = await self._catalog.capabilities(protocol, endpoint, unresolved)
+        for model in unresolved:
+            models[model] = public.get(model) or known_capability(
+                protocol, endpoint, model
+            )
+        key = self._discovery_key(protocol, endpoint, api_key)
+        self._discoveries.pop(key, None)
+        if len(self._discoveries) >= 16:
+            self._discoveries.pop(next(iter(self._discoveries)))
+        self._discoveries[key] = (monotonic(), models)
+        return models
+
     async def discover(self, body: DiscoverModelsInput) -> dict:
         if self.error and body.provider_id is not None:
             raise CatalogError(503, "provider_storage", "无法读取本机模型供应商配置。")
         endpoint = _endpoint(body.base_url)
         _, api_key = _connection_key(self.data, body, endpoint, body.provider_id)
-        return {"models": await _discover_models(body.protocol, endpoint, api_key)}
+        models = await self._lookup(body.protocol, endpoint, api_key)
+        results = {
+            model: reasoning_fields(capability)
+            for model, capability in models.items()
+            if capability and capability.levels
+        }
+        return {
+            "models": list(models),
+            **({"capabilities": results} if results else {}),
+        }
 
-    def put(self, body: ProviderInput, provider_id: str | None = None) -> dict:
+    async def put(self, body: ProviderInput, provider_id: str | None = None) -> dict:
         endpoint = _endpoint(body.base_url)
         model_ids = {item.model for item in body.models}
         if len(model_ids) != len(body.models):
             raise CatalogError(
                 422, "provider_models", "同一供应商内的模型标识不能重复。"
             )
-        if any(item.reasoning for item in body.models) and (
-            body.protocol != "openai"
-            or urlsplit(endpoint or "").hostname == "api.deepseek.com"
+        if any(item.mode == "manual" for item in body.models) and not (
+            allows_generic_reasoning(body.protocol, endpoint)
         ):
             raise CatalogError(
                 422, "provider_reasoning", "该协议或地址暂不支持推理等级。"
             )
 
+        # Current clients opt into automatic lookup for custom endpoints too.
+        # Older custom-provider edits keep their previous offline save path.
+        should_lookup = official_format(body.protocol, endpoint) or any(
+            model.reasoning_mode == "auto" for model in body.models
+        )
+        if not self.error and should_lookup:
+            current, key = _connection_key(self.data, body, endpoint, provider_id)
+            cached = self._recent_discovery(body.protocol, endpoint, key)
+            saved = (
+                current.capabilities
+                if current and self._same_connection(current, body, endpoint, key)
+                else {}
+            )
+            missing = any(
+                model.mode == "auto"
+                and model.model not in cached
+                and model.model not in saved
+                for model in body.models
+            )
+            if missing:
+                try:
+                    async with asyncio.timeout(4):
+                        await self._lookup(body.protocol, endpoint, key)
+                except (TimeoutError, CatalogError):
+                    pass
+
         def update(data: _CatalogData) -> _CatalogData:
             current, api_key = _connection_key(data, body, endpoint, provider_id)
+            saved = (
+                current.capabilities
+                if current and self._same_connection(current, body, endpoint, api_key)
+                else {}
+            )
+            discovered = self._recent_discovery(body.protocol, endpoint, api_key)
+            capabilities = {}
+            for model in body.models:
+                value = (
+                    discovered[model.model]
+                    if model.model in discovered
+                    else saved.get(model.model)
+                )
+                if value is not None:
+                    capabilities[model.model] = value
             replacement = ProviderRecord(
                 id=provider_id or uuid4().hex,
                 name=body.name,
@@ -382,6 +523,7 @@ class ModelProviders:
                 base_url=endpoint,
                 api_key=api_key,
                 models=body.models,
+                capabilities=capabilities,
             )
             providers = [
                 replacement if item is current else item for item in data.providers
@@ -398,6 +540,20 @@ class ModelProviders:
             return _CatalogData(providers=providers, default_model=default)
 
         return self._update(update)
+
+    def _same_connection(
+        self,
+        current: ProviderRecord,
+        body: ProviderInput,
+        endpoint: str | None,
+        api_key: str,
+    ) -> bool:
+        return (
+            current.protocol == body.protocol
+            and effective_endpoint(current.protocol, current.base_url)
+            == effective_endpoint(body.protocol, endpoint)
+            and current.api_key == api_key
+        )
 
     def delete(self, provider_id: str) -> dict:
         def update(data: _CatalogData) -> _CatalogData:

@@ -1,4 +1,6 @@
+import json
 import sys
+from base64 import b64encode
 
 import pytest
 
@@ -7,6 +9,7 @@ from desktop_support import ScriptedModel, configure, new_session, poll, submit
 from fastapi.testclient import TestClient
 
 from zhisway.desktop_api.app import create_app
+from zhisway.desktop_api.provider_credentials import protect
 from zhisway.llm import StreamEvent
 
 CATALOG = "/v1/model-providers"
@@ -79,6 +82,8 @@ def test_provider_crud_default_and_key_edits():
     [
         ({"base_url": "https://provider:password@fixture.invalid/v1"}, "provider_url"),
         ({"base_url": "https://api.deepseek.com/v1"}, "provider_reasoning"),
+        ({"base_url": "https://api.deepseek.com/beta"}, "provider_reasoning"),
+        ({"base_url": "https://api.xiaomimimo.com/v1"}, "provider_reasoning"),
         ({"protocol": "anthropic"}, "provider_reasoning"),
         ({"api_key": "", "base_url": "https://fixture.invalid"}, "provider_key"),
         ({"models": [{"model": "one"}, {"model": "one"}]}, "provider_models"),
@@ -91,6 +96,25 @@ def test_invalid_provider_settings_are_rejected(overrides, error_code):
         assert response.json()["code"] == error_code
         assert TEST_KEY not in response.text
         assert client.get(CATALOG).json()["providers"] == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows DPAPI")
+def test_saved_mimo_generic_levels_upgrade_to_native_model_capability(tmp_path):
+    old = provider(
+        id="saved-mimo",
+        base_url="https://api.xiaomimimo.com/v1",
+        models=[{"model": "mimo-v2.6-pro", "reasoning": True}],
+    )
+    archive = json.dumps({"providers": [old]}).encode()
+    (tmp_path / "model-providers.dpapi").write_bytes(
+        b64encode(protect(archive, encrypt=True))
+    )
+    with TestClient(
+        create_app("desktop-test", profile_dir=tmp_path), headers=HEADERS
+    ) as client:
+        model = client.get(CATALOG).json()["providers"][0]["models"][0]
+        assert model["reasoning_mode"] == "auto"
+        assert model["reasoning_levels"] == ["off", "on"]
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows DPAPI")

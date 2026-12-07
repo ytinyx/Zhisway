@@ -1,7 +1,7 @@
 """Prepare a locked replay before replacing the current session."""
 
 import asyncio
-from contextlib import aclosing
+from contextlib import aclosing, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from time import time
@@ -53,6 +53,8 @@ async def prepare_resume(
     secrets: tuple[str, ...] = (),
     context: SessionContext | None = None,
     plan_approval_hint: str | None = None,
+    compact_on_resume: bool = True,
+    mutation_lock: asyncio.Lock | None = None,
 ) -> ResumeCandidate:
     _check_cancel(cancel)
     session = context or SessionContext.open(work_dir, info.session_id)
@@ -64,7 +66,8 @@ async def prepare_resume(
         history = FileHistory(session)
         if history.pending.exists():
             try:
-                await asyncio.to_thread(history.settle)
+                async with mutation_lock if mutation_lock is not None else nullcontext():
+                    await asyncio.to_thread(history.settle)
             except HistoryError as error:
                 raise ResumeError(str(error)) from error
         loaded = await asyncio.to_thread(load_session, session)
@@ -90,34 +93,37 @@ async def prepare_resume(
             offload_and_snip, loaded.messages, runtime.replacement, session
         )
         conv = Conversation.from_messages(messages)
-        agent = Agent(
-            provider,
-            registry,
-            __version__,
-            secrets=secrets,
-            runtime=runtime,
-            plan_approval_hint=plan_approval_hint,
-        )
-        overhead = await agent.request_overhead(mode, cancel)
-        before = estimate_tokens(0, messages, 0, extra_bytes=overhead)
-        threshold = automatic_threshold(context_window)
         compacted = False
         notices = []
-        if before >= (threshold if threshold > 0 else context_window):
-            async with aclosing(agent.run_force_compact(conv, mode, cancel)) as events:
-                async for event in events:
-                    if event.error:
-                        notices.append(f"恢复时压缩失败：{event.error}")
-                    if event.after_tokens is not None and not event.error:
-                        compacted = True
-            _check_cancel(cancel)
-            if (
-                estimate_tokens(0, conv.messages(), 0, extra_bytes=overhead)
-                >= context_window
-            ):
-                raise ResumeError("历史仍超出当前模型的上下文窗口，无法恢复。")
-            if compacted:
-                notices.append("已按当前模型的窗口压缩历史。")
+        if compact_on_resume:
+            agent = Agent(
+                provider,
+                registry,
+                __version__,
+                secrets=secrets,
+                runtime=runtime,
+                plan_approval_hint=plan_approval_hint,
+            )
+            overhead = await agent.request_overhead(mode, cancel)
+            before = estimate_tokens(0, messages, 0, extra_bytes=overhead)
+            threshold = automatic_threshold(context_window)
+            if before >= (threshold if threshold > 0 else context_window):
+                async with aclosing(
+                    agent.run_force_compact(conv, mode, cancel)
+                ) as events:
+                    async for event in events:
+                        if event.error:
+                            notices.append(f"恢复时压缩失败：{event.error}")
+                        if event.after_tokens is not None and not event.error:
+                            compacted = True
+                _check_cancel(cancel)
+                if (
+                    estimate_tokens(0, conv.messages(), 0, extra_bytes=overhead)
+                    >= context_window
+                ):
+                    raise ResumeError("历史仍超出当前模型的上下文窗口，无法恢复。")
+                if compacted:
+                    notices.append("已按当前模型的窗口压缩历史。")
         _check_cancel(cancel)
         if compacted or loaded.discard_range:
             await writer.append_async(

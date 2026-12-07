@@ -9,6 +9,7 @@ from .presentation import SessionPresentation
 from .writer import archive_path
 
 logger = logging.getLogger(__name__)
+SIDE_CHAT_MARKER = "desktop-side-chat.json"
 
 
 @dataclass(frozen=True)
@@ -59,7 +60,10 @@ def list_sessions(work_dir: Path, *, archived: bool | None = None) -> list[Sessi
     result = []
     for session in candidates(work_dir):
         try:
-            if (session.session_dir / "team-member").exists():
+            if any(
+                (session.session_dir / marker).exists()
+                for marker in ("team-member", SIDE_CHAT_MARKER)
+            ):
                 continue
             presentation = (
                 SessionPresentation()

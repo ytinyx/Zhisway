@@ -1,10 +1,11 @@
 import asyncio
 import json
 import shutil
-from collections.abc import AsyncGenerator, Awaitable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import aclosing, nullcontext, suppress
 from itertools import groupby
 from pathlib import Path
+from time import perf_counter_ns
 from typing import Any
 
 from .. import __version__
@@ -34,10 +35,11 @@ from ..llm import (
     ToolDefinition,
     ToolResult,
     Usage,
+    has_valid_tool_call_identities,
     mask_credentials,
 )
 from ..mcp.search import ToolSearch
-from ..mcp.tool import registered_server
+from ..mcp.tool import McpTool, registered_server
 from ..memory import render_recall
 from ..permission import Decision, Mode, Outcome
 from ..permission.blacklist import hits_blacklist
@@ -62,15 +64,15 @@ from ..subagent.scope import CONTROL_TOOLS
 from ..subagent.tasks import TaskRun
 from ..teams.context import TeamContext
 from ..tool import Registry, Result, parse_arguments
-from ..tool.agent_tool import HandoffResult
+from ..tool.agent_tool import AgentTool, HandoffResult
 from ..tool.bash import BASH_STARTED, BashTool
 from ..tool.file_history import ACTIVE_HISTORY, FileHistory
 from ..tool.read_file import ReadFileTool
 from ..tool.registry import execute_tool
-from ..tool.skill_script import SkillScript
+from ..tool.skill_script import SKILL_SCRIPT_STARTED, SkillScript
 from ..tool.team_tools import NAMES as TEAM_TOOLS
 from ..worktree.manager import Manager as WorktreeManager
-from .event import ApprovalRequest, Event, Phase, ToolEvent
+from .event import ApprovalRequest, Event, ModelCallTiming, Phase, ToolEvent
 from .runtime import SessionRuntime
 from .turn import Turn
 
@@ -95,6 +97,7 @@ class Agent:
         registry: Registry,
         version: str = __version__,
         *,
+        compact_provider: Provider | None = None,
         secrets: tuple[str, ...] = (),
         permission_engine: Engine | None = None,
         runtime: SessionRuntime | None = None,
@@ -113,12 +116,16 @@ class Agent:
         catalog: Catalog | None = None,
         task_approval: ApprovalSink | None = None,
         worktrees: WorktreeManager | None = None,
+        open_worktrees: Callable[[], Awaitable[WorktreeManager | None]] | None = None,
         team: TeamContext | None = None,
         plan_approval_hint: str | None = None,
         observe_write=None,
         note_untracked=None,
     ) -> None:
         self._provider = provider
+        self._compact_provider = (
+            provider if compact_provider is None else compact_provider
+        )
         self._team = team
         registry = team.registry(registry) if team is not None else registry
         self._base_registry = registry
@@ -143,6 +150,7 @@ class Agent:
         self._catalog = catalog
         self._task_approval = task_approval
         self._worktrees = worktrees
+        self._open_worktrees = open_worktrees
         self._plan_approval_hint = plan_approval_hint
         self._turn_id = ""
         self._observe_write = observe_write
@@ -167,6 +175,8 @@ class Agent:
         bound_checkout: bool = False,
         file_runtime: SessionRuntime | None = None,
         file_session: SessionContext | None = None,
+        observe_write=None,
+        note_untracked=None,
     ) -> "Agent":
         return Agent(
             provider,
@@ -191,6 +201,8 @@ class Agent:
             task_background_tools=task_background_tools,
             worktrees=self._worktrees,
             plan_approval_hint=self._plan_approval_hint,
+            observe_write=observe_write,
+            note_untracked=note_untracked,
         )
 
     async def run(
@@ -206,7 +218,17 @@ class Agent:
         submission_notes: tuple[tuple[int, str], ...] = (),
         turn_id: str | None = None,
         include_public_reasoning: bool = False,
+        include_model_timing: bool = False,
+        initial_subagent: ToolCall | None = None,
     ) -> AsyncGenerator[Event, None]:
+        if initial_subagent is not None and (
+            initial_subagent.name != "agent"
+            or self._catalog is None
+            or not isinstance(self._registry.get("agent"), AgentTool)
+            or self._ancestors
+            or skill is not None
+        ):
+            raise ValueError("只能为主回合指定子 Agent 派发")
         guard = self._runtime.lock if self._runtime is not None else nullcontext()
         async with guard:
             scope = (
@@ -219,7 +241,15 @@ class Agent:
             self._hook_scope = scope
             if skill is not None and skill.mode == "fork":
                 stream = self._run_explicit_fork(
-                    conv, question, skill, skill_args or "", mode, cancel
+                    conv,
+                    question,
+                    skill,
+                    skill_args or "",
+                    mode,
+                    cancel,
+                    origin=origin,
+                    turn_id=turn_id,
+                    include_public_reasoning=include_public_reasoning,
                 )
             else:
                 stream = self._run(
@@ -230,7 +260,9 @@ class Agent:
                     origin,
                     skill_args,
                     turn_id,
+                    initial_subagent,
                     include_public_reasoning=include_public_reasoning,
+                    include_model_timing=include_model_timing,
                 )
             if self._runtime and self._skills:
                 self._registry = self._base_registry
@@ -238,7 +270,8 @@ class Agent:
                 active.begin_turn()
                 active.refresh(self._skills.versions())
                 if skill is not None and skill.mode == "inline":
-                    active.activate(skill, question)
+                    body = question if skill_args is None else skill.render(skill_args)
+                    active.activate(skill, body)
             try:
                 iteration = 1
                 async with aclosing(stream) as events:
@@ -420,8 +453,10 @@ class Agent:
         origin: Origin,
         skill_args: str | None,
         turn_id: str | None = None,
+        initial_subagent: ToolCall | None = None,
         *,
         include_public_reasoning: bool = False,
+        include_model_timing: bool = False,
     ) -> AsyncGenerator[Event, None]:
         runtime = self._runtime
         if self._team is not None:
@@ -438,7 +473,9 @@ class Agent:
         )
         try:
             entries = ()
-            if runtime and runtime.memory and turn.real_user:
+            if initial_subagent is not None:
+                system = System()
+            elif runtime and runtime.memory and turn.real_user:
                 system, entries = await _interruptible(
                     asyncio.gather(
                         self._request_system(None),
@@ -467,42 +504,53 @@ class Agent:
             standard = self._request_reminder(mode, iteration)
             reminder = self._with_restore_reminder(standard)
             try:
-                if iteration > 1 and runtime and (runtime.memory or self._skills):
-                    system = await self._system_with_index(system.environment, cancel)
-                scoped_system = self._skill_system(system)
-                first = iteration == 1 and not self._ancestors
-                initial_notes = (
-                    runtime.hook_state.waiting.ready()
-                    if first and runtime and self._hooks
-                    else ()
-                )
-                base_notes = self._take_hook_notes()
-                prompt = question if skill_args is None else skill_args
-                attempt_notes = await self._attempt_hooks(
-                    prompt, mode, cancel, iteration, 1
-                )
-                reminder = self._fit_hook_notes(
-                    reminder,
-                    initial_notes + base_notes + attempt_notes,
-                    staged.messages(),
-                    scoped_system,
-                    definitions,
-                )
-                overhead = request_overhead_bytes(scoped_system, definitions, reminder)
-                async with aclosing(
-                    self._manage(
-                        staged,
-                        definitions,
-                        TriggerKind.AUTO,
-                        cancel,
-                        overhead=overhead,
-                        turn_id=turn.id,
-                        mode=mode,
+                if initial_subagent is not None:
+                    if cancel is not None and cancel.is_set():
+                        raise _TurnCancelled
+                    # A desktop role selection supplies the first and only parent tool call.
+                    pieces, calls, usage, overhead = [], [initial_subagent], None, 0
+                    terminal = StreamEvent(done=True, finish_reason="tool_calls")
+                else:
+                    if iteration > 1 and runtime and (runtime.memory or self._skills):
+                        system = await self._system_with_index(
+                            system.environment, cancel
+                        )
+                    scoped_system = self._skill_system(system)
+                    first = iteration == 1 and not self._ancestors
+                    initial_notes = (
+                        runtime.hook_state.waiting.ready()
+                        if first and runtime and self._hooks
+                        else ()
                     )
-                ) as updates:
-                    async for update in updates:
-                        yield Event(compact=update)
-                for attempt in range(2):
+                    base_notes = self._take_hook_notes()
+                    prompt = question if skill_args is None else skill_args
+                    attempt_notes = await self._attempt_hooks(
+                        prompt, mode, cancel, iteration, 1
+                    )
+                    reminder = self._fit_hook_notes(
+                        reminder,
+                        initial_notes + base_notes + attempt_notes,
+                        staged.messages(),
+                        scoped_system,
+                        definitions,
+                    )
+                    overhead = request_overhead_bytes(
+                        scoped_system, definitions, reminder
+                    )
+                    async with aclosing(
+                        self._manage(
+                            staged,
+                            definitions,
+                            TriggerKind.AUTO,
+                            cancel,
+                            overhead=overhead,
+                            turn_id=turn.id,
+                            mode=mode,
+                        )
+                    ) as updates:
+                        async for update in updates:
+                            yield Event(compact=update)
+                for attempt in range(0 if initial_subagent is not None else 2):
                     if cancel is not None and cancel.is_set():
                         raise _TurnCancelled
                     if attempt:
@@ -611,20 +659,50 @@ class Agent:
                     calls: list[ToolCall] = []
                     terminal: StreamEvent | None = None
                     usage = None
-                    async with aclosing(self._stream_once(request, cancel)) as events:
-                        async for event in events:
-                            if include_public_reasoning and event.public_reasoning:
-                                yield Event(public_reasoning=event.public_reasoning)
-                            if event.text:
-                                pieces.append(event.text)
-                                yield Event(text=event.text)
-                            calls.extend(event.tool_calls)
-                            if event.usage is not None:
-                                usage = event.usage
-                                yield Event(usage=usage)
-                            if event.err is not None or event.done:
-                                terminal = event
-                                break
+                    measure = include_model_timing and request.purpose == "chat"
+                    started_ns = perf_counter_ns()
+                    delivered_ns = 0
+                    first_token_ns = None
+                    try:
+                        async with aclosing(
+                            self._stream_once(request, cancel)
+                        ) as events:
+                            async for event in events:
+                                received_ns = perf_counter_ns()
+                                elapsed_ns = received_ns - started_ns - delivered_ns
+                                if include_public_reasoning and event.public_reasoning:
+                                    yield Event(public_reasoning=event.public_reasoning)
+                                if event.text:
+                                    if first_token_ns is None and event.text.strip():
+                                        first_token_ns = elapsed_ns
+                                    pieces.append(event.text)
+                                    yield Event(text=event.text)
+                                calls.extend(event.tool_calls)
+                                if event.usage is not None:
+                                    usage = event.usage
+                                    yield Event(
+                                        usage=usage,
+                                        model_call=ModelCallTiming(
+                                            elapsed_ns, first_token_ns
+                                        )
+                                        if measure
+                                        else None,
+                                    )
+                                delivered_ns += perf_counter_ns() - received_ns
+                                if event.err is not None or event.done:
+                                    terminal = event
+                                    break
+                    except _TurnCancelled:
+                        raise
+                    except Exception:  # noqa: BLE001
+                        terminal = StreamEvent(err=ProviderError("request"))
+                    if measure and usage is None:
+                        yield Event(
+                            model_call=ModelCallTiming(
+                                perf_counter_ns() - started_ns - delivered_ns,
+                                first_token_ns,
+                            ),
+                        )
                     if (
                         attempt
                         or runtime is None
@@ -840,7 +918,7 @@ class Agent:
                                 yield Event(notice="本次已允许，永久规则保存失败。")
                     cancelled_result = Result(NOTICE_CANCELLED, is_error=True)
                     if cancel is not None and cancel.is_set():
-                        batch_results = [cancelled_result] * len(batch)
+                        batch_results = [(cancelled_result, None)] * len(batch)
                     elif (
                         self._catalog is not None
                         and runtime is not None
@@ -849,7 +927,10 @@ class Agent:
                         and batch[0] not in refused
                         and calls[batch[0]].name in published
                     ):
-                        snapshot = staged.messages()
+                        # Direct desktop dispatch supplies the new task separately.
+                        snapshot = (
+                            conv if initial_subagent is not None else staged
+                        ).messages()
                         if results:
                             snapshot.append(
                                 Message(ROLE_TOOL, tool_results=list(results))
@@ -865,7 +946,7 @@ class Agent:
                                     result = update
                                 else:
                                     yield update
-                        batch_results = [result]
+                        batch_results = [(result, None)]
                     elif (
                         self._skills is not None
                         and self._runtime is not None
@@ -891,11 +972,11 @@ class Agent:
                                     result = update
                                 else:
                                     yield update
-                        batch_results = [result]
+                        batch_results = [(result, None)]
                     else:
                         tasks = [
                             asyncio.create_task(
-                                self._execute(
+                                self._execute_timed(
                                     calls[index],
                                     executable[index],
                                     refused.get(index),
@@ -911,10 +992,12 @@ class Agent:
                         except _TurnCancelled:
                             pass
                         batch_results = [
-                            cancelled_result if task.cancelled() else task.result()
+                            (cancelled_result, None)
+                            if task.cancelled()
+                            else task.result()
                             for task in tasks
                         ]
-                    for index, result, (name, args) in zip(
+                    for index, (result, execution_ns), (name, args) in zip(
                         batch, batch_results, descriptions, strict=True
                     ):
                         bound = executable.get(index)
@@ -950,7 +1033,12 @@ class Agent:
                             await turn.handoff()
                             yield Event(
                                 tool=ToolEvent(
-                                    Phase.END, name, args, result, calls[index].id
+                                    Phase.END,
+                                    name,
+                                    args,
+                                    result,
+                                    calls[index].id,
+                                    execution_ns=execution_ns,
                                 )
                             )
                             yield Event(
@@ -992,6 +1080,7 @@ class Agent:
                                 calls[index].id,
                                 status,
                                 file_path=prepared[index][3],
+                                execution_ns=execution_ns,
                             )
                         )
                 if cancel is not None and cancel.is_set():
@@ -1005,6 +1094,13 @@ class Agent:
             if cancel is not None and cancel.is_set():
                 await turn.finish(NOTICE_CANCELLED, "cancelled")
                 yield Event(notice=NOTICE_CANCELLED, done=True, outcome="cancelled")
+                return
+
+            if initial_subagent is not None:
+                result = results[0]
+                outcome = "error" if result.is_error else "success"
+                await turn.finish(result.content, outcome)
+                yield Event(text=result.content, done=True, outcome=outcome)
                 return
 
             if all(self._registry.get(call.name) is None for call in calls):
@@ -1046,14 +1142,27 @@ class Agent:
         args: str,
         mode: Mode,
         cancel: asyncio.Event | None,
+        *,
+        origin: Origin,
+        turn_id: str | None,
+        include_public_reasoning: bool,
     ) -> AsyncGenerator[Event, None]:
         history = conv.messages()
-        turn = Turn(conv, self._runtime, self._provider, marker, "command")
+        turn = Turn(conv, self._runtime, self._provider, marker, origin, turn_id)
+        self._turn_id = turn.id
         await self._checkpoint(marker)
         await turn.append(Message("user", marker))
         result = Result("技能调用没有完成", is_error=True)
         async with aclosing(
-            self._fork(skill, args, history, mode, cancel, live=True)
+            self._fork(
+                skill,
+                args,
+                history,
+                mode,
+                cancel,
+                live=True,
+                include_public_reasoning=include_public_reasoning,
+            )
         ) as events:
             async for event in events:
                 if isinstance(event, Result):
@@ -1065,7 +1174,7 @@ class Agent:
             yield Event(notice=NOTICE_CANCELLED, done=True, outcome="cancelled")
         elif result.is_error:
             await turn.finish(result.content, "error")
-            yield Event(notice=result.content, done=True)
+            yield Event(notice=result.content, done=True, outcome="error")
         else:
             await turn.finish(result.content, "success")
             yield Event(done=True, outcome="success")
@@ -1157,6 +1266,7 @@ class Agent:
         cancel: asyncio.Event | None,
         *,
         live: bool = False,
+        include_public_reasoning: bool = False,
     ) -> AsyncGenerator[Event | Result, None]:
         runtime, service, profiles = self._runtime, self._skills, self._fork_profiles
         if runtime is None or service is None:
@@ -1259,11 +1369,18 @@ class Agent:
                 profiles=child_profiles,
                 scope_limit=allowed,
                 delegated_args=args,
+                observe_write=self._observe_write,
+                note_untracked=self._note_untracked,
             )
             child_conv = Conversation.from_messages(messages)
             async with aclosing(
                 child.run(
-                    child_conv, skill.render(args), mode, cancel, origin="command"
+                    child_conv,
+                    skill.render(args),
+                    mode,
+                    cancel,
+                    origin="command",
+                    include_public_reasoning=include_public_reasoning,
                 )
             ) as stream:
                 async for event in stream:
@@ -1550,7 +1667,7 @@ class Agent:
         if runtime is None:
             return
         inputs = ManageInput(
-            self._provider,
+            self._compact_provider,
             conv.messages(),
             definitions,
             runtime.session,
@@ -1591,16 +1708,25 @@ class Agent:
                         runtime.reset_anchor()
                     if change.event is not None:
                         if not self._ancestors:
-                            await self._hook(
-                                HookEvent.POST_COMPACT,
-                                mode,
-                                cancel,
-                                scope=hook_scope,
-                                trigger=trigger.value,
-                                before_tokens=change.before_tokens,
-                                after_tokens=change.after_tokens,
-                                outcome="success" if change.compacted else "error",
-                            )
+                            try:
+                                await self._hook(
+                                    HookEvent.POST_COMPACT,
+                                    mode,
+                                    cancel,
+                                    scope=hook_scope,
+                                    trigger=trigger.value,
+                                    before_tokens=change.before_tokens,
+                                    after_tokens=change.after_tokens,
+                                    outcome="success" if change.compacted else "error",
+                                )
+                            except _TurnCancelled:
+                                if (
+                                    trigger is not TriggerKind.MANUAL
+                                    or not change.compacted
+                                ):
+                                    raise
+                                # The summary is committed before the post-compaction hook.
+                                await runtime.hook_state.cancel_tasks(scope=hook_scope)
                         yield change.event
                     return
 
@@ -1801,6 +1927,19 @@ class Agent:
             raise PermissionError("工具结果路径不是独立普通文件")
         return ReadFileTool(session.work_dir)
 
+    async def _execute_timed(
+        self,
+        call: ToolCall,
+        bound: ToolCall | None,
+        refused: Result | None,
+        mode: Mode,
+    ) -> tuple[Result, int | None]:
+        if refused is not None:
+            return refused, None
+        started_ns = perf_counter_ns()
+        result = await self._execute(call, bound, None, mode)
+        return result, perf_counter_ns() - started_ns
+
     async def _execute(
         self,
         call: ToolCall,
@@ -1836,6 +1975,7 @@ class Agent:
                 )
             else:
                 runtime = self._file_runtime
+                tool = self._registry.get(bound.name)
                 if runtime is not None and bound.name in {"write_file", "edit_file"}:
                     track = runtime.writer is not None and not runtime._archive_failed
                     history = FileHistory(
@@ -1877,13 +2017,26 @@ class Agent:
                     ):
                         result.content += "\n当前会话存档中断，本次写入无持久回退记录。"
                         runtime.rewind_notice_pending = False
-                elif bound.name == "bash" and self._note_untracked is not None:
-                    token = BASH_STARTED.set(self._note_untracked)
+                elif self._note_untracked is not None and (
+                    bound.name == "bash" or isinstance(tool, SkillScript)
+                ):
+                    started = (
+                        SKILL_SCRIPT_STARTED
+                        if isinstance(tool, SkillScript)
+                        else BASH_STARTED
+                    )
+                    token = started.set(self._note_untracked)
                     try:
                         result = await self._registry.execute(bound.name, bound.input)
                     finally:
-                        BASH_STARTED.reset(token)
+                        started.reset(token)
                 else:
+                    if (
+                        self._note_untracked is not None
+                        and isinstance(tool, McpTool)
+                        and tool.category == "command"
+                    ):
+                        self._note_untracked()
                     result = await self._registry.execute(bound.name, bound.input)
         except Exception:  # noqa: BLE001
             return Result("工具执行失败", is_error=True)
@@ -1953,17 +2106,7 @@ def _mask_arguments(value: Any, secrets: tuple[str, ...]) -> Any:
 
 
 def _complete_batch(calls: list[ToolCall], reason: str | None) -> bool:
-    return (
-        reason in _CALL_ENDINGS
-        and all(
-            isinstance(call.id, str)
-            and call.id.strip()
-            and isinstance(call.name, str)
-            and call.name.strip()
-            for call in calls
-        )
-        and len({call.id for call in calls}) == len(calls)
-    )
+    return reason in _CALL_ENDINGS and has_valid_tool_call_identities(calls)
 
 
 async def _interruptible[T](step: Awaitable[T], cancel: asyncio.Event | None) -> T:

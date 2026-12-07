@@ -6,10 +6,17 @@ import SessionManagementDialog from './SessionManagementDialog.vue'
 import type { ChangeSession, SessionRow } from './protocol'
 import type { PresentedWorkspace } from './workspacePresentation'
 
-const props = defineProps<{ ready: boolean; workspaces: PresentedWorkspace[]; changeSession: ChangeSession }>()
+const props = defineProps<{
+  ready: boolean; workspaces: PresentedWorkspace[]; workspaceId: string; changeSession: ChangeSession;
+}>()
 const emit = defineEmits<{ close: []; 'models-changed': [] }>()
-const section = ref<'models' | 'archived'>('models')
-const savingModels = ref(false)
+const sections = [
+  { id: 'models', label: '模型', icon: 'database', description: '管理模型供应商，并选择默认用于聊天的模型。' },
+  { id: 'archived', label: '已归档会话', icon: 'archive', description: '恢复后，会话将回到所属工作区。' },
+] as const
+const section = ref<typeof sections[number]['id']>('models')
+const currentSection = computed(() => sections.find(item => item.id === section.value) ?? sections[0])
+const saving = ref(false)
 const dialog = ref<HTMLDialogElement>()
 const heading = ref<HTMLHeadingElement>()
 const status = ref<HTMLElement>()
@@ -26,7 +33,7 @@ let loadRevision = 0
 let removalTrigger: HTMLButtonElement | null = null
 
 const search = computed(() => query.value.trim().toLowerCase())
-const busy = computed(() => savingModels.value || !!restoring.value || !!removal.value)
+const busy = computed(() => saving.value || !!restoring.value || !!removal.value)
 const hasArchives = computed(() => Object.values(archives.value).some(rows => rows.length > 0))
 const groups = computed(() => props.workspaces.flatMap(workspace => {
   const rows = archives.value[workspace.id] ?? []
@@ -149,24 +156,20 @@ onMounted(() => {
     <aside class="settings-rail">
       <p id="settings-label" class="settings-caption">设置</p>
       <nav aria-label="设置分类">
-        <button type="button" :aria-current="section === 'models' ? 'page' : undefined" class="settings-category"
-                :disabled="busy" @click="chooseSection('models')">
-          <Icon name="database" />模型
-        </button>
-        <button type="button" :aria-current="section === 'archived' ? 'page' : undefined" class="settings-category"
-                :disabled="busy" @click="chooseSection('archived')">
-          <Icon name="archive" />已归档会话
+        <button v-for="item in sections" :key="item.id" type="button" class="settings-category"
+                :aria-current="section === item.id ? 'page' : undefined" :disabled="busy"
+                @click="chooseSection(item.id)">
+          <Icon :name="item.icon" />{{ item.label }}
         </button>
       </nav>
     </aside>
     <section class="settings-content" aria-labelledby="settings-page-title">
       <header class="settings-header">
-        <h1 id="settings-page-title" ref="heading" tabindex="-1">{{ section === 'models' ? '模型' : '已归档会话' }}</h1>
-        <p v-if="section === 'models'">管理模型供应商，并选择默认用于聊天的模型。</p>
-        <p v-else>恢复后，会话将回到所属工作区。</p>
+        <h1 id="settings-page-title" ref="heading" tabindex="-1">{{ currentSection.label }}</h1>
+        <p v-if="currentSection.description">{{ currentSection.description }}</p>
       </header>
       <div v-if="section === 'models'" class="settings-body">
-        <ModelProviderSettings :ready="ready" @busy-change="savingModels = $event" @changed="emit('models-changed')" />
+        <ModelProviderSettings :ready="ready" @busy-change="saving = $event" @changed="emit('models-changed')" />
       </div>
       <div v-else class="settings-body" :aria-busy="loading">
         <p ref="status" class="archive-note" role="status" tabindex="-1">{{ loading ? '正在读取已归档会话…' : notice }}</p>

@@ -110,3 +110,145 @@ def test_background_notification_consumes_at_adapter_boundary(tmp_path):
         await runtime.tasks.close()
 
     asyncio.run(scenario())
+
+
+def test_direct_foreground_launch_uses_child_result_without_parent_request(tmp_path):
+    from zhisway.tool.agent_tool import AgentTool
+
+    async def scenario():
+        registry = new_default_registry(tmp_path)
+        registry.register(AgentTool(foreground_only=True))
+        runtime = SessionRuntime(SessionContext.create(tmp_path), 128_000)
+        runtime.tasks.enabled = False
+
+        class Provider(Scripted):
+            async def stream(self, request):
+                self.requests.append(request)
+                assert request.purpose == "subagent"
+                assert {item.name for item in request.tools} == {
+                    "read_file",
+                    "glob",
+                    "grep",
+                }
+                yield StreamEvent(text="child result", done=True, finish_reason="stop")
+
+        provider, conversation = Provider(), Conversation()
+        agent = Agent(
+            provider,
+            registry,
+            runtime=runtime,
+            catalog=Catalog.load(tmp_path, home=tmp_path / "home"),
+        )
+        call = ToolCall(
+            "local-agent-launch",
+            "agent",
+            json.dumps(
+                {"description": "Check", "prompt": "Look", "subagent_type": "explore"}
+            ),
+        )
+        events = [
+            event
+            async for event in agent.run(conversation, "Look", initial_subagent=call)
+        ]
+        assert len(provider.requests) == 1
+        assert any(event.foreground_task is not None for event in events)
+        assert events[-1].outcome == "success" and events[-1].text == "child result"
+        messages = conversation.messages()
+        assert (
+            messages[1].tool_calls[0].id
+            == messages[2].tool_results[0].tool_call_id
+            == call.id
+        )
+        assert messages[-1].content == "child result"
+        assert runtime.tasks.list() == ()
+
+    asyncio.run(scenario())
+
+
+def test_desktop_lazy_worktree_opens_only_on_selected_non_plan_role(
+    tmp_path, monkeypatch
+):
+    from zhisway.application.session import open_session
+    from zhisway.application.workspace import Workspace
+    from zhisway.config import Config, ProviderConfig
+    from zhisway.desktop_api.runs import Run
+    from zhisway.desktop_api.turn_connectors import run_with_connectors
+    from zhisway.mcp.config import Config as McpConfig
+    from zhisway.permission import Mode
+    from zhisway.worktree.models import WorktreeError
+
+    role_dir = tmp_path / ".zhisway" / "agents"
+    role_dir.mkdir(parents=True)
+    (role_dir / "isolated.md").write_text(
+        "---\nname: isolated\ndescription: Isolated check\nisolation: worktree\n---\nCheck the files.\n",
+        encoding="utf-8",
+    )
+    providers = [ProviderConfig("fixture", "openai", "dummy", "fixture")]
+    workspace = Workspace(tmp_path, tmp_path, Config(providers), "", None)
+    no_delegation = StreamEvent(text="ordinary reply", done=True, finish_reason="stop")
+    model_delegation = StreamEvent(
+        tool_calls=[
+            ToolCall(
+                "selected-worktree",
+                "agent",
+                json.dumps(
+                    {
+                        "description": "Check",
+                        "prompt": "Look",
+                        "subagent_type": "isolated",
+                    }
+                ),
+            )
+        ],
+        done=True,
+        finish_reason="tool_calls",
+    )
+    provider = Scripted(no_delegation, model_delegation, no_delegation)
+    opens = []
+
+    async def unavailable_manager():
+        opens.append(len(provider.requests))
+        raise WorktreeError("test repository is unavailable")
+
+    monkeypatch.setattr(workspace, "manager", unavailable_manager)
+    monkeypatch.setattr(
+        "zhisway.application.session.new_provider", lambda *_, **__: provider
+    )
+
+    async def scenario():
+        context = SessionContext.create(tmp_path)
+        session = await open_session(workspace, context, None, 0, asyncio.Event())
+
+        async def execute(label, mode, role=None):
+            run = Run("workspace", context.session_id, label, "Check", 0, mode=mode)
+            events = [
+                event
+                async for event in run_with_connectors(
+                    session,
+                    providers,
+                    run,
+                    provider,
+                    "Check",
+                    (),
+                    disabled_tools=frozenset(),
+                    mcp=McpConfig(),
+                    observe_write=None,
+                    note_untracked=lambda: None,
+                    workspace=workspace,
+                    subagent_type=role,
+                )
+            ]
+            return events[-1]
+
+        try:
+            assert (await execute("ordinary", Mode.DEFAULT)).outcome == "success"
+            assert opens == []
+            planned = await execute("plan", Mode.PLAN, "isolated")
+            assert planned.outcome == "error" and "工作树" in planned.text
+            assert opens == []
+            assert (await execute("delegate", Mode.DEFAULT)).outcome == "success"
+            assert opens == [2]
+        finally:
+            await session.close()
+
+    asyncio.run(scenario())

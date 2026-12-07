@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
 from .. import __version__
@@ -16,6 +17,11 @@ from ..memory import MemoryManager
 from ..permission import Mode
 from ..permission.engine import Engine
 from ..session import Record, SessionInfo, SessionWriter
+from ..skills.executor import ForkProfiles
+from ..skills.service import SkillService
+from ..subagent.catalog import Catalog
+from ..subagent.definition import Role
+from ..teams.context import TeamContext
 from ..tool import Registry
 from ..worktree.manager import Manager
 from ..worktree.models import Worktree, WorktreeError
@@ -28,9 +34,11 @@ _DESKTOP_PLAN_APPROVAL = "从权限菜单切换模式，再发送执行指令"
 
 
 async def archive_usage(
-    runtime: SessionRuntime, usage: Usage, incomplete: bool
-) -> None:
-    await runtime.archive(Record("usage", usage=usage, usage_incomplete=incomplete))
+    runtime: SessionRuntime, usage: Usage, incomplete: bool, *, required: bool = True
+) -> bool:
+    return await runtime.archive(
+        Record("usage", usage=usage, usage_incomplete=incomplete), required=required
+    )
 
 
 class BindingUnavailable(WorktreeError):
@@ -54,17 +62,39 @@ class SharedSession:
     mode: Mode = field(default=Mode.DEFAULT, kw_only=True)
 
     def agent(
-        self, provider: Provider, *, observe_write=None, note_untracked=None
+        self,
+        provider: Provider,
+        *,
+        compact_provider: Provider | None = None,
+        registry: Registry | None = None,
+        skills: SkillService | None = None,
+        fork_profiles: ForkProfiles | None = None,
+        catalog: Catalog | None = None,
+        worktrees: Manager | None = None,
+        open_worktrees: Callable[[], Awaitable[Manager | None]] | None = None,
+        team: TeamContext | None = None,
+        role: Role | None = None,
+        observe_write=None,
+        note_untracked=None,
     ) -> Agent:
         return Agent(
             provider,
-            self.registry,
+            self.registry if registry is None else registry,
             __version__,
+            compact_provider=compact_provider,
             runtime=self.runtime,
             secrets=self.secrets,
             permission_engine=self.permissions,
             hooks=self.hooks,
             plan_approval_hint=_DESKTOP_PLAN_APPROVAL,
+            skills=skills,
+            fork_profiles=fork_profiles,
+            catalog=catalog,
+            worktrees=worktrees,
+            open_worktrees=open_worktrees,
+            team=team,
+            role=role,
+            scope_limit=registry.names() if role is not None and registry is not None else None,
             observe_write=observe_write,
             note_untracked=note_untracked,
         )
@@ -77,9 +107,10 @@ class SharedSession:
                 self.runtime.writer.update_secrets(self.secrets)
             self.call_log.update_secrets(self.secrets)
             self.hooks.secrets = self.secrets
-            self.runtime.memory = MemoryManager(
-                self.runtime.session.work_dir, secrets=self.secrets
-            )
+            if self.runtime.memory is not None:
+                self.runtime.memory = MemoryManager(
+                    self.runtime.session.work_dir, secrets=self.secrets
+                )
         for known, provider in self.providers:
             if known == config:
                 return provider
@@ -119,6 +150,9 @@ async def open_session(
     original: bool = False,
     manager: Manager | None = None,
     secrets: tuple[str, ...] = (),
+    compact_on_resume: bool = True,
+    use_memory: bool = True,
+    mutation_lock: asyncio.Lock | None = None,
 ) -> SharedSession:
     root = workspace.root
     secrets = tuple(
@@ -129,7 +163,7 @@ async def open_session(
         root, workspace.providers
     )
     hooks.secrets = secrets
-    memory = MemoryManager(root, secrets=secrets)
+    memory = MemoryManager(root, secrets=secrets) if use_memory else None
     registry = workspace.registry
     call_log = ModelCallLog(root, secrets=secrets)
     provider = new_provider(config, call_log=call_log)
@@ -175,6 +209,8 @@ async def open_session(
                 secrets=secrets,
                 context=context,
                 plan_approval_hint=_DESKTOP_PLAN_APPROVAL,
+                compact_on_resume=compact_on_resume,
+                mutation_lock=mutation_lock,
             )
             runtime, conversation = candidate.runtime, candidate.conversation
             notices, incomplete = candidate.notices, candidate.usage_incomplete
@@ -189,6 +225,8 @@ async def open_session(
                 context, window, writer=writer, instructions=instructions, memory=memory
             )
             conversation, notices, incomplete = Conversation(), [], False
+        if mutation_lock is not None:
+            runtime.mutation_lock = mutation_lock
         runtime.tasks.enabled = False
         await dispatch_session_hook(
             hooks,

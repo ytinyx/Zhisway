@@ -10,6 +10,7 @@ from ..llm import Message, ToolCall, ToolResult, Usage
 from ..llm.reasoning import ReasoningReplay, ThinkingBlock
 from ..tool import parse_arguments
 from .rewind import Checkpoint
+from .usage_metrics import ModelUsageSnapshot, SessionUsageMetrics, TurnUsageMetrics
 from .writer import OUTCOMES, Record, archive_path
 
 
@@ -35,6 +36,7 @@ class LoadedSession:
     has_real_user: bool = False
     usage: Usage = field(default_factory=Usage)
     usage_incomplete: bool = True
+    usage_metrics: SessionUsageMetrics = field(default_factory=SessionUsageMetrics)
     checkpoints: tuple[Checkpoint, ...] = ()
     committed_rewinds: set[str] = field(default_factory=set)
     conversation_rewinds: set[str] = field(default_factory=set)
@@ -240,6 +242,8 @@ def _decode(data: dict, line: int) -> Record:
         ):
             raise ValueError("无效的用量记录")
         return Record(kind, ts=ts, usage=Usage(*values), usage_incomplete=incomplete)
+    if kind == "usage_metrics":
+        return Record(kind, ts=ts, usage_metrics=TurnUsageMetrics.decode(data["metrics"]))
     if kind in ("checkpoint", "rewind"):
         checkpoint = _text(data, "checkpoint")
         if re.fullmatch(r"[0-9a-f]{12}", checkpoint) is None:
@@ -272,7 +276,7 @@ def _decode(data: dict, line: int) -> Record:
             rewind_mode=mode,
             transaction_id=transaction,
         )
-    if kind not in ("compact", "resume_boundary") or "messages" not in data:
+    if kind not in ("compact", "resume_boundary", "session_seed") or "messages" not in data:
         raise ValueError
     messages = []
     batch = _ToolBatch()
@@ -296,9 +300,19 @@ def _decode(data: dict, line: int) -> Record:
         )
     ):
         raise ValueError
-    if batch.pending or not any(
-        m.role == "user" and m.content.strip() for m in messages
-    ):
+    if batch.pending:
+        raise ValueError
+    if kind == "session_seed":
+        if line != 1 or "discard_range" in data:
+            raise ValueError
+        return Record(
+            kind,
+            messages=tuple(messages),
+            label=_text(data, "label"),
+            model=_text(data, "model") if "model" in data else None,
+            ts=ts,
+        )
+    if not any(m.role == "user" and m.content.strip() for m in messages):
         raise ValueError
     bounds = data.get("discard_range")
     if bounds is not None:
@@ -417,15 +431,17 @@ def load_session(
     users: dict[str, str] = {}
     answers: dict[str, str] = {}
     successes: dict[str, SuccessfulTurn] = {}
+    reply_metrics: dict[str, ModelUsageSnapshot] = {}
     batch = _ToolBatch()
     pending_line = None
     pending_turn = None
     broken = False
     original = records
     records, activity, rewound, file_boundary = _rewind_records(records, loaded)
+    seeded = False
     loaded.turn_ids = {record.turn_id for _, record in records if record.turn_id}
     history_start = next(
-        (i for i, r in reversed(records) if r.kind in ("compact", "resume_boundary")), 0
+        (i for i, r in reversed(records) if r.kind in ("compact", "resume_boundary", "session_seed")), 0
     )
     for line, record in records:
         kind, turn = record.kind, record.turn_id
@@ -435,8 +451,18 @@ def load_session(
                 loaded.usage.output_tokens + record.usage.output_tokens,
             )
             loaded.usage_incomplete = record.usage_incomplete
+            loaded.usage_metrics.usage_calls += 1
             continue
-        if kind in ("compact", "resume_boundary"):
+        if (metrics := record.usage_metrics) is not None:
+            loaded.usage_metrics.add_turn(metrics)
+            if metrics.last_call is not None:
+                reply_metrics[metrics.turn_id] = metrics.last_call
+            continue
+        if kind in ("compact", "resume_boundary", "session_seed"):
+            if kind == "session_seed":
+                seeded = True
+                loaded.title = record.label or None
+                loaded.model = record.model
             if line == history_start:
                 loaded.messages = list(record.messages)
                 if (
@@ -500,6 +526,8 @@ def load_session(
     if pending_line is not None:
         loaded.discard_range = (pending_line, last_line)
     loaded.successful_turns = list(successes.values())
+    for turn_id in successes:
+        loaded.usage_metrics.add_reply(reply_metrics.get(turn_id))
     loaded.processed_turn_ids.intersection_update(successes)
     if rewound:
         first = next(
@@ -533,6 +561,8 @@ def load_session(
         and loaded.messages
     ):
         loaded.title = f"命令会话 {session.session_id}"
+    if seeded and loaded.title is None:
+        loaded.title = "新对话"
     if activity is not None:
         loaded.last_activity = max(loaded.last_activity or 0, activity)
     return loaded

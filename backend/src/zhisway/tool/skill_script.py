@@ -2,6 +2,8 @@ import hashlib
 import os
 import shutil
 import sys
+from collections.abc import Callable
+from contextvars import ContextVar
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -15,6 +17,9 @@ from .bash import _format_output
 from .process import run_process
 
 _MAX_INPUT = 64 * 1024
+SKILL_SCRIPT_STARTED: ContextVar[Callable[[], None] | None] = ContextVar(
+    "skill_script_started", default=None
+)
 
 
 class SkillScript:
@@ -60,7 +65,9 @@ class SkillScript:
             entry = Path(scratch) / self.spec.script.name
             entry.write_bytes(source)
             argv = _runner(entry) + self.spec.command[1:]
-            code, stdout, stderr = await run_process(argv, data, self.work_dir)
+            code, stdout, stderr = await run_process(
+                argv, data, self.work_dir, on_start=SKILL_SCRIPT_STARTED.get()
+            )
             return Result(
                 _format_output(code, stdout, stderr), is_error=code != 0, exit_code=code
             )

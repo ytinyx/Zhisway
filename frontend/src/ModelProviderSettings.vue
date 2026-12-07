@@ -1,11 +1,14 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import type { DesktopModelProvider, DiscoverProviderModelsInput, ModelProviderCatalog, ModelProviderInput } from './protocol'
+import {
+  modelReasoningLevels, reasoningEffortLabels, type DesktopModelProvider, type DiscoverProviderModelsInput,
+  type ModelProviderCatalog, type ModelProviderInput, type ModelReasoning, type ModelReasoningMode,
+} from './protocol'
 
 const props = defineProps<{ ready: boolean }>()
 const emit = defineEmits<{ changed: []; 'busy-change': [busy: boolean] }>()
 
-type ModelDraft = { id: number; model: string; name: string; contextWindow: number | ''; reasoning: boolean }
+type ModelDraft = { id: number; model: string; name: string; contextWindow: number | ''; reasoningMode: ModelReasoningMode }
 type ProviderDraft = {
   original?: DesktopModelProvider
   name: string
@@ -19,7 +22,7 @@ type Mutation = 'save' | 'remove' | 'default'
 type ModelDiscovery =
   | { state: 'loading' }
   | { state: 'error'; message: string }
-  | { state: 'ready'; models: string[]; selected: string }
+  | { state: 'ready'; models: string[]; capabilities?: Record<string, ModelReasoning>; selected: string }
 const savingText: Record<Mutation, string> = {
   save: '正在保存供应商…',
   remove: '正在删除供应商…',
@@ -71,13 +74,42 @@ const keyHint = computed(() => {
   if (loopback.value) return '本机回环地址可以留空。'
   return '请输入用于当前接口的 API 密钥。'
 })
-const reasoningSupported = computed(() => editor.value?.protocol === 'openai'
-  && endpoint(editor.value.baseUrl)?.hostname !== 'api.deepseek.com')
+const manualReasoningSupported = computed(() => {
+  const draft = editor.value
+  const host = endpoint(draft?.baseUrl ?? '')?.hostname
+  return draft?.protocol === 'openai' && host !== 'api.deepseek.com' && host !== 'api.xiaomimimo.com'
+})
 const modelsToAdd = computed(() => {
   const result = discovery.value
   if (result?.state !== 'ready') return []
   const existing = new Set(editor.value?.models.map(row => row.model))
   return result.models.filter(model => !existing.has(model))
+})
+const reasoningSources = { provider: '供应商接口', catalog: '模型能力目录', manual: '手动设置' }
+const expandedReasoning = computed(() => {
+  const draft = editor.value
+  const row = draft?.models.find(item => item.id === expandedModel.value)
+  if (!draft || !row || row.reasoningMode !== 'auto') return
+  const current = discovery.value
+  if (current?.state === 'ready' && current.models.includes(row.model)) {
+    const capabilities = current.capabilities
+    return capabilities && Object.hasOwn(capabilities, row.model) ? capabilities[row.model] : undefined
+  }
+  const original = draft.original
+  if (original?.protocol === draft.protocol && normalizedUrl(original.base_url ?? '') === normalizedUrl(draft.baseUrl)
+      && !draft.apiKey.trim()) {
+    const existing = original.models.find(item => item.model === row.model)
+    if (existing?.reasoning_source === 'provider' || existing?.reasoning_source === 'catalog') return existing
+  }
+})
+const expandedLevels = computed(() => modelReasoningLevels(expandedReasoning.value))
+const expandedReasoningSummary = computed(() => {
+  if (!expandedLevels.value.length) return ''
+  const names = expandedLevels.value.map(level => reasoningEffortLabels[level]).join('、')
+  const fallback = expandedReasoning.value?.reasoning_default
+  const defaultName = fallback && expandedLevels.value.includes(fallback) ? `，供应商默认${reasoningEffortLabels[fallback]}` : ''
+  const source = expandedReasoning.value?.reasoning_source
+  return `${source ? `${reasoningSources[source]} · ` : ''}${names}${defaultName}`
 })
 
 function endpoint(value: string) {
@@ -94,12 +126,13 @@ function enteredCredentials(draft: ProviderDraft) {
 }
 
 function modelDraft(model?: DesktopModelProvider['models'][number]): ModelDraft {
+  const legacyManual = model?.reasoning && (!model.reasoning_levels || model.reasoning_source === 'manual')
   return {
     id: ++modelRowId,
     model: model?.model ?? '',
     name: model?.name !== model?.model ? model?.name ?? '' : '',
     contextWindow: model?.context_window_override || '',
-    reasoning: model?.reasoning ?? false,
+    reasoningMode: model?.reasoning_mode ?? (legacyManual ? 'manual' : 'auto'),
   }
 }
 
@@ -218,7 +251,7 @@ async function discoverModels() {
     const result = await window.zhisway.discoverProviderModels(input)
     if (current !== discoveryRequestId) return
     discovery.value = result.ok
-      ? { state: 'ready', models: [...new Set(result.value.models)], selected: '' }
+      ? { state: 'ready', models: [...new Set(result.value.models)], capabilities: result.value.capabilities, selected: '' }
       : { state: 'error', message: result.message }
   } catch {
     if (current === discoveryRequestId) {
@@ -273,6 +306,11 @@ async function removeModel(index: number) {
   modelInput.value?.focus()
 }
 
+function reasoningInput(row: ModelDraft) {
+  const mode = row.reasoningMode === 'manual' && !manualReasoningSupported.value ? 'auto' : row.reasoningMode
+  return { reasoning_mode: mode, ...(mode === 'manual' ? { reasoning: true } : {}) }
+}
+
 async function saveProvider() {
   const draft = editor.value
   if (!draft) return
@@ -290,7 +328,7 @@ async function saveProvider() {
       model: row.model.trim(),
       ...(row.name.trim() ? { name: row.name.trim() } : {}),
       ...(row.contextWindow !== '' ? { context_window: row.contextWindow } : {}),
-      ...(row.reasoning && reasoningSupported.value ? { reasoning: true } : {}),
+      ...reasoningInput(row),
     })),
     ...enteredCredentials(draft),
   }
@@ -338,6 +376,12 @@ watch([
   () => editor.value?.apiKey,
   () => props.ready,
 ], clearDiscovery, { flush: 'sync' })
+watch([editor, manualReasoningSupported], ([draft, supported]) => {
+  if (!draft || supported) return
+  for (const row of draft.models) {
+    if (row.reasoningMode === 'manual') row.reasoningMode = 'auto'
+  }
+})
 watch(() => props.ready, ready => {
   if (ready) void loadCatalog()
   else {
@@ -453,10 +497,17 @@ onBeforeUnmount(() => {
                     <label :for="'model-context-' + row.id">上下文（tokens）</label>
                     <input :id="'model-context-' + row.id" v-model.number="row.contextWindow" placeholder="可选" type="number" min="0" max="100000000" step="1" />
                   </div>
-                  <label v-if="reasoningSupported" class="reasoning-toggle">
-                    <input v-model="row.reasoning" type="checkbox" />
-                    <span>支持推理等级（reasoning_effort）</span>
-                  </label>
+                  <div class="field reasoning-setting">
+                    <label :for="'reasoning-mode-' + row.id">推理设置</label>
+                    <select :id="'reasoning-mode-' + row.id" v-model="row.reasoningMode">
+                      <option value="auto">自动识别</option>
+                      <option v-if="manualReasoningSupported" value="manual">手动指定 Low、Medium、High</option>
+                      <option value="disabled">隐藏推理选项</option>
+                    </select>
+                    <p v-if="row.reasoningMode === 'auto'" class="hint" role="status">
+                      {{ expandedReasoningSummary || '可通过获取可用模型更新推理能力。' }}
+                    </p>
+                  </div>
                 </div>
               </li>
             </ul>
@@ -559,7 +610,7 @@ h3 { margin: 0; font-size: 14px; font-weight: 600; }
 fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
 .field { min-width: 0; margin-top: 11px; }
 .field label { display: block; margin: 0 0 6px; font-size: 13px; }
-.field input:not([type='checkbox']), .field select {
+.field input, .field select {
   width: 100%; min-width: 0; min-height: 38px; padding: 7px 10px;
   border: 1px solid #585858; border-radius: 8px; background: #202020; color: inherit; font-size: 13px;
 }
@@ -572,8 +623,7 @@ fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
 .model-entry > span { overflow-wrap: anywhere; }
 .model-options { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; padding-bottom: 6px; }
 .model-options .field { margin-top: 0; }
-.model-options .reasoning-toggle { grid-column: 1 / -1; display: flex; align-items: center; gap: 5px; margin: 0; color: #b5bdcb; }
-.reasoning-toggle input { margin: 0; }
+.reasoning-setting { grid-column: 1 / -1; }
 .model-input-row { margin-bottom: 10px; }
 .model-input-row input, .model-input-row select { flex: 1; }
 .editor-actions { margin-top: 18px; justify-content: flex-end; }

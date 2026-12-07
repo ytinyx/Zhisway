@@ -2,6 +2,7 @@ import asyncio
 import os
 import signal
 import sys
+from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 
@@ -29,6 +30,8 @@ async def run_process(
     argv: tuple[str, ...],
     data: bytes,
     work_dir: Path,
+    *,
+    on_start: Callable[[], None] | None = None,
 ) -> tuple[int, tuple[str, bool], tuple[str, bool]]:
     windows = os.name == "nt"
     if windows:
@@ -62,6 +65,8 @@ async def run_process(
             with suppress(ProcessLookupError):
                 proc.kill()
         await proc.communicate()
+        if not windows and on_start is not None:
+            on_start()
         raise
     assert (
         proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
@@ -95,6 +100,8 @@ async def run_process(
         _collect(proc.stdout), _collect(proc.stderr), proc.wait(), send()
     )
     try:
+        if on_start is not None:
+            on_start()
         stdout, stderr, code, _ = await asyncio.shield(collected)
     finally:
         close_group()

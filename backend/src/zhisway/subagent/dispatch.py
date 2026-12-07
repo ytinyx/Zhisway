@@ -12,7 +12,7 @@ from ..permission import Mode, Outcome
 from ..skills.executor import endpoint
 from ..teams.models import TeamError
 from ..tool import Result, parse_arguments
-from ..tool.agent_tool import HandoffResult
+from ..tool.agent_tool import AgentTool, HandoffResult
 from ..tool.task_tools import task_result
 from ..worktree.models import WorktreeError
 from ..worktree.task import worktree_message
@@ -80,6 +80,16 @@ async def dispatch_task_call(
             yield task_result({"task_id": task.id, "status": "async_launched"})
             return
 
+        fork_context = args.get("fork_context", False)
+        if type(fork_context) is not bool:
+            raise ValueError("fork_context 需要布尔值")
+        if fork_context and (
+            not isinstance(tool := agent._registry.get("agent"), AgentTool)
+            or not tool.foreground_only
+            or args.get("team_name")
+        ):
+            raise ValueError("fork_context 适用于普通桌面子任务")
+
         if team_name := args.get("team_name"):
             scope = agent._team
             team = scope.team() if scope is not None else None
@@ -90,20 +100,26 @@ async def dispatch_task_call(
                 or team.slug != team_name
             ):
                 raise TeamError("只能向当前 Lead 已创建的团队派员。")
-            if not manager.enabled or mode is Mode.PLAN:
+            if not scope.can_start_member() or mode is Mode.PLAN:
                 raise TeamError("当前模式不允许启动团队队员。")
             assert scope.manager is not None
+            controller = scope.delegation_agent(agent)
+            roles = controller._catalog or catalog
             name = args.get("subagent_type")
             use_fork = not name and scope.fork
             role = (
                 Role("fork", "团队任务", "", "builtin")
                 if use_fork
-                else catalog.find(name or "general-purpose")
+                else roles.find(name or "general-purpose")
             )
             if role is None:
                 raise TeamError("找不到队员角色。")
-            model = _resolve_model(agent, args.get("model"), role.model)
-            if approval := _endpoint_approval(agent, model, args["description"]):
+            model = _resolve_model(controller, args.get("model"), role.model)
+            profiles = controller._fork_profiles
+            selected = model or profiles.selected if profiles is not None else model
+            if approval := _endpoint_approval(
+                agent, selected, args["description"], include_snapshot=use_fork
+            ):
                 yield Event(approval=approval)
                 if not await _approved(approval, cancel):
                     raise TeamError("未获准使用该模型服务。")
@@ -111,8 +127,6 @@ async def dispatch_task_call(
                 raise TeamError("已取消派员。")
             from ..teams.member import endpoint_key
 
-            profiles = agent._fork_profiles
-            selected = model or profiles.selected if profiles is not None else None
             member = await scope.manager.add(
                 team,
                 args.get("name") or role.name,
@@ -168,8 +182,11 @@ async def dispatch_task_call(
         background = manager.enabled and (
             not name or role.background or explicit_background
         )
+        include_snapshot = fork_context or not name
         model = _resolve_model(agent, args.get("model"), role.model)
-        if approval := _endpoint_approval(agent, model, args["description"]):
+        if approval := _endpoint_approval(
+            agent, model, args["description"], include_snapshot=include_snapshot
+        ):
             yield Event(approval=approval)
             if not await _approved(approval, cancel):
                 raise ValueError("未获准使用该模型服务")
@@ -180,13 +197,13 @@ async def dispatch_task_call(
             agent,
             role,
             mode,
-            messages=fork_messages(messages) if not name else None,
+            messages=fork_messages(messages) if include_snapshot else None,
             fork=not name,
             model=model,
             approve=lambda task, request: _publish_approval(agent, task, request),
         )
         try:
-            await runner.workspace.prime()
+            await runner.prime_workspace()
             if cancel is not None and cancel.is_set():
                 raise ValueError("已取消子任务")
             task = manager.start(
@@ -230,7 +247,11 @@ def _resolve_model(
 
 
 def _endpoint_approval(
-    agent: Agent, model: ProviderConfig | None, label: str
+    agent: Agent,
+    model: ProviderConfig | None,
+    label: str,
+    *,
+    include_snapshot: bool = False,
 ) -> ApprovalRequest | None:
     profiles = agent._fork_profiles
     if (
@@ -240,12 +261,17 @@ def _endpoint_approval(
     ):
         return None
     scheme, host, port, path = endpoint(model)
+    context_description = (
+        "当前主对话快照（含工具调用与回执）"
+        if include_snapshot
+        else "该角色可用的对话背景"
+    )
     return ApprovalRequest(
         "agent",
         mask_credentials(label, agent._secrets),
         "子 Agent 将使用另一个模型服务",
         asyncio.get_running_loop().create_future(),
-        f"目标 {scheme}://{host}:{port}{path}，会收到任务指令和该角色可用的对话背景。",
+        f"目标 {scheme}://{host}:{port}{path}，会收到任务指令和{context_description}。",
         allow_forever=False,
     )
 

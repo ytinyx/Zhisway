@@ -550,6 +550,52 @@ async def _run_agent(agent, conv, question=_QUESTION):
     return [event async for event in agent.run(conv, question)]
 
 
+@pytest.mark.parametrize("failed", [False, True])
+def test_agent_measures_model_call_without_stream_delivery(
+    tmp_path, monkeypatch, failed
+):
+    from zhisway.agent import Agent
+    from zhisway.agent import agent as agent_module
+    from zhisway.conversation import Conversation
+    from zhisway.llm import ProviderError, StreamEvent, Usage
+
+    now = 0
+    usage = Usage(12, 5)
+    monkeypatch.setattr(agent_module, "perf_counter_ns", lambda: now, raising=False)
+
+    class TimedProvider(_ScriptProvider):
+        async def stream(self, request):
+            nonlocal now
+            now += 7
+            yield StreamEvent(text="回答")
+            now += 13
+            if failed:
+                yield StreamEvent(err=ProviderError("request"))
+                return
+            now += 5
+            yield StreamEvent(usage=usage)
+            yield StreamEvent(done=True, finish_reason="stop")
+
+    async def check():
+        nonlocal now
+        agent = Agent(TimedProvider(), new_default_registry(tmp_path))
+        events = []
+        async for event in agent.run(
+            Conversation(), _QUESTION, include_model_timing=True
+        ):
+            events.append(event)
+            if event.text:
+                now += 100
+        return events
+
+    events = asyncio.run(check())
+    (measured,) = [event for event in events if event.model_call is not None]
+    assert measured.usage == (None if failed else usage)
+    assert measured.model_call.first_token_ns == 7
+    assert measured.model_call.elapsed_ns == (20 if failed else 25)
+    assert events[-1].outcome == ("error" if failed else "success")
+
+
 def test_agent_exposes_line_read_range_in_tool_event(tmp_path):
     from zhisway.agent import Agent, Phase
     from zhisway.conversation import Conversation
@@ -567,6 +613,7 @@ def test_agent_exposes_line_read_range_in_tool_event(tmp_path):
     ]
     assert "offset=2" in tool.args_preview and "limit=1" in tool.args_preview
     assert tool.file_path == "notes.txt"
+    assert tool.execution_ns is not None and tool.execution_ns >= 0
     assert tool.result is not None and "3\tthird" in tool.result.content
 
 
@@ -1194,6 +1241,84 @@ def test_other_dialect_finish_reason_cannot_authorize_tools(tmp_path, monkeypatc
         asyncio.run(check(provider))
         assert len(bodies) == 1
         assert not (tmp_path / "not-created.txt").exists()
+
+
+@pytest.mark.parametrize("protocol", ["openai", "anthropic"])
+def test_sdk_diagnostics_classify_malformed_tool_batches(tmp_path, monkeypatch, protocol):
+    from zhisway.llm.call_log import ModelCallLog, observe_model_calls
+
+    if protocol == "openai":
+        factory = _openai_provider
+        tool_end, length_end = "tool_calls", "length"
+
+        def reply(reason, ids=(), *, text=""):
+            return _openai_stream(
+                text=text,
+                pieces=[
+                    (index, call_id, "read_file", "{}")
+                    for index, call_id in enumerate(ids)
+                ],
+                reason=reason,
+            )
+    else:
+        factory = _anthropic_provider
+        tool_end, length_end = "tool_use", "max_tokens"
+
+        def reply(reason, ids=(), *, text=""):
+            return _anthropic_stream(
+                text,
+                tools=[(call_id, "read_file", ("{}",)) for call_id in ids],
+                reason=reason,
+            )
+
+    logger = ModelCallLog(tmp_path)
+    provider = factory(
+        monkeypatch,
+        [
+            reply(tool_end),
+            reply(tool_end, ["duplicate", "duplicate"]),
+            reply(tool_end, [" "]),
+            reply(length_end, ["partial"]),
+            reply(length_end, text="partial answer"),
+            reply(tool_end, ["valid"]),
+        ],
+        [],
+        call_log=logger,
+    )
+    outcomes = []
+
+    def observe(model, purpose, continuation):
+        def finish(status, duration, error, stage):
+            outcomes.append((status, error, stage))
+
+        return finish
+
+    async def check():
+        try:
+            with observe_model_calls(observe, log=logger):
+                reasons = (tool_end, tool_end, tool_end, length_end, length_end, tool_end)
+                for reason in reasons:
+                    events = [
+                        event
+                        async for event in _sdk_stream(
+                            provider, [Message("user", _QUESTION)]
+                        )
+                    ]
+                    assert events[-1].done and events[-1].err is None
+                    assert events[-1].finish_reason == reason
+        finally:
+            await provider.aclose()
+            logger.close()
+
+    asyncio.run(check())
+    assert outcomes == [
+        ("failed", "protocol", "response_validation"),
+        ("failed", "protocol", "response_validation"),
+        ("failed", "protocol", "response_validation"),
+        ("failed", "protocol", "response_validation"),
+        ("success", None, None),
+        ("success", None, None),
+    ]
 
 
 def test_tui_richlog_limits_physical_tool_rows(tmp_path, monkeypatch):

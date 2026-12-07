@@ -20,12 +20,13 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{
   close: []; selectTab: [id: string]; newTab: []; closeTab: [id: string]
-  launchTab: [id: string, kind: 'files' | 'changes']; returnApproval: []; always: []
+  launchTab: [id: string, kind: 'files' | 'changes' | 'side-chat']; returnApproval: []; always: []
   resize: [width: number]; saveWidth: []; resetWidth: []
   rewind: [event: MouseEvent]
 }>()
-const wide = computed(() => props.widthRange.width > props.widthRange.defaultWidth)
+const showingSideChat = computed(() => props.tabs.some(tab => tab.id === props.selected && tab.kind === 'side-chat'))
 const launchOptions = [
+  { kind: 'side-chat', name: '侧边聊天', icon: 'chat-add' },
   { kind: 'files', name: '文件', icon: 'folder' },
   { kind: 'changes', name: '变更', icon: 'doc-add' },
 ] as const
@@ -57,8 +58,9 @@ function selectWithKeyboard(event: KeyboardEvent, id: string) {
 }
 
 function dismissTab(id: string) {
+  const sideChat = props.tabs.find(tab => tab.id === id)?.kind === 'side-chat'
   emit('closeTab', id)
-  void focusSelected()
+  if (!sideChat) void focusSelected()
 }
 
 function newTab() {
@@ -66,13 +68,6 @@ function newTab() {
   void focusSelected()
 }
 
-function toggleWidth() {
-  if (wide.value) emit('resetWidth')
-  else {
-    emit('resize', props.widthRange.max)
-    emit('saveWidth')
-  }
-}
 const path = computed(() => typeof props.approval?.args.path === 'string' ? props.approval.args.path : '')
 const command = computed(() => typeof props.approval?.args.command === 'string' ? props.approval.args.command : '')
 const writing = computed(() => props.approval?.name === 'write_file')
@@ -101,7 +96,8 @@ const status = computed(() => {
                   :tabindex="selected === tab.id ? 0 : -1" :aria-selected="selected === tab.id"
                   :aria-controls="tab.id + '-panel'" :aria-label="workspaceTabLabels[tab.kind]"
                   @click="emit('selectTab', tab.id)" @keydown="selectWithKeyboard($event, tab.id)">
-            <Icon :name="tab.kind === 'files' ? 'folder' : tab.kind === 'home' ? 'plus' : 'doc-add'" />
+            <Icon :name="tab.kind === 'files' ? 'folder' : tab.kind === 'home' ? 'plus'
+              : tab.kind === 'side-chat' ? 'chat' : 'doc-add'" />
             <span>{{ workspaceTabLabels[tab.kind] }}</span>
             <small v-if="tab.kind === 'changes' && changes.length">{{ changes.length }}</small>
           </button>
@@ -111,9 +107,10 @@ const status = computed(() => {
         </div>
       </div>
       <button type="button" class="icon-button" aria-label="新建右侧标签页" title="新建标签页" @click="newTab"><Icon name="plus" /></button>
-      <button v-if="!overlay" type="button" class="icon-button review-resize" :aria-pressed="wide" :aria-label="wide ? '还原审阅栏宽度' : '加宽审阅栏'"
-              :disabled="!wide && widthRange.max === widthRange.defaultWidth" @click="toggleWidth">↔</button>
-      <button type="button" class="icon-button review-close" aria-label="关闭审阅栏" title="关闭审阅栏" @click="emit('close')"><Icon name="close" /></button>
+      <button type="button" class="icon-button review-close" aria-label="关闭审阅栏"
+              :title="showingSideChat ? '收起右侧栏' : '关闭审阅栏'" @click="emit('close')">
+        <Icon :name="showingSideChat ? 'right-sidebar' : 'close'" />
+      </button>
     </header>
     <section v-for="tab in tabs" v-show="tab.id === selected" :id="tab.id + '-panel'" :key="tab.id"
              class="workspace-tab-content" role="tabpanel" :aria-labelledby="tab.id">
@@ -126,6 +123,7 @@ const status = computed(() => {
       <RunChangesPane v-else-if="tab.kind === 'changes'"
                       v-bind="{ changes, incomplete, available, rewindAvailable, rewindDisabledReason, rewindNotice }"
                       @rewind="emit('rewind', $event)" />
+      <slot v-else-if="tab.kind === 'side-chat'" name="side-chat" />
       <div v-else-if="approval" :key="approval.id" class="review-body request-review">
         <header class="review-file">
           <Icon :name="path ? 'doc' : 'code'" />
@@ -138,7 +136,7 @@ const status = computed(() => {
           <pre v-if="command" class="request-command">{{ command }}</pre>
           <p v-if="command && approval.operation_dir" class="why">运行目录 {{ approval.operation_dir }}</p>
           <p v-if="diff" class="why">{{ writing ? '拟写入空文件。' : '片段为空。' }}</p>
-          <pre v-if="!command && !diff" class="request-command">{{ JSON.stringify(approval.args, null, 2) }}</pre>
+          <pre v-if="!command && !diff" class="request-command">{{ approval.disclosure || JSON.stringify(approval.args, null, 2) }}</pre>
         </div>
         <footer class="review-footer">
           <span class="review-status" :class="{ pending: !decision }"><i v-if="!decision" class="amber-dot" />{{ status }}</span>

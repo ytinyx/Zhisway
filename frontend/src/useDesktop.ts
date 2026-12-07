@@ -1,11 +1,13 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { applyEvent, newestSnapshot, type Active, type ChangeSession, type Decision, type Delivery, type PermissionMode, type ReasoningEffort, type RemoveWorkspace, type Run, type SendRequest,
-  type SessionDetail, type SessionRow, type Workspace } from './protocol'
+import { applyEvent, modelReasoningLevels, newestSnapshot, type Active, type ChangeSession, type Decision, type Delivery, type PermissionMode, type ReasoningEffort, type RemoveWorkspace, type Run, type SendRequest,
+  type SessionDetail, type SessionRow, type SubagentLaunch, type Workspace } from './protocol'
 
 const bridge = window.zhisway
 const freshKey = () => crypto.randomUUID()
+type SendOptions = Pick<SendRequest, 'use_original' | 'discard_unsaved'>
+type SubmitResult = { ok: true } | { ok: false; message: string; code?: string }
 
-export function useDesktop() {
+export function useDesktop(canWakeTeam: () => boolean) {
   const workspaces = ref<Workspace[]>([])
   const rows = ref<Record<string, SessionRow[]>>({})
   const wid = ref('')
@@ -15,12 +17,15 @@ export function useDesktop() {
   const retained = ref<Run | null>(null)
   const activity = computed(() => run.value ?? retained.value)
   const submittingApproval = ref('')
+  const teamApprovalCount = ref(0)
   const active = ref<Active | null>(null)
+  const sideActive = ref<Active | null>(null)
   const ready = ref(false)
   const connecting = ref(true)
   const reconnecting = ref(false)
   const error = ref('')
   const submitBusy = ref(false)
+  const retrySubagent = ref<SubagentLaunch | null>(null)
   const archiveUnsaved = ref(false)
   const modelFor = ref<Record<string, string>>({})
   const reasoningFor = ref<Record<string, ReasoningEffort>>({})
@@ -38,6 +43,9 @@ export function useDesktop() {
   let retryText = ''
   let modelRefreshRevision = 0
   let runtimePoll: ReturnType<typeof setInterval> | undefined
+  let runtimeRevision = 0
+  let wakingTeam = false
+  let wakeRecoveryRevision = -1
   const workspace = computed(() => workspaces.value.find(item => item.id === wid.value))
   const viewKey = computed(() => wid.value + '/' + (sid.value || 'new'))
   const draft = computed({
@@ -65,12 +73,16 @@ export function useDesktop() {
   })
   const selectedModel = computed(() => workspace.value?.models.find(item => item.id === model.value))
   const reasoning = computed<ReasoningEffort | 'default'>({
-    get: () => selectedModel.value?.reasoning ? reasoningFor.value[selectedModel.value.key] ?? 'default' : 'default',
+    get: () => {
+      const selected = selectedModel.value
+      const effort = selected ? reasoningFor.value[selected.key] : undefined
+      return effort && modelReasoningLevels(selected).includes(effort) ? effort : 'default'
+    },
     set: effort => {
       const selected = selectedModel.value
-      if (!selected?.reasoning) return
+      if (!selected) return
       if (effort === 'default') delete reasoningFor.value[selected.key]
-      else reasoningFor.value[selected.key] = effort
+      else if (modelReasoningLevels(selected).includes(effort)) reasoningFor.value[selected.key] = effort
     },
   })
   const runningHere = computed(() => !!run.value && run.value.status !== 'finished')
@@ -112,9 +124,11 @@ export function useDesktop() {
   }
 
   async function refreshRuntime() {
+    const revision = ++runtimeRevision
     const response = await bridge.runtime()
-    if (response.ok) {
+    if (response.ok && revision === runtimeRevision) {
       active.value = response.value.active
+      sideActive.value = response.value.side_active ?? null
       archiveUnsaved.value = response.value.unsaved
       remember()
     }
@@ -142,8 +156,10 @@ export function useDesktop() {
     detail.value = null
     run.value = null
     retained.value = null
+    teamApprovalCount.value = 0
     error.value = ''
     retryText = ''
+    retrySubagent.value = null
     remember()
     void refreshRuntime()
     if (!sessionId) return
@@ -174,6 +190,53 @@ export function useDesktop() {
     }
   }
 
+  async function wakeTeam() {
+    const session = detail.value
+    if (wakingTeam || !ready.value || connecting.value || !session || session.archived || session.id !== sid.value ||
+      document.visibilityState !== 'visible') return
+
+    const workspaceId = wid.value
+    const target = viewRevision.value
+    const previousRun = run.value?.id
+    const selected = selectedModel.value
+    const allowStart = !!selected && wakeRecoveryRevision !== target && !reconnecting.value && !submitBusy.value &&
+      !active.value && !runningHere.value && !run.value?.pending.length && !submittingApproval.value &&
+      !archiveUnsaved.value && !draft.value && canWakeTeam() &&
+      !Array.from(document.querySelectorAll('dialog[open], [aria-modal="true"]')).some(dialog => dialog.checkVisibility())
+    wakingTeam = true
+    try {
+      const response = await bridge.wakeTeam(workspaceId, session.id, {
+        model_id: selected?.id ?? 0, model_key: selected?.key, mode: permissionMode.value, allow_start: allowStart,
+        reasoning_effort: reasoning.value === 'default' ? undefined : reasoning.value,
+      }).catch(() => null)
+      if (response?.ok && target === viewRevision.value) teamApprovalCount.value = response.value.approvals
+
+      let snapshot = response?.ok ? response.value.session : null
+      if (!response?.ok && allowStart) wakeRecoveryRevision = target
+      if (!snapshot && wakeRecoveryRevision === target && target === viewRevision.value) {
+        const recovered = await bridge.getSession(workspaceId, session.id).catch(() => null)
+        if (recovered?.ok) {
+          wakeRecoveryRevision = -1
+          snapshot = recovered.value
+        }
+      }
+
+      const accepted = snapshot?.run
+      if (!snapshot || !accepted || accepted.origin !== 'team' || accepted.id === previousRun) return
+      if (target !== viewRevision.value || previousRun !== run.value?.id) {
+        if (runtimePoll !== undefined) await refreshRuntime().catch(() => {})
+        return
+      }
+      retryText = ''
+      retrySubagent.value = null
+      detail.value = snapshot
+      attach(accepted)
+      if (accepted.status === 'finished') await finished(accepted)
+    } finally {
+      wakingTeam = false
+    }
+  }
+
   async function bootstrap() {
     if (!bridge) { error.value = '请从桌面入口启动知隧。'; connecting.value = false; return }
     connecting.value = true
@@ -184,6 +247,7 @@ export function useDesktop() {
     if (!response.ok) { error.value = response.message; return }
     workspaces.value = response.value.workspaces
     active.value = response.value.runtime.active
+    sideActive.value = response.value.runtime.side_active ?? null
     archiveUnsaved.value = response.value.runtime.unsaved
     instance = response.value.runtime.id
     await Promise.all(workspaces.value.map(item => readRows(item.id)))
@@ -198,7 +262,7 @@ export function useDesktop() {
           if (saved.instance !== instance && saved.pending) error.value = '上次运行已中断，请核对已保存的历史。'
           return
         }
-        if (!active.value) {
+        if (!active.value && !sideActive.value) {
           await openSession(item.id)
           if (saved.pending) error.value = '上次运行已中断，请核对已保存的历史。'
           return
@@ -206,6 +270,9 @@ export function useDesktop() {
       }
     } catch { /* The saved selection is advisory. */ }
     if (active.value) await openSession(active.value.workspace_id, active.value.session_id)
+    else if (sideActive.value?.main_session_id) {
+      await openSession(sideActive.value.workspace_id, sideActive.value.main_session_id)
+    }
   }
 
   async function pick() {
@@ -274,60 +341,110 @@ export function useDesktop() {
     })
   }
 
-  async function send(options: { use_original?: boolean; discard_unsaved?: boolean } = {}) {
+  async function submit(options: SendOptions, task?: SubagentLaunch): Promise<SubmitResult> {
     const env = workspace.value
     const selected = selectedModel.value
     const effort = reasoning.value === 'default' ? undefined : reasoning.value
     const mode = permissionMode.value
-    const text = draft.value
-    if (!env || !selected || !text.trim() || submitBusy.value || runningHere.value || runningElsewhere.value) return
+    const text = task?.text ?? draft.value
+    if (!env || !selected || !text.trim() || submitBusy.value || runningHere.value || runningElsewhere.value)
+      return { ok: false, message: '当前无法发送，请检查工作区、模型和正在运行的回合。' }
     const previousKey = viewKey.value
     const target = viewRevision.value
     submitBusy.value = true
     error.value = ''
+    let accepted = false
     try {
       let id = sid.value || emptySessions.get(previousKey)
       if (!id) {
         const key = keyFor.get(previousKey) ?? freshKey()
         keyFor.set(previousKey, key)
         const created = await bridge.createSession(env.id, key)
-        if (!created.ok) { error.value = created.message; return }
+        if (!created.ok) {
+          if (!task) error.value = created.message
+          return created
+        }
         id = created.value.id
         emptySessions.set(previousKey, id)
       }
       const key = env.id + '/' + id
       let request = requestFor.get(key)
       if (!request || request.text !== text || request.model_key !== selected.key || request.reasoning_effort !== effort || request.mode !== mode
-          || !!request.use_original !== !!options.use_original || !!request.discard_unsaved !== !!options.discard_unsaved) {
-        request = { request_id: freshKey(), text, model_id: selected.id, model_key: selected.key, reasoning_effort: effort, mode, ...options }
+          || request.subagent_type !== task?.role || !!request.fork_context !== !!task?.forkContext
+          || !!request.use_original !== !!options.use_original
+          || !!request.discard_unsaved !== !!options.discard_unsaved) {
+        request = { request_id: freshKey(), text, model_id: selected.id, model_key: selected.key, reasoning_effort: effort,
+          mode, ...options, ...(task ? { subagent_type: task.role, fork_context: task.forkContext } : {}) }
         requestFor.set(key, request)
       }
       const response = await bridge.startRun(env.id, id, request)
       if (!response.ok) {
-        error.value = response.message
+        if (!task) error.value = response.message
         if (response.code === 'unsaved') archiveUnsaved.value = true
-        return
+        return response
       }
+      accepted = true
       requestFor.delete(key)
       emptySessions.delete(previousKey)
       keyFor.delete(previousKey)
-      drafts.value[previousKey] = ''
+      if (!task) {
+        if (drafts.value[previousKey] === text) delete drafts.value[previousKey]
+        if (key !== previousKey && drafts.value[key] === text) delete drafts.value[key]
+      }
       if (viewRevision.value === target) {
+        if (task && previousKey !== key && drafts.value[previousKey] !== undefined) {
+          drafts.value[key] = drafts.value[previousKey]
+          delete drafts.value[previousKey]
+        }
         sid.value = id
         if (detail.value?.id !== id) detail.value = null
         retryText = text
+        retrySubagent.value = task ?? null
         remember()
       }
-      const snapshot = await bridge.getSession(env.id, id)
-      if (snapshot.ok && viewRevision.value === target) {
+      const snapshot = await bridge.getSession(env.id, id).catch(() => null)
+      if (snapshot?.ok && viewRevision.value === target) {
         detail.value = snapshot.value
         attach(snapshot.value.run)
         if (snapshot.value.run?.status === 'finished') await finished(snapshot.value.run)
       }
-      await Promise.all([refreshRuntime(), readRows(env.id)])
+      await Promise.allSettled([refreshRuntime(), readRows(env.id)])
+      return { ok: true }
+    } catch {
+      if (accepted) return { ok: true }
+      const message = '暂时无法连接本机服务，请重试。'
+      if (!task) error.value = message
+      return { ok: false, message }
     } finally {
       submitBusy.value = false
     }
+  }
+
+  function send(options: SendOptions = {}) { return submit(options) }
+  function sendSubagent(task: SubagentLaunch, options: SendOptions = {}) {
+    return submit(options, task)
+  }
+
+  async function ensureSideChatParent(): Promise<SubmitResult> {
+    if (sid.value) return { ok: true }
+    const workspaceId = wid.value
+    if (!workspaceId) return { ok: false, message: '请先打开工作区。' }
+    const target = viewRevision.value
+    const previousKey = viewKey.value
+    const key = keyFor.get(previousKey) ?? freshKey()
+    keyFor.set(previousKey, key)
+    const response = await bridge.createSession(workspaceId, key)
+    if (!response.ok) return response
+    if (target !== viewRevision.value) return { ok: false, message: '当前会话已切换。' }
+    sid.value = response.value.id
+    if (drafts.value[previousKey] !== undefined) {
+      drafts.value[viewKey.value] = drafts.value[previousKey]
+      delete drafts.value[previousKey]
+    }
+    keyFor.delete(previousKey)
+    emptySessions.delete(previousKey)
+    remember()
+    return { ok: true }
   }
 
   async function resubscribe(expired = false) {
@@ -354,7 +471,7 @@ export function useDesktop() {
   }
 
   async function finished(current: Run) {
-    if (['blocked', 'binding_unavailable'].includes(current.outcome ?? '')) {
+    if (current.origin !== 'team' && !retrySubagent.value && !current.subagent && ['blocked', 'binding_unavailable'].includes(current.outcome ?? '')) {
       draft.value = retryText || current.timeline.find(item => item.type === 'user.message')?.text || ''
     }
     if (active.value?.run_id === current.id) active.value = null
@@ -380,7 +497,7 @@ export function useDesktop() {
     if (event.seq !== run.value.last_seq + 1) { void resubscribe(); return }
     applyEvent(run.value, event)
     if (event.type === 'approval.requested' || event.type === 'approval.settled') {
-      if (active.value) active.value.pending = !!run.value.pending.length
+      if (active.value?.run_id === run.value.id) active.value.pending = !!run.value.pending.length
     }
     if (run.value.status === 'finished') void finished(run.value)
   }
@@ -411,7 +528,7 @@ export function useDesktop() {
   }
 
   function retryDraft() {
-    if (!run.value) return
+    if (!run.value || run.value.origin === 'team' || retrySubagent.value || run.value.subagent) return
     draft.value = run.value.effects_possible ? '' : retryText || run.value.timeline.find(item => item.type === 'user.message')?.text || ''
   }
 
@@ -445,20 +562,30 @@ export function useDesktop() {
     if (bridge) {
       removeListener = bridge.onEvent(delivered)
       runtimePoll = setInterval(() => {
-        if (ready.value && active.value && !runningHere.value) {
-          const owner = active.value.workspace_id
-          void refreshRuntime().then(() => { if (!active.value) void readRows(owner) })
+        if (ready.value && (sideActive.value || (active.value && !runningHere.value))) {
+          const main = active.value
+          void refreshRuntime().then(() => {
+            if (main && !active.value) return readRows(main.workspace_id)
+          }).catch(() => {})
         }
+        void wakeTeam().catch(() => {})
       }, 850)
     }
     void bootstrap()
   })
-  onBeforeUnmount(() => { removeListener?.(); clearInterval(runtimePoll); cancelReconnect(); void bridge?.unsubscribe() })
+  onBeforeUnmount(() => {
+    viewRevision.value++
+    removeListener?.()
+    clearInterval(runtimePoll)
+    runtimePoll = undefined
+    cancelReconnect()
+    void bridge?.unsubscribe()
+  })
 
   return {
-    workspaces, rows, wid, sid, detail, run, activity, submittingApproval, active, ready, connecting, reconnecting, error,
-    submitBusy, archiveUnsaved, workspace, draft, model, reasoning, permissionMode, viewKey, runningHere, runningElsewhere,
-    bootstrap, pick, reload, refreshModels, send, openSession, removeWorkspace, replaceWorkspaceDirectory, changeSession, approve, stop, retryDraft,
-    listFileCheckpoints, previewFileRewind, applyFileRewind,
+    workspaces, rows, wid, sid, detail, run, activity, submittingApproval, teamApprovalCount, active, sideActive, ready, connecting, reconnecting, error,
+    submitBusy, archiveUnsaved, workspace, draft, model, reasoning, permissionMode, viewKey, viewRevision, runningHere, runningElsewhere,
+    bootstrap, pick, reload, refreshModels, send, sendSubagent, retrySubagent, openSession, removeWorkspace, replaceWorkspaceDirectory, changeSession, approve, stop, retryDraft,
+    listFileCheckpoints, previewFileRewind, applyFileRewind, ensureSideChatParent, refreshRuntime, readRows,
   }
 }

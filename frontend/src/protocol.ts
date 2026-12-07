@@ -18,7 +18,15 @@ export interface Workspace {
   default_model_id: number | null
 }
 
-export interface WorkspaceModel {
+export interface ModelReasoning {
+  reasoning_levels?: ReasoningEffort[]
+  reasoning_source?: 'provider' | 'catalog' | 'manual'
+  reasoning_default?: ReasoningEffort | null
+}
+
+export type ModelReasoningMode = 'auto' | 'disabled' | 'manual'
+
+export interface WorkspaceModel extends ModelReasoning {
   id: number
   key: string
   name: string
@@ -27,12 +35,13 @@ export interface WorkspaceModel {
   reasoning: boolean
 }
 
-export interface CatalogModel {
+export interface CatalogModel extends ModelReasoning {
   model: string
   name: string
   context_window: number
   context_window_override?: number
   reasoning: boolean
+  reasoning_mode?: ModelReasoningMode
 }
 
 export interface DesktopModelProvider {
@@ -49,7 +58,7 @@ export interface ModelProviderInput {
   protocol: DesktopModelProvider['protocol']
   base_url: string | null
   api_key?: string
-  models: { model: string; name?: string; context_window?: number; reasoning?: boolean }[]
+  models: { model: string; name?: string; context_window?: number; reasoning?: boolean; reasoning_mode?: ModelReasoningMode }[]
 }
 
 export interface DiscoverProviderModelsInput extends Pick<ModelProviderInput, 'protocol' | 'base_url' | 'api_key'> {
@@ -61,7 +70,19 @@ export interface ModelProviderCatalog {
   default_model: { provider_id: string; model: string } | null
 }
 
-export type ReasoningEffort = 'low' | 'medium' | 'high'
+export type ReasoningEffort = 'off' | 'on' | 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+
+export const reasoningEffortLabels: Record<ReasoningEffort | 'default', string> = {
+  default: 'Default', off: 'Off', on: 'On', none: 'Off', minimal: 'Minimal',
+  low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh', max: 'Max',
+}
+
+export function modelReasoningLevels(model?: ModelReasoning & { reasoning?: boolean }): ReasoningEffort[] {
+  if (model?.reasoning_levels) {
+    return [...new Set(model.reasoning_levels.filter(level => Object.hasOwn(reasoningEffortLabels, level)))]
+  }
+  return model?.reasoning ? ['low', 'medium', 'high'] : []
+}
 
 export interface SessionRow {
   session_id: string
@@ -74,6 +95,7 @@ export interface SessionRow {
 
 export interface Message {
   role: 'user' | 'assistant' | 'tool'
+  kind?: 'compact_summary' | 'compact_bridge'
   content: string
   tool_calls: { id: string; name: string; input: string }[]
   tool_results: { tool_call_id: string; content: string; is_error: boolean }[]
@@ -87,7 +109,79 @@ export interface Approval {
   reason: string
   allow_rule: string
   operation_dir: string
+  task_id?: string
+  disclosure?: string
 }
+
+export interface SubagentRole {
+  name: string
+  description: string
+  source: 'builtin' | 'user' | 'project'
+}
+
+export interface SubagentLaunch {
+  role: string
+  text: string
+  forkContext: boolean
+}
+
+export interface SideChat {
+  id: string
+  title: string
+  role?: string | null
+  model_id: number
+  model_key?: string
+}
+
+export type CreateSideChat = Pick<SideChat, 'model_id' | 'model_key'> & { request_id: string; title?: string }
+
+export interface SubagentTask {
+  id: string
+  name: string
+  description: string
+  status: 'running' | 'completed' | 'failed' | 'cancelled'
+  result: string
+  error: string
+  tool_count: number
+  last_activity: string
+}
+
+export interface TeamSummary {
+  id: string
+  slug: string
+  name: string
+  status: string
+  backend: string
+}
+
+export type TeamTaskStatus = 'pending' | 'in_progress' | 'completed' | 'blocked'
+export interface TeamSnapshot {
+  available?: boolean
+  reason?: string
+  team: TeamSummary | null
+  teams: TeamSummary[]
+  members: { id: string; name: string; role: string; status: string; branch: string; path: string;
+    plan: { id?: string; state?: string; text?: string } }[]
+  tasks: { id: string; title: string; description: string; status: TeamTaskStatus; assignee: string;
+    blocked_by: string[]; is_ready: boolean }[]
+  messages: { id: string; sender: string; kind: string; summary: string; content: string; created: number; delivered?: boolean }[]
+  approvals: { id: string; member: string; name: string; args: Record<string, unknown>; disclosure: string; reason: string }[]
+  roles: SubagentRole[]
+  cleanup?: Record<string, string>
+}
+
+export type TeamAction = { mode?: PermissionMode } & (
+  | { action: 'create' | 'resume'; name: string; model_key?: string }
+  | { action: 'dispatch'; name: string; role: string; prompt: string; plan_required: boolean }
+  | { action: 'message'; to: string; message: string }
+  | { action: 'task_create'; subject: string; description: string }
+  | { action: 'task_update'; task_id: string; status?: TeamTaskStatus; owner?: string }
+  | { action: 'plan_decide'; member: string; request_id: string; approved: boolean; feedback?: string }
+  | { action: 'approval'; id: string; decision: 'allow' | 'deny' }
+  | { action: 'stop_member'; member: string }
+  | { action: 'pause' }
+  | { action: 'close'; force?: boolean; name?: string }
+)
 
 export interface ToolResult {
   text: string
@@ -117,10 +211,39 @@ export interface FileChange {
   truncated: boolean
 }
 
+interface CompactEventDetail {
+  trigger: 'auto' | 'manual' | 'emergency'
+  before_tokens: number
+  after_tokens: number | null
+  error: string
+  outcome?: 'success' | 'cancelled' | 'error' | 'binding_unavailable'
+  replaced_tool_results?: number
+}
+
+export interface ConversationStats {
+  completed_turns: number
+  total_tokens: number | null
+  input_tokens: number | null
+  output_tokens: number | null
+  cached_input_tokens: number | null
+  uncached_input_tokens: number | null
+  cache_hit_rate: number | null
+  recorded_calls: number | null
+  model_seconds: number | null
+  tool_seconds: number | null
+  average_first_token_seconds: number | null
+  latest_reply_tokens_per_second: number | null
+  latest_reply_input_tokens: number | null
+  latest_reply_context_window_tokens: number | null
+  latest_reply_context_usage_rate: number | null
+  last_request_model: string | null
+}
+
 export interface TimelineEvent {
   seq: number
   type: string
   elapsed_ms?: number
+  origin?: 'user' | 'team'
   workspace_id?: string
   session_id?: string
   run_id?: string
@@ -134,26 +257,33 @@ export interface TimelineEvent {
   change?: FileChange | null
   incomplete?: boolean
   message?: string
+  detail?: CompactEventDetail
   approval?: Approval
   approval_id?: string
   decision?: string
   outcome?: string
   effects_possible?: boolean
   saved?: boolean
+  task?: SubagentTask
+  stats?: ConversationStats
 }
 
 export interface Run {
   id: string
   workspace_id: string
   session_id: string
+  operation?: 'compact'
   status: 'running' | 'stopping' | 'finished'
   outcome: string | null
   message: string
   last_seq: number
   elapsed_ms?: number
+  subagent?: SubagentTask | null
   model: string
   mode: PermissionMode
+  origin?: 'user' | 'team'
   saved: boolean
+  stats?: ConversationStats
   timeline: TimelineEvent[]
   pending: Approval[]
   changes: FileChange[]
@@ -168,12 +298,106 @@ export interface SessionDetail {
   model: string | null
   operation_path: string
   saved: boolean
+  stats?: ConversationStats
   history: Message[]
   run: Run | null
   activity_run_id: string | null
 }
 
-export type Active = { workspace_id: string; session_id: string; run_id: string; pending: boolean }
+export interface RuntimeLogEntry {
+  id: string
+  time: string | null
+  provider: string | null
+  model: string | null
+  protocol: string | null
+  purpose: string | null
+  status: string | null
+  latency_ms: number | null
+  first_text_ms: number | null
+  prompt_tokens: number | null
+  completion_tokens: number | null
+  error_type: string | null
+  error_stage: string | null
+  tool_names: string[]
+}
+
+export interface RuntimeLogs {
+  entries: RuntimeLogEntry[]
+  limited: boolean
+}
+
+export interface RunTraceSummary {
+  run_id: string
+  session_id: string
+  started_at: string
+  operation: string
+  model: string | null
+  status: string
+  duration_ms: number | null
+  error: string | null
+}
+
+export interface RunTraceStep {
+  id: string
+  kind: string
+  name: string
+  purpose: string | null
+  target: string | null
+  continuation: boolean
+  offset_ms: number
+  duration_ms: number | null
+  status: string
+  error: string | null
+  error_stage: string | null
+}
+
+export interface RunTraceDetail extends RunTraceSummary {
+  steps: RunTraceStep[]
+}
+
+export interface RunTracePage {
+  runs: RunTraceSummary[]
+  has_more: boolean
+}
+
+export type Active = { workspace_id: string; session_id: string; run_id: string; pending: boolean; main_session_id?: string }
+
+export interface ToolSetting {
+  name: string
+  description: string
+  category: 'read' | 'write' | 'command'
+  enabled: boolean
+}
+
+export interface McpServerSetting {
+  name: string
+  transport: 'stdio' | 'http'
+  source: 'desktop' | 'project' | 'user'
+  enabled: boolean
+  revision: string
+  target: string
+}
+
+export type McpServerInput = Pick<McpServerSetting, 'name' | 'transport'> & {
+  command?: string
+  args?: string[]
+  url?: string
+}
+
+export interface SkillSettingsCatalog {
+  skills: {
+    name: string; description: string; source: 'builtin' | 'project' | 'user';
+    mode: 'inline' | 'fork'; context: 'none' | 'recent' | 'full'; allowed_tools: string[];
+  }[]
+  issues: { name: string; source: 'builtin' | 'project' | 'user'; message: string }[]
+}
+
+export interface SkillInstallPreview {
+  id: string
+  name: string
+  description: string
+  files: string[]
+}
 
 type Response<T> = Promise<{ ok: true; value: T } | { ok: false; code?: string; message: string }>
 export type RemoveWorkspace = (workspace: string) => Response<null>
@@ -208,6 +432,8 @@ export interface SendRequest {
   model_key?: string
   reasoning_effort?: ReasoningEffort
   mode?: PermissionMode
+  subagent_type?: string
+  fork_context?: boolean
   text: string
   use_original?: boolean
   discard_unsaved?: boolean
@@ -222,17 +448,38 @@ export interface Delivery {
   disconnected?: boolean
 }
 
-type Runtime = { id: string; active: Active | null; unsaved: boolean }
+type Runtime = {
+  id: string
+  active: Active | null
+  side_active?: Active | null
+  unsaved: boolean
+}
 interface Bridge {
   bootstrap(): Response<{ workspaces: Workspace[]; runtime: Runtime }>
   listModelProviders(): Response<ModelProviderCatalog>
-  discoverProviderModels(input: DiscoverProviderModelsInput): Response<{ models: string[] }>
+  discoverProviderModels(input: DiscoverProviderModelsInput): Response<{ models: string[]; capabilities?: Record<string, ModelReasoning> }>
   addModelProvider(input: ModelProviderInput): Response<ModelProviderCatalog>
   updateModelProvider(id: string, input: ModelProviderInput): Response<ModelProviderCatalog>
   removeModelProvider(id: string): Response<ModelProviderCatalog>
   setDefaultModel(providerId: string, model: string): Response<ModelProviderCatalog>
+  listToolSettings(): Response<ToolSetting[]>
+  setToolEnabled(name: string, enabled: boolean): Response<ToolSetting[]>
+  listMcpSettings(wid: string): Response<McpServerSetting[]>
+  addMcpServer(wid: string, input: McpServerInput): Response<McpServerSetting[]>
+  setMcpEnabled(wid: string, name: string, enabled: boolean, revision?: string): Response<McpServerSetting[]>
+  listSkillSettings(wid: string): Response<SkillSettingsCatalog>
+  listSubagents(wid: string): Response<SubagentRole[]>
+  getTeam(wid: string, sid: string): Response<TeamSnapshot>
+  teamAction(wid: string, sid: string, action: TeamAction): Response<TeamSnapshot>
+  wakeTeam(wid: string, sid: string, selection: Pick<SendRequest, 'model_id' | 'model_key' | 'mode' | 'reasoning_effort'> & { allow_start?: boolean }): Response<{ session: SessionDetail | null; approvals: number }>
+  previewSkill(wid: string): Response<SkillInstallPreview | null>
+  installSkill(wid: string, id: string): Response<{ name: string }>
+  discardSkillPreview(wid: string, id: string): Response<null>
   getWorkspace(wid: string): Response<Workspace>
   listWorkspaceFiles(wid: string, directory: string): Response<{ entries: WorkspaceFileEntry[]; truncated: boolean }>
+  listRuntimeLogs(wid: string): Response<RuntimeLogs>
+  listRunTraces(wid: string, sessionId?: string, offset?: number): Response<RunTracePage>
+  getRunTrace(wid: string, runId: string): Response<RunTraceDetail>
   pickWorkspace(): Response<Workspace | null>
   pickWorkspaceDirectory(wid: string): Response<WorkspaceDirectoryChoice | null>
   replaceWorkspaceDirectory(wid: string, token: string): Response<Workspace>
@@ -245,6 +492,8 @@ interface Bridge {
   deleteSession(wid: string, sid: string): Response<{ removed: boolean }>
   createSession(wid: string, key: string): Response<{ id: string }>
   getSession(wid: string, sid: string): Response<SessionDetail>
+  listSideChats(wid: string, sid: string): Response<SideChat[]>
+  createSideChat(wid: string, sid: string, body: CreateSideChat): Response<SideChat>
   listFileCheckpoints(wid: string, sid: string): Response<FileCheckpoint[]>
   previewFileRewind(wid: string, sid: string, checkpointId: string, mode: PermissionMode): Response<FileRewindPreview>
   applyFileRewind(wid: string, sid: string, previewId: string, mode: PermissionMode): Response<FileRewindResult>
@@ -283,6 +532,7 @@ export function applyEvent(run: Run, event: TimelineEvent): void {
       run.message = event.message ?? ''
       run.saved = event.saved ?? run.saved
       run.effects_possible = event.effects_possible ?? false
+      run.stats = event.stats ?? run.stats
       break
     case 'approval.requested':
       if (event.approval) run.pending.push(event.approval)
@@ -305,6 +555,9 @@ export function applyEvent(run: Run, event: TimelineEvent): void {
     }
     case 'file.coverage':
       run.changes_incomplete = event.incomplete ?? true
+      break
+    case 'subagent.state':
+      run.subagent = event.task ?? null
       break
     case 'reasoning.delta':
     case 'assistant.delta': {

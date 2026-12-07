@@ -138,6 +138,7 @@ module.exports = function registerThinkingCase({ button, fixtureWorkspace, pick,
       page.setDefaultTimeout(13000)
       await wait(page, '本机服务已连接')
       await pick(app, page, genericWorkspace)
+      await page.locator('.active-heading').filter({ hasText: path.basename(genericWorkspace) }).waitFor()
       await send(page, genericPrompt)
       await waitForFixture(model.generic, 'generic model')
       await wait(page, '正在处理')
@@ -148,6 +149,7 @@ module.exports = function registerThinkingCase({ button, fixtureWorkspace, pick,
       assert.equal(await page.locator('details.thinking-details').count(), 0)
 
       await pick(app, page, nativeWorkspace)
+      await page.locator('.active-heading').filter({ hasText: path.basename(nativeWorkspace) }).waitFor()
       await send(page, nativePrompt)
       await waitForFixture(model.native, 'native model')
       const thinking = page.locator('details.thinking-details')
@@ -186,3 +188,5 @@ module.exports = function registerThinkingCase({ button, fixtureWorkspace, pick,
     }
   })
 }
+
+module.exports.startThinkingDesktop = startThinkingDesktop

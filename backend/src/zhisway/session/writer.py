@@ -16,6 +16,7 @@ from ..compact.state import SESSION_ID, SessionContext, session_path
 from ..compact.summary_prompt import SummaryMessage
 from ..llm import Message, Usage, mask_credentials
 from ..storage import FileLock, try_file_lock
+from .usage_metrics import TurnUsageMetrics
 
 RecordKind = Literal[
     "message",
@@ -23,8 +24,10 @@ RecordKind = Literal[
     "rollback",
     "compact",
     "resume_boundary",
+    "session_seed",
     "memory_processed",
     "usage",
+    "usage_metrics",
     "checkpoint",
     "rewind",
 ]
@@ -62,6 +65,7 @@ class Record:
     label: str = ""
     rewind_mode: str = ""
     transaction_id: str = ""
+    usage_metrics: TurnUsageMetrics | None = None
 
 
 def _mask_arguments(raw: str, secrets: tuple[str, ...]) -> str:
@@ -144,8 +148,12 @@ def _encode(record: Record, secrets: tuple[str, ...]) -> bytes:
         data.update(_encode_message(record.message, secrets), origin=record.origin)
         if record.model is not None:
             data["model"] = mask_credentials(record.model, secrets)
-    elif record.kind in {"compact", "resume_boundary"}:
+    elif record.kind in {"compact", "resume_boundary", "session_seed"}:
         data["messages"] = [_encode_message(m, secrets) for m in record.messages]
+        if record.kind == "session_seed":
+            data["label"] = mask_credentials(record.label, secrets)
+            if record.model is not None:
+                data["model"] = mask_credentials(record.model, secrets)
         if record.discard_range is not None:
             data["discard_range"] = record.discard_range
     elif record.kind == "memory_processed":
@@ -160,6 +168,15 @@ def _encode(record: Record, secrets: tuple[str, ...]) -> bytes:
             output_tokens=record.usage.output_tokens,
             incomplete=record.usage_incomplete,
         )
+    elif record.kind == "usage_metrics":
+        if record.usage_metrics is None:
+            raise ValueError("缺少会话统计")
+        metrics = asdict(record.usage_metrics)
+        metrics["turn_id"] = mask_credentials(metrics["turn_id"], secrets)
+        if metrics["last_call"] is not None:
+            call = metrics["last_call"]
+            call["model"] = mask_credentials(call["model"], secrets)
+        data["metrics"] = metrics
     elif record.kind == "checkpoint":
         data.update(
             checkpoint=record.checkpoint_id,
@@ -288,31 +305,54 @@ class SessionWriter:
         self._secrets = secrets
 
     def _write(self, record: Record) -> None:
+        self._write_record(record, True)
+
+    def _write_record(self, record: Record, required: bool) -> None:
         if self._failed:
             raise OSError("会话存档已停止写入")
         line = _encode(record, self._secrets)
+        if self._separator:
+            line = b"\n" + line
+        previous_end = None if required else self._stream.seek(0, os.SEEK_END)
         try:
-            if self._separator:
-                self._stream.write(b"\n")
-                self._separator = False
-            self._stream.write(line)
+            if self._stream.write(line) != len(line):
+                raise OSError("会话存档写入不完整")
             self._stream.flush()
             os.fsync(self._stream.fileno())
         except OSError:
-            self._failed = True
+            if previous_end is None:
+                self._failed = True
+            else:
+                try:
+                    self._stream.seek(previous_end)
+                    self._stream.truncate()
+                    self._stream.flush()
+                    os.fsync(self._stream.fileno())
+                except OSError:
+                    self._failed = True
             raise
+        self._separator = False
 
-    def _submit(self, record: Record) -> Future[None]:
+    def _submit(self, record: Record, *, required: bool = True) -> Future[None]:
         with self._submit_lock:
             if self._closing is not None:
                 raise OSError("会话存档已关闭")
-            return self._executor.submit(self._write, deepcopy(record))
+            record = deepcopy(record)
+            if required:
+                return self._executor.submit(self._write, record)
+            return self._executor.submit(self._write_record, record, False)
 
     def append(self, record: Record) -> None:
         self._submit(record).result()
 
     async def append_async(self, record: Record) -> None:
-        write = asyncio.wrap_future(self._submit(record))
+        await self._append_async(record, required=True)
+
+    async def append_optional_async(self, record: Record) -> None:
+        await self._append_async(record, required=False)
+
+    async def _append_async(self, record: Record, *, required: bool) -> None:
+        write = asyncio.wrap_future(self._submit(record, required=required))
         try:
             await asyncio.shield(write)
         except asyncio.CancelledError:

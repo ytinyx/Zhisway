@@ -13,10 +13,10 @@ const appFolder = path.resolve(__dirname, '..')
 const wait = (page, value) => page.getByText(value, { exact: true }).first().waitFor()
 const button = (page, name) => page.getByRole('button', { name, exact: true }).first()
 
-async function pilot(profile) {
+async function pilot(profile, environment = {}) {
   const app = await _electron.launch({
     args: [appFolder, '--user-data-dir=' + profile],
-    env: { ...process.env, HTTP_PROXY: '', HTTPS_PROXY: '', ALL_PROXY: '', NO_PROXY: '127.0.0.1,localhost', ELECTRON_ENABLE_LOGGING: '1' },
+    env: { ...process.env, HTTP_PROXY: '', HTTPS_PROXY: '', ALL_PROXY: '', NO_PROXY: '127.0.0.1,localhost', ELECTRON_ENABLE_LOGGING: '1', ...environment },
   })
   const page = await app.firstWindow()
   page.setDefaultTimeout(13000)
@@ -82,9 +82,19 @@ async function send(page, text) {
   await page.getByRole('textbox', { name: '输入消息' }).press('Enter')
 }
 
-async function openModelChooser(page) {
+const modelSettings = page => page.getByRole('dialog', { name: '模型设置', exact: true })
+
+async function openModelSettings(page) {
   await button(page, '模型设置').click()
-  return page.getByRole('combobox', { name: '选择模型', exact: true })
+  const panel = modelSettings(page)
+  assert.equal(await panel.isVisible(), true, 'the model trigger opens its summary panel')
+  return panel
+}
+
+async function openModelChooser(page) {
+  const panel = await openModelSettings(page)
+  await button(panel, '选择模型').click()
+  return panel.getByRole('group', { name: '可用模型', exact: true })
 }
 
 async function dragSeparator(page, separator, dx, dy) {
@@ -131,7 +141,13 @@ test('Windows Electron configures and uses custom model providers', {
   const providerName = '自定义测试供应商'
   const apiKey = 'desktop-model-fixture-key'
   const screenshots = process.env.ZHISWAY_DESKTOP_SCREENSHOTS
-  const fixture = await modelFixture()
+  const fixture = await modelFixture({
+    modelMetadata: {
+      'desktop-deep': {
+        capabilities: { reasoning: { supported: true, parameter: 'reasoning_effort', effort: ['low', 'high', 'max'], default: 'low' } },
+      },
+    },
+  })
   let app, page
   try {
     await fixtureWorkspace(desktopWorkspace, fixture.port, 0)
@@ -164,15 +180,20 @@ test('Windows Electron configures and uses custom model providers', {
     assert.equal(unsavedCatalog.value.providers.length, 0, 'discovering and selecting a model leave the draft unsaved')
     const configuredModels = form => form.getByRole('list', { name: '已添加的模型', exact: true }).getByRole('listitem')
     const addedModel = (form, model) => configuredModels(form).filter({ has: page.getByText(model, { exact: true }) })
-    const reasoningModel = addedModel(addForm, 'desktop-deep')
-    await button(reasoningModel, '选项').click()
-    await reasoningModel.getByRole('checkbox', { name: '支持推理等级（reasoning_effort）', exact: true }).check()
+    const manualModel = addedModel(addForm, 'desktop-light')
+    await button(manualModel, '选项').click()
+    assert.equal(await manualModel.getByRole('combobox', { name: '推理设置', exact: true }).count(), 1,
+      'a model with no metadata can use a manual override')
+    await manualModel.getByRole('combobox', { name: '推理设置', exact: true }).selectOption('manual')
     await button(addForm, '保存供应商').click()
     await wait(settings, '已添加供应商。')
     await wait(settings, '密钥已保存')
     const providerCatalog = await page.evaluate(() => window.zhisway.listModelProviders())
     assert.equal(providerCatalog.ok, true)
     assert.equal(JSON.stringify(providerCatalog).includes(apiKey), false, 'renderer does not receive saved keys')
+    const savedModels = providerCatalog.value.providers[0].models
+    assert.deepEqual(savedModels.find(item => item.model === 'desktop-deep').reasoning_levels, ['low', 'high', 'max'])
+    assert.deepEqual(savedModels.find(item => item.model === 'desktop-light').reasoning_levels, ['low', 'medium', 'high'])
 
     await settings.getByRole('combobox', { name: '供应商', exact: true }).selectOption({ label: providerName })
     await settings.getByRole('combobox', { name: '模型', exact: true }).selectOption({ label: 'desktop-deep' })
@@ -211,23 +232,43 @@ test('Windows Electron configures and uses custom model providers', {
     await pick(app, page, desktopWorkspace)
     await assert.rejects(fs.stat(path.join(desktopWorkspace, '.zhisway', 'config.yaml')), { code: 'ENOENT' })
     const desktopModels = await openModelChooser(page)
-    assert.match(await desktopModels.evaluate(select => select.selectedOptions[0].textContent), /desktop-deep/)
-    await page.getByRole('combobox', { name: '推理等级', exact: true }).selectOption('high')
-    if (screenshots) await page.screenshot({ path: path.join(screenshots, '聊天模型设置.png') })
-    await button(page, '模型设置').click()
+    const defaultModel = button(desktopModels, 'desktop-deep · 改名后' + providerName)
+    assert.equal(await defaultModel.getAttribute('aria-pressed'), 'true')
+    const panel = modelSettings(page)
+    await button(panel, '返回模型设置').click()
+    await button(panel, '选择推理等级').click()
+    const efforts = panel.getByRole('group', { name: '推理等级', exact: true })
+    assert.equal(await button(efforts, 'Default').getAttribute('aria-pressed', { timeout: 5000 }), 'true')
+    assert.equal(await button(efforts, 'Low').count(), 1)
+    assert.equal(await button(efforts, 'High').count(), 1)
+    assert.equal(await button(efforts, 'Medium').count(), 0, 'the composer only shows levels reported by the connection')
+    await button(efforts, 'Max').click()
+    await panel.waitFor({ state: 'hidden' })
+    const modelTrigger = button(page, '模型设置')
+    assert.equal(await modelTrigger.evaluate(node => node === document.activeElement), true)
+    assert.equal(await modelTrigger.getByText('Max', { exact: true }).count(), 1)
+    if (screenshots) {
+      await openModelSettings(page)
+      await page.screenshot({ path: path.join(screenshots, '聊天模型设置.png') })
+      await page.keyboard.press('Escape')
+      await panel.waitFor({ state: 'hidden' })
+    }
     await send(page, '验证新工作区的默认模型')
     await page.locator('.assistant').getByText('收到。 可以继续。', { exact: true }).waitFor()
     await button(page, '发送消息').waitFor()
     assert.equal(fixture.requests.at(-1).model, 'desktop-deep')
-    assert.equal(fixture.requests.at(-1).reasoning_effort, 'high')
+    assert.equal(fixture.requests.at(-1).reasoning_effort, 'max')
     assert.equal(fixture.authorization.at(-1), 'Bearer ' + apiKey)
 
     await pick(app, page, yamlWorkspace)
     const configured = await openModelChooser(page)
-    const yamlOption = await configured.getByRole('option', { name: /青禾模型/ }).getAttribute('value')
-    await configured.selectOption(yamlOption)
-    assert.equal(await page.getByRole('combobox', { name: '推理等级', exact: true }).count(), 0)
-    await button(page, '模型设置').click()
+    await button(configured, '青禾模型 · 青禾模型').click()
+    await panel.waitFor({ state: 'hidden' })
+    assert.equal(await modelTrigger.evaluate(node => node === document.activeElement), true)
+    await openModelSettings(page)
+    assert.equal(await button(panel, '选择推理等级').count(), 0)
+    await page.keyboard.press('Escape')
+    await panel.waitFor({ state: 'hidden' })
     await send(page, '验证项目配置的模型仍能使用')
     await page.locator('.assistant').getByText('收到。 可以继续。', { exact: true }).waitFor()
     await button(page, '发送消息').waitFor()
@@ -327,7 +368,8 @@ test('Windows Electron applies the four composer permission modes to the next ru
     await send(page, '权限验证 计划模式')
     await finishTurn()
     assert.equal(await fs.readFile(file, 'utf8'), '权限验证 接受编辑')
-    assert.deepEqual(model.requests[planStart].tools.map(item => item.function.name).sort(), ['glob', 'grep', 'read_file'])
+    assert.deepEqual(model.requests[planStart].tools.map(item => item.function.name).sort(),
+      ['agent', 'glob', 'grep', 'load_skill', 'read_file'])
 
     await choose('跳过常规确认')
     await send(page, '权限验证 跳过常规确认')
@@ -388,9 +430,8 @@ test('Windows Electron selects, streams, audits, approves, stops, and resumes th
 
     const typed = page.getByRole('textbox', { name: '输入消息' })
     await button(page, '读一份文件').click()
-
-    await (await openModelChooser(page)).selectOption('1')
-    await button(page, '模型设置').click()
+    await button(await openModelChooser(page), '青禾模型1 · 青禾模型1').click()
+    await modelSettings(page).waitFor({ state: 'hidden' })
     await typed.dispatchEvent('keydown', { key: 'Enter', isComposing: true, keyCode: 229 })
     await typed.press('Shift+Enter')
     assert.match(await typed.inputValue(), /\n/)
@@ -402,7 +443,7 @@ test('Windows Electron selects, streams, audits, approves, stops, and resumes th
     await button(page, '发送消息').waitFor()
     assert.equal(model.requests[0].model, 'fixture-1')
     assert.deepEqual(model.requests[0].tools.map(item => item.function.name).sort(),
-      ['bash', 'edit_file', 'glob', 'grep', 'read_file', 'write_file'])
+      ['agent', 'bash', 'edit_file', 'glob', 'grep', 'install_skill', 'load_skill', 'read_file', 'write_file'])
     assert.equal(await page.locator('.tool[data-call-id]').count(), 2)
     assert.equal(new Set(await page.locator('.tool[data-call-id]').evaluateAll(nodes => nodes.map(node => node.dataset.callId))).size, 2)
 
@@ -416,8 +457,10 @@ test('Windows Electron selects, streams, audits, approves, stops, and resumes th
     await fixtureWorkspace(missingConfig, model.port)
     await button(page, '重新读取').click()
     await button(page, '重新读取').waitFor({ state: 'hidden' })
-    assert.equal(await (await openModelChooser(page)).inputValue(), '0')
-    await button(page, '模型设置').click()
+    const reloadedModels = await openModelChooser(page)
+    assert.equal(await button(reloadedModels, '青禾模型 · 青禾模型').getAttribute('aria-pressed'), 'true')
+    await page.keyboard.press('Escape')
+    await modelSettings(page).waitFor({ state: 'hidden' })
     await send(page, 'B 会话验证')
     await page.locator('.assistant').getByText('收到。 可以继续。', { exact: true }).waitFor()
     const projectToggle = async directory => {
@@ -537,6 +580,7 @@ test('Windows Electron selects, streams, audits, approves, stops, and resumes th
     await wait(page, '占位值 [redacted] <img src=x onerror=alert(1)> 字符。')
     assert.equal(await page.locator('.assistant img').count(), 0)
     assert.equal(await page.locator('body').innerText().then(text => text.includes('fixture-token-secret')), false)
+    await button(page, '发送消息').waitFor()
     await send(page, '慢速退出测试')
     await wait(page, '正在逐字输出')
     await app.evaluate(({ BrowserWindow, dialog }) => {
@@ -1690,3 +1734,6 @@ test('Windows Electron keeps workspace files and changes in separate closable ta
 require('./file-rewind-case.cjs')({ button, fixtureWorkspace, openChanges, pick, pilot, send, wait })
 require('./thinking-case.cjs')({ button, fixtureWorkspace, pick, send, wait })
 require('./round-clock-case.cjs')({ button, fixtureWorkspace, pick, pilot, send, wait })
+require('./chat-layout-case.cjs')({ button, fixtureWorkspace, pick, send, wait })
+require('./subagent-case.cjs')({ button, fixtureWorkspace, pick, pilot, wait })
+require('./team-case.cjs')({ button, fixtureWorkspace, pick, pilot, send, wait })

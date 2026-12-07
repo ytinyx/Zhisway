@@ -1,12 +1,17 @@
 import asyncio
 import json
 import secrets
+import sqlite3
+from base64 import b64decode
+from binascii import Error as DecodeError
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Literal
+from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
+from fastapi.params import Path as PathParameter
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import (
     BaseModel,
@@ -14,11 +19,16 @@ from pydantic import (
     Field,
     StrictBool,
     StrictStr,
+    ValidationInfo,
     field_validator,
 )
 
+from ..compact.state import SESSION_ID
+from ..config import ReasoningEffort
 from ..permission import parse_mode
 from ..session.presentation import validate_title
+from ..skills.install import MAX_DOWNLOAD
+from .mcp_settings import McpServerInput, McpSettingsError
 from .model_providers import (
     CatalogError,
     DefaultModel,
@@ -26,7 +36,12 @@ from .model_providers import (
     ModelProviders,
     ProviderInput,
 )
+from .run_trace import read_run_trace, read_run_traces
+from .runtime_logs import RuntimeLogs, read_runtime_logs
 from .service import DesktopService, RequestError
+from .skill_settings import SkillSettingsError
+from .team_requests import DesktopTeamRequest
+from .tool_settings import ToolSettingsError
 
 
 class WorkspaceRequest(BaseModel):
@@ -58,8 +73,10 @@ class StartRequest(KeyedRequest):
     text: str = Field(min_length=1, max_length=500_000)
     model_id: int = Field(ge=0)
     model_key: str | None = Field(default=None, min_length=1, max_length=768)
-    reasoning_effort: Literal["low", "medium", "high"] | None = None
+    reasoning_effort: ReasoningEffort | None = None
     mode: Literal["default", "acceptEdits", "plan", "bypassPermissions"] = "default"
+    subagent_type: StrictStr | None = Field(default=None, pattern=r"^[a-z0-9-]{1,32}$")
+    fork_context: StrictBool = False
     use_original: bool = False
     discard_unsaved: bool = False
 
@@ -69,6 +86,29 @@ class StartRequest(KeyedRequest):
         if not text.strip():
             raise ValueError("消息不能为空")
         return text
+
+    @field_validator("fork_context")
+    @classmethod
+    def fork_requires_role(cls, fork_context: bool, info: ValidationInfo) -> bool:
+        if fork_context and info.data.get("subagent_type") is None:
+            raise ValueError("Fork 当前对话需要指定子智能体角色")
+        return fork_context
+
+
+class CreateSideChatRequest(KeyedRequest):
+    role: StrictStr | None = Field(default=None, pattern=r"^[a-z0-9-]{1,32}$")
+    model_id: int = Field(ge=0)
+    model_key: str | None = Field(default=None, min_length=1, max_length=768)
+    title: str = Field(default="", max_length=120)
+
+
+class WakeTeamRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    model_id: int = Field(ge=0)
+    model_key: str | None = Field(default=None, min_length=1, max_length=768)
+    reasoning_effort: ReasoningEffort | None = None
+    mode: Literal["default", "acceptEdits", "plan", "bypassPermissions"] = "default"
+    allow_start: StrictBool = True
 
 
 class DecideRequest(BaseModel):
@@ -90,11 +130,26 @@ class ArchiveSessionRequest(BaseModel):
     archived: StrictBool
 
 
+class EnableConnector(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: StrictBool
+
+
+class EnableMcp(EnableConnector):
+    revision: StrictStr | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+
+
+class PreviewSkill(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    filename: StrictStr = Field(min_length=1, max_length=255)
+    data: StrictStr = Field(min_length=1, max_length=((MAX_DOWNLOAD + 2) // 3) * 4)
+
+
 def create_app(token: str, *, profile_dir: Path | None = None) -> FastAPI:
     if not token:
         raise ValueError("需要本机服务凭据")
     catalog = ModelProviders(profile_dir)
-    service = DesktopService(catalog=catalog)
+    service = DesktopService(catalog=catalog, profile_dir=profile_dir)
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -118,7 +173,10 @@ def create_app(token: str, *, profile_dir: Path | None = None) -> FastAPI:
 
     @app.exception_handler(RequestError)
     @app.exception_handler(CatalogError)
-    async def request_error(_request, error: RequestError | CatalogError):
+    @app.exception_handler(ToolSettingsError)
+    @app.exception_handler(McpSettingsError)
+    @app.exception_handler(SkillSettingsError)
+    async def request_error(_request, error):
         return JSONResponse(
             {"code": error.code, "message": error.message}, error.status
         )
@@ -130,7 +188,11 @@ def create_app(token: str, *, profile_dir: Path | None = None) -> FastAPI:
     workspace = "/v1/workspaces/{wid}"
     session = workspace + "/sessions/{sid}"
     run = session + "/runs/{rid}"
+    traces = workspace + "/run-traces"
     providers = "/v1/model-providers"
+    tools = "/v1/tool-settings"
+    mcp = workspace + "/mcp-settings"
+    skills = workspace + "/skill-settings"
 
     @app.get("/v1/health")
     async def health():
@@ -146,7 +208,7 @@ def create_app(token: str, *, profile_dir: Path | None = None) -> FastAPI:
 
     @app.post(providers)
     async def add_provider(body: ProviderInput):
-        return catalog.put(body)
+        return await catalog.put(body)
 
     @app.post(providers + "/discover")
     async def discover_models(body: DiscoverModelsInput):
@@ -158,11 +220,61 @@ def create_app(token: str, *, profile_dir: Path | None = None) -> FastAPI:
 
     @app.patch(providers + "/{provider_id}")
     async def update_provider(provider_id: str, body: ProviderInput):
-        return catalog.put(body, provider_id)
+        return await catalog.put(body, provider_id)
 
     @app.delete(providers + "/{provider_id}")
     async def remove_provider(provider_id: str):
         return catalog.delete(provider_id)
+
+    @app.get(tools)
+    async def list_tools():
+        return service.tool_settings.list()
+
+    @app.put(tools + "/{name}")
+    async def enable_tool(name: str, body: EnableConnector):
+        return service.tool_settings.set_enabled(name, body.enabled)
+
+    @app.get(mcp)
+    async def list_mcp(wid: str):
+        return service.mcp_settings.list(service.workspace(wid).root)
+
+    @app.post(mcp)
+    async def add_mcp(wid: str, body: McpServerInput):
+        return service.mcp_settings.add(service.workspace(wid).root, body)
+
+    @app.put(mcp + "/{name}")
+    async def enable_mcp(wid: str, name: str, body: EnableMcp):
+        if body.enabled and body.revision is None:
+            raise RequestError(
+                409, "mcp_settings_changed", "请刷新列表后确认启用 MCP 服务。"
+            )
+        return service.mcp_settings.set_enabled(
+            service.workspace(wid).root, name, body.enabled, revision=body.revision
+        )
+
+    @app.get(skills)
+    async def list_skills(wid: str):
+        return await asyncio.to_thread(service.list_skills, wid)
+
+    @app.get(workspace + "/subagents")
+    async def subagents(wid: str):
+        return await asyncio.to_thread(service.list_subagents, wid)
+
+    @app.post(skills + "/preview")
+    async def preview_skill(wid: str, body: PreviewSkill):
+        try:
+            data = b64decode(body.data, validate=True)
+        except (ValueError, DecodeError):
+            raise RequestError(422, "invalid_skill", "无法读取技能文件。") from None
+        return await asyncio.to_thread(service.preview_skill, wid, body.filename, data)
+
+    @app.post(skills + "/preview/{preview_id}")
+    async def install_skill(wid: str, preview_id: str):
+        return await asyncio.to_thread(service.install_skill, wid, preview_id)
+
+    @app.delete(skills + "/preview/{preview_id}")
+    async def discard_skill(wid: str, preview_id: str):
+        service.skill_settings.discard(service.workspace(wid).root, preview_id)
 
     @app.post("/v1/workspaces")
     async def register(body: RegisterWorkspaceRequest):
@@ -180,6 +292,46 @@ def create_app(token: str, *, profile_dir: Path | None = None) -> FastAPI:
     async def files(wid: str, directory: Annotated[str, Query(max_length=4096)] = ""):
         return await service.workspace_files(wid, directory)
 
+    @app.get(workspace + "/runtime-logs")
+    async def runtime_logs(wid: str) -> RuntimeLogs:
+        root = service.workspace(wid).root
+        try:
+            return await asyncio.to_thread(read_runtime_logs, root, service.secrets(wid))
+        except OSError:
+            raise RequestError(
+                403, "runtime_logs_unavailable", "无法读取运行日志。"
+            ) from None
+
+    async def trace_query(wid: str, read, *args, **kwargs):
+        root = service.workspace(wid).root
+        active_runs = frozenset(
+            run.id
+            for run in service.runs.values()
+            if run.workspace_id == wid and run.status != "finished"
+        )
+        try:
+            return await asyncio.to_thread(
+                read, root, *args, active_runs=active_runs, secrets=service.secrets(wid), **kwargs
+            )
+        except (OSError, RuntimeError, sqlite3.Error) as error:
+            status = 403 if isinstance(error, PermissionError) else 503
+            raise RequestError(status, "run_traces_unavailable", "无法读取运行追踪。") from None
+
+    @app.get(traces)
+    async def run_traces(
+        wid: str,
+        session_id: Annotated[str | None, Query(pattern=rf"^{SESSION_ID.pattern}$")] = None,
+        offset: Annotated[int, Query(ge=0, le=2**53 - 1)] = 0,
+    ):
+        return await trace_query(wid, read_run_traces, session_id=session_id, offset=offset)
+
+    @app.get(traces + "/{rid}")
+    async def run_trace(wid: str, rid: Annotated[str, PathParameter(pattern=r"^[0-9a-f]{32}$")]):
+        result = await trace_query(wid, read_run_trace, rid)
+        if result is None:
+            raise RequestError(404, "run_trace", "运行追踪不存在。")
+        return result
+
     @app.get(workspace + "/sessions")
     async def sessions(wid: str, archived: bool = False):
         return await service.sessions(wid, archived=archived)
@@ -191,6 +343,35 @@ def create_app(token: str, *, profile_dir: Path | None = None) -> FastAPI:
     @app.get(session)
     async def read(wid: str, sid: str):
         return service.session(wid, sid)
+
+    @app.get(session + "/side-chats")
+    async def side_chats(wid: str, sid: str):
+        return await asyncio.to_thread(service.side_chats, wid, sid)
+
+    @app.post(session + "/side-chats")
+    async def create_side_chat(wid: str, sid: str, body: CreateSideChatRequest):
+        return await service.create_side_chat(wid, sid, body)
+
+    @app.get(session + "/team")
+    async def team_view(wid: str, sid: str):
+        return await service.team_view(wid, sid)
+
+    @app.post(session + "/team")
+    async def team_action(wid: str, sid: str, body: DesktopTeamRequest):
+        return await service.team_action(wid, sid, body)
+
+    @app.post(session + "/team/wake")
+    async def wake_team(wid: str, sid: str, body: WakeTeamRequest):
+        return await service.wake_team(
+            wid,
+            sid,
+            lambda text: StartRequest(
+                request_id=uuid4().hex,
+                text=text,
+                **body.model_dump(exclude={"allow_start"}),
+            ),
+            allow_start=body.allow_start,
+        )
 
     @app.patch(session)
     async def patch(
