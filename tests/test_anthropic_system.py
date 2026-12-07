@@ -65,6 +65,7 @@ def test_system_and_reminder_follow_both_wire_formats(tmp_path, monkeypatch):
 
         events = asyncio.run(stream(provider, request))
         assert [item.usage for item in events if item.usage] == [expected]
+        assert all(item.usage.cache_read_reported for item in events if item.usage)
         body = bodies[0]
         if factory is _anthropic_provider:
             assert body["system"] == [
@@ -85,6 +86,48 @@ def test_system_and_reminder_follow_both_wire_formats(tmp_path, monkeypatch):
             assert body["messages"][-2]["tool_call_id"] == "read"
             assert body["messages"][-1] == {"role": "user", "content": reminder}
     assert reminder not in repr(messages)
+
+
+@pytest.mark.parametrize(
+    ("factory", "reply", "reported"),
+    [
+        (_openai_provider, _openai_stream(text="青禾"), False),
+        (_anthropic_provider, _anthropic_stream("青禾"), False),
+        (
+            _openai_provider,
+            _openai_stream(text="青禾").replace(
+                b'"total_tokens": 17',
+                b'"total_tokens": 17, "prompt_cache_hit_tokens": 0, '
+                b'"prompt_tokens_details": {"cached_tokens": 5}',
+            ),
+            True,
+        ),
+        (
+            _anthropic_provider,
+            _anthropic_stream("青禾").replace(
+                b'"input_tokens": 12, "output_tokens": 0',
+                b'"input_tokens": 12, "output_tokens": 0, "cache_read_input_tokens": 0',
+            ),
+            True,
+        ),
+    ],
+)
+def test_providers_distinguish_unreported_cache_from_zero(
+    monkeypatch, factory, reply, reported
+):
+    provider = factory(monkeypatch, [reply], [])
+
+    async def check():
+        try:
+            return [
+                event.usage async for event in provider.stream(Request()) if event.usage
+            ]
+        finally:
+            await provider.aclose()
+
+    (usage,) = asyncio.run(check())
+    assert usage.cache_read == 0
+    assert usage.cache_read_reported is reported
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])

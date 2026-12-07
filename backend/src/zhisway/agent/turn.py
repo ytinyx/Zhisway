@@ -3,7 +3,7 @@
 from uuid import uuid4
 
 from ..conversation import Conversation
-from ..llm import Message, Provider
+from ..llm import Message, Provider, ReasoningReplay
 from ..memory import TurnSnapshot
 from ..session import Origin, Outcome, Record
 from .runtime import SessionRuntime
@@ -49,8 +49,16 @@ class Turn:
     def real_user(self) -> bool:
         return self.origin == "user" and bool(self.question.strip())
 
-    async def finish(self, text: str, outcome: Outcome) -> None:
-        await self.append(Message("assistant", text), outcome)
+    async def finish(
+        self,
+        text: str,
+        outcome: Outcome,
+        *,
+        reasoning_replay: ReasoningReplay | None = None,
+    ) -> None:
+        await self.append(
+            Message("assistant", text, reasoning_replay=reasoning_replay), outcome
+        )
         self.conversation.replace_messages(self.staged.messages())
         if self.runtime is not None and self.real_user:
             self.runtime.has_real_user = True

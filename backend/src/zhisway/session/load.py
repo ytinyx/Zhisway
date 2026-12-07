@@ -7,6 +7,7 @@ from dataclasses import dataclass, field, replace
 from ..compact.state import SessionContext
 from ..compact.summary_prompt import SUMMARY_BRIDGE_TEXT, SummaryMessage
 from ..llm import Message, ToolCall, ToolResult, Usage
+from ..llm.reasoning import ReasoningReplay, ThinkingBlock
 from ..tool import parse_arguments
 from .rewind import Checkpoint
 from .writer import OUTCOMES, Record, archive_path
@@ -66,6 +67,53 @@ def _array(data: dict, key: str) -> list:
     return value
 
 
+def _reasoning_replay(
+    value: object, content: str, tool_count: int
+) -> ReasoningReplay | None:
+    if not isinstance(value, dict):
+        return None
+    try:
+        source = _text(value, "source")
+        if not re.fullmatch(r"[0-9a-f]{64}", source):
+            return None
+        text = value.get("text")
+        if text is not None:
+            return ReasoningReplay(source, text=_utf8_text(text))
+        layout = value.get("layout")
+        if not isinstance(layout, list) or any(
+            item is not None and (type(item) is not int or item < 0) for item in layout
+        ):
+            return None
+        if (
+            sum(item or 0 for item in layout) != len(content)
+            or layout.count(None) != tool_count
+        ):
+            return None
+        blocks = []
+        for item in _array(value, "blocks"):
+            position = item.get("position")
+            if (
+                type(position) is not int
+                or position < 0
+                or (blocks and position <= blocks[-1].position)
+            ):
+                return None
+            signature = item.get("signature")
+            blocks.append(
+                ThinkingBlock(
+                    position,
+                    _text(item, "value"),
+                    None if signature is None else _utf8_text(signature),
+                )
+            )
+        if not blocks or blocks[-1].position >= len(layout) + len(blocks):
+            return None
+        return ReasoningReplay(source, blocks=tuple(blocks), layout=tuple(layout))
+    except (KeyError, TypeError, ValueError):
+        # A malformed optional field cannot invalidate the durable chat message.
+        return None
+
+
 def _message(data: dict) -> Message:
     role = data["role"]
     content = _text(data, "content")
@@ -96,7 +144,12 @@ def _message(data: dict) -> Message:
 
     message_type = data.get("message_type")
     if message_type is None:
-        return Message(role, content, calls, results)
+        replay = (
+            _reasoning_replay(data.get("reasoning_replay"), content, len(calls))
+            if role == "assistant"
+            else None
+        )
+        return Message(role, content, calls, results, reasoning_replay=replay)
     if message_type != "summary" or role != "user":
         raise ValueError
     originals = _strings(data["omitted_user_messages"])

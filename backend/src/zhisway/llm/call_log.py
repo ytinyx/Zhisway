@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
-from contextlib import suppress
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from copy import deepcopy
 from datetime import datetime
 from hashlib import sha256
@@ -52,6 +53,16 @@ def _log_text(value: str, secrets: tuple[str, ...]) -> str:
     return mask_credentials(value, secrets)
 
 
+def diagnostic_path(value: str, secrets: tuple[str, ...]) -> str:
+    """Keep relative targets while masking absolute paths and traversal."""
+    if len(value) > _MAX_LOG_TEXT_CHARS:
+        return _REDACTED
+    path = PureWindowsPath(value)
+    if path.anchor or ":" in value or ".." in path.parts:
+        return _REDACTED
+    return _log_text(value, secrets)
+
+
 def _log_argument(
     tool: str, field: str, value: object, secrets: tuple[str, ...]
 ) -> str:
@@ -65,12 +76,7 @@ def _log_argument(
         tool == "grep" and field == "pattern"
     ):
         return _REDACTED
-    if len(value) > _MAX_LOG_TEXT_CHARS:
-        return _REDACTED
-    path = PureWindowsPath(value)
-    if path.anchor or ":" in value or ".." in path.parts:
-        return _REDACTED
-    return _log_text(value, secrets)
+    return diagnostic_path(value, secrets)
 
 
 def _reject_json_constant(value: str) -> None:
@@ -99,6 +105,24 @@ def _log_tool_arguments(
 RequestPurpose = Literal[
     "chat", "compact", "extract", "recall", "skill_summary", "skill_fork", "subagent"
 ]
+ModelCallStatus = Literal["success", "failed", "cancelled"]
+ModelCallFinished = Callable[[ModelCallStatus, int, str | None, str | None], None]
+ModelCallObserver = Callable[[str, RequestPurpose, bool], ModelCallFinished | None]
+_call_observer: ContextVar[tuple[ModelCallObserver, ModelCallLog | None] | None] = (
+    ContextVar("model_call_observer", default=None)
+)
+
+
+@contextmanager
+def observe_model_calls(
+    observer: ModelCallObserver, *, log: ModelCallLog | None = None
+) -> Iterator[None]:
+    """Observe request lifecycle metadata in the current task and its children."""
+    token = _call_observer.set((observer, log))
+    try:
+        yield
+    finally:
+        _call_observer.reset(token)
 
 
 class ModelCallLog:
@@ -123,9 +147,20 @@ class ModelCallLog:
         protocol: str,
         model: str,
         purpose: RequestPurpose = "chat",
+        continuation: bool = False,
     ) -> ModelCall:
+        observed = _call_observer.get()
+        observer = None
+        if observed is not None and (observed[1] is None or observed[1] is self):
+            observer = observed[0]
         return ModelCall(
-            self, provider=provider, protocol=protocol, model=model, purpose=purpose
+            self,
+            provider=provider,
+            protocol=protocol,
+            model=model,
+            purpose=purpose,
+            observer=observer,
+            continuation=continuation,
         )
 
     def _enqueue(
@@ -197,7 +232,12 @@ class ModelCall:
         protocol: str,
         model: str,
         purpose: RequestPurpose,
+        observer: ModelCallObserver | None = None,
+        continuation: bool = False,
     ) -> None:
+        self._report_outcome = (
+            observer(model, purpose, continuation) if observer is not None else None
+        )
         self._started = perf_counter()
         self._time = datetime.now().astimezone().isoformat(timespec="seconds")
         self._log = log
@@ -254,9 +294,10 @@ class ModelCall:
 
     def finish(
         self,
-        status: Literal["success", "failed", "cancelled"],
+        status: ModelCallStatus,
         *,
         error_type: str | None = None,
+        error_stage: str | None = None,
     ) -> None:
         if self._finished:
             return
@@ -272,14 +313,17 @@ class ModelCall:
             output_rate = completion * 1000 / latency_ms
 
         messages = self._messages
-        error_stage = None
-        if status != "success":
+        if status != "success" and error_stage is None:
             if messages is None:
                 error_stage = "prepare"
             elif self._first_text_ms is None:
                 error_stage = "waiting"
             else:
                 error_stage = "streaming"
+
+        error_type = error_type if status == "failed" else None
+        if self._report_outcome is not None:
+            self._report_outcome(status, latency_ms, error_type, error_stage)
 
         row = {
             "time": self._time,
@@ -297,7 +341,7 @@ class ModelCall:
             "usage_complete": usage_complete,
             "output_tokens_per_second": output_rate,
             "status": status,
-            "error_type": error_type if status == "failed" else None,
+            "error_type": error_type,
             "error_stage": error_stage,
         }
         self._log._enqueue(row, messages)

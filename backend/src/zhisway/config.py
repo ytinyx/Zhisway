@@ -7,6 +7,10 @@ import httpx
 import yaml
 
 ProtocolName = Literal["anthropic", "openai"]
+ReasoningEffort = Literal[
+    "off", "on", "none", "minimal", "low", "medium", "high", "xhigh", "max"
+]
+ReasoningFormat = Literal["openai", "deepseek", "mimo", "anthropic"]
 DEFAULT_ANTHROPIC_CONTEXT_WINDOW = 200_000
 DEFAULT_OPENAI_CONTEXT_WINDOW = 128_000
 
@@ -20,7 +24,8 @@ class ProviderConfig:
     base_url: str | None = None
     thinking: bool = False
     context_window: int = 0
-    reasoning_effort: Literal["low", "medium", "high"] | None = None
+    reasoning_effort: ReasoningEffort | None = None
+    reasoning_format: ReasoningFormat = "openai"
 
 
 def effective_context_window(provider: ProviderConfig) -> int:

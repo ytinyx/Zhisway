@@ -16,8 +16,10 @@ from . import (
     ToolDefinition,
     Usage,
     make_provider_error,
+    malformed_tool_batch,
 )
 from .call_log import ModelCallLog
+from .reasoning import ReasoningReplay, reasoning_source
 
 _PUBLIC_REASONING_TARGETS = frozenset(
     {
@@ -61,7 +63,9 @@ def _to_openai_tools(tools: list[ToolDefinition]) -> list[dict[str, Any]]:
     ]
 
 
-def _to_openai_messages(request: Request) -> list[dict[str, Any]]:
+def _to_openai_messages(
+    request: Request, *, source: str | None = None, fill_missing: bool = False
+) -> list[dict[str, Any]]:
     prompt = "\n\n".join(
         section
         for section in (request.system.stable, request.system.environment)
@@ -80,26 +84,32 @@ def _to_openai_messages(request: Request) -> list[dict[str, Any]]:
                 }
                 for item in message.tool_results
             )
-        elif message.tool_calls:
-            result.append(
+            continue
+
+        data: dict[str, Any] = {"role": message.role, "content": message.content}
+        if message.tool_calls:
+            data["content"] = message.content or None
+            data["tool_calls"] = [
                 {
-                    "role": "assistant",
-                    "content": message.content or None,
-                    "tool_calls": [
-                        {
-                            "id": call.id,
-                            "type": "function",
-                            "function": {
-                                "name": call.name,
-                                "arguments": call.input or "{}",
-                            },
-                        }
-                        for call in message.tool_calls
-                    ],
+                    "id": call.id,
+                    "type": "function",
+                    "function": {"name": call.name, "arguments": call.input or "{}"},
                 }
-            )
-        else:
-            result.append({"role": message.role, "content": message.content})
+                for call in message.tool_calls
+            ]
+        if message.role == "assistant" and source is not None:
+            replay = message.reasoning_replay
+            if (
+                replay is not None
+                and replay.source == source
+                and replay.text is not None
+            ):
+                data["reasoning_content"] = replay.text
+            elif fill_missing:
+                data["reasoning_content"] = ""
+            elif message.tool_calls:
+                raise ProviderError("reasoning_history")
+        result.append(data)
     if request.reminder:
         result.append({"role": "user", "content": request.reminder})
     return result
@@ -119,15 +129,46 @@ class OpenAIProvider:
         self.name = cfg.name
         self.model = cfg.model
         self._reasoning_effort = cfg.reasoning_effort
+        self._reasoning_format = cfg.reasoning_format
         self._call_log = call_log
         endpoint = cfg.base_url or "https://api.openai.com/v1"
         self._is_deepseek = urlsplit(endpoint).hostname == "api.deepseek.com"
         self._public_reasoning_target = _public_reasoning_target(endpoint, base=True)
+        self._reasoning_source = reasoning_source(
+            cfg.reasoning_format, endpoint, cfg.model
+        )
         self._client = AsyncOpenAI(
             api_key=cfg.api_key,
             base_url=endpoint,
             max_retries=0,
         )
+
+    def _thinking(self, request: Request) -> bool | None:
+        """Return an explicit switch for native reasoning controls or the protected default."""
+        effort = self._reasoning_effort
+        if self._reasoning_format not in ("deepseek", "mimo"):
+            return False if self._is_deepseek and request.tools else None
+        if effort in ("off", "none"):
+            return False
+        if effort is not None:
+            return True
+        if self._reasoning_format == "deepseek" and (
+            request.tools or any(m.tool_calls for m in request.messages)
+        ):
+            return False
+        if self._reasoning_format == "mimo":
+            prior_calls = [
+                message for message in request.messages if message.tool_calls
+            ]
+            if prior_calls and all(
+                message.reasoning_replay is None
+                or message.reasoning_replay.source != self._reasoning_source
+                or message.reasoning_replay.text is None
+                for message in prior_calls
+            ):
+                # Historical non-thinking turns have no native payload to replay.
+                return False
+        return None
 
     async def stream(self, request: Request) -> AsyncGenerator[StreamEvent, None]:
         call = (
@@ -136,6 +177,7 @@ class OpenAIProvider:
                 protocol="openai",
                 model=self.model,
                 purpose=request.purpose,
+                continuation=request.is_tool_continuation,
             )
             if self._call_log is not None
             else None
@@ -146,8 +188,21 @@ class OpenAIProvider:
         calls: list[ToolCall] = []
         finish_reason = None
         final_usage = None
+        reasoning: list[str] = []
+        source = None
         try:
-            request_messages = _to_openai_messages(request)
+            thinking = self._thinking(request)
+            native_reasoning = self._reasoning_format in ("deepseek", "mimo")
+            if native_reasoning and thinking is not False:
+                source = self._reasoning_source
+            needs_replay = request.tools or any(
+                message.tool_calls for message in request.messages
+            )
+            request_messages = _to_openai_messages(
+                request,
+                source=source if needs_replay else None,
+                fill_missing=self._reasoning_format == "deepseek",
+            )
             if call is not None:
                 call.prepared(request_messages)
             params: dict[str, Any] = {
@@ -158,12 +213,25 @@ class OpenAIProvider:
             }
             if request.max_output_tokens is not None:
                 params["max_tokens"] = request.max_output_tokens
-            if self._reasoning_effort is not None and not self._is_deepseek:
-                params["reasoning_effort"] = self._reasoning_effort
+            effort = self._reasoning_effort
+            if self._reasoning_format == "deepseek" and effort in (
+                "low",
+                "high",
+                "max",
+            ):
+                params["reasoning_effort"] = effort
+            elif (
+                self._reasoning_format == "openai"
+                and effort is not None
+                and not self._is_deepseek
+            ):
+                params["reasoning_effort"] = "none" if effort == "off" else effort
+            if thinking is not None:
+                params["extra_body"] = {
+                    "thinking": {"type": "enabled" if thinking else "disabled"}
+                }
             if request.tools:
                 params["tools"] = _to_openai_tools(request.tools)
-                if self._is_deepseek:
-                    params["extra_body"] = {"thinking": {"type": "disabled"}}
             request.mark_dispatched()
             response = await self._client.chat.completions.create(**params)
             response_url = getattr(getattr(response, "response", None), "url", None)
@@ -189,15 +257,17 @@ class OpenAIProvider:
                         if call is not None:
                             call.add_usage(prompt, completion, complete=complete)
                         if complete and type(prompt) is int and prompt >= 0:
-                            details = getattr(usage, "prompt_tokens_details", None)
-                            cache = getattr(details, "cached_tokens", None)
+                            cache = getattr(usage, "prompt_cache_hit_tokens", None)
+                            if type(cache) is not int or cache < 0:
+                                details = getattr(usage, "prompt_tokens_details", None)
+                                cache = getattr(details, "cached_tokens", None)
+                            cache_reported = type(cache) is int and cache >= 0
                             final_usage = Usage(
                                 prompt,
                                 completion,
-                                cache_read=cache
-                                if type(cache) is int and cache >= 0
-                                else 0,
+                                cache_read=cache if cache_reported else 0,
                                 input_includes_cache=True,
+                                cache_read_reported=cache_reported,
                             )
                     if not choices:
                         continue
@@ -206,6 +276,8 @@ class OpenAIProvider:
                     delta = choice.delta
                     if delta is not None:
                         thought = getattr(delta, "reasoning_content", None)
+                        if source is not None and isinstance(thought, str):
+                            reasoning.append(thought)
                         if publish_reasoning and isinstance(thought, str) and thought:
                             yield StreamEvent(public_reasoning=thought)
                         for fragment in delta.tool_calls or ():
@@ -230,6 +302,8 @@ class OpenAIProvider:
             failure = make_provider_error(error.status_code, body=error.body)
         except (APIConnectionError, OSError):
             failure = make_provider_error(None, network=True)
+        except ProviderError as error:
+            failure = error
         # Compatible endpoints can also raise errors outside the SDK's own classes.
         except Exception:  # noqa: BLE001
             failure = make_provider_error(None)
@@ -239,7 +313,11 @@ class OpenAIProvider:
             else:
                 failure = ProviderError("protocol")
         finally:
+            tool_batch_complete = finish_reason in ("tool_calls", "stop")
             if call is not None:
+                invalid_tools = status == "success" and malformed_tool_batch(
+                    calls, finish_reason, complete=tool_batch_complete
+                )
                 call.record_tool_calls(
                     calls
                     or (
@@ -247,9 +325,14 @@ class OpenAIProvider:
                         for _, parts in sorted(partial.items())
                     ),
                     complete=status == "success"
-                    and finish_reason in ("tool_calls", "stop"),
+                    and tool_batch_complete
+                    and not invalid_tools,
                 )
-                if failure is None:
+                if invalid_tools:
+                    call.finish(
+                        "failed", error_type="protocol", error_stage="response_validation"
+                    )
+                elif failure is None:
                     call.finish(status)
                 else:
                     call.finish("failed", error_type=failure.kind)
@@ -261,7 +344,12 @@ class OpenAIProvider:
                 done=True,
                 tool_calls=calls,
                 finish_reason=finish_reason,
-                tool_batch_complete=finish_reason in ("tool_calls", "stop"),
+                tool_batch_complete=tool_batch_complete,
+                reasoning_replay=(
+                    ReasoningReplay(source, text="".join(reasoning))
+                    if source is not None and reasoning
+                    else None
+                ),
             )
         else:
             yield StreamEvent(err=failure)

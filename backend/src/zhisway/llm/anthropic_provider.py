@@ -16,8 +16,10 @@ from . import (
     ToolDefinition,
     Usage,
     make_provider_error,
+    malformed_tool_batch,
 )
 from .call_log import ModelCall, ModelCallLog
+from .reasoning import ReasoningReplay, ThinkingBlock, reasoning_source
 
 
 def _to_anthropic_tools(tools: list[ToolDefinition]) -> list[dict[str, Any]]:
@@ -31,7 +33,77 @@ def _to_anthropic_tools(tools: list[ToolDefinition]) -> list[dict[str, Any]]:
     ]
 
 
-def _to_anthropic_messages(messages: list[Message]) -> list[dict[str, Any]]:
+def _tool_use(call: ToolCall) -> dict[str, Any]:
+    return {
+        "type": "tool_use",
+        "id": call.id,
+        "name": call.name,
+        "input": json.loads(call.input or "{}"),
+    }
+
+
+def _replay_assistant(
+    message: Message, replay: ReasoningReplay
+) -> list[dict[str, Any]]:
+    if sum(length or 0 for length in replay.layout) != len(
+        message.content
+    ) or replay.layout.count(None) != len(message.tool_calls):
+        raise ProviderError("reasoning_history")
+    content: list[dict[str, Any]] = []
+    offset = 0
+    calls = iter(message.tool_calls)
+    for length in replay.layout:
+        if length is None:
+            content.append(_tool_use(next(calls)))
+        else:
+            content.append(
+                {"type": "text", "text": message.content[offset : offset + length]}
+            )
+            offset += length
+    for block in replay.blocks:
+        content.insert(
+            block.position,
+            {"type": "redacted_thinking", "data": block.value}
+            if block.signature is None
+            else {
+                "type": "thinking",
+                "thinking": block.value,
+                "signature": block.signature,
+            },
+        )
+    return content
+
+
+def _capture_reasoning(source: str, content: list[Any]) -> ReasoningReplay | None:
+    blocks: list[ThinkingBlock] = []
+    layout: list[int | None] = []
+    for block in content:
+        if block.type == "thinking":
+            if not block.signature:
+                return None
+            blocks.append(
+                ThinkingBlock(
+                    len(blocks) + len(layout), block.thinking, block.signature
+                )
+            )
+        elif block.type == "redacted_thinking":
+            if not block.data:
+                return None
+            blocks.append(ThinkingBlock(len(blocks) + len(layout), block.data))
+        elif block.type == "text":
+            layout.append(len(block.text))
+        elif block.type == "tool_use":
+            layout.append(None)
+    return (
+        ReasoningReplay(source, blocks=tuple(blocks), layout=tuple(layout))
+        if blocks
+        else None
+    )
+
+
+def _to_anthropic_messages(
+    messages: list[Message], *, source: str | None = None
+) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
     for message in messages:
         if message.role == ROLE_TOOL:
@@ -45,27 +117,31 @@ def _to_anthropic_messages(messages: list[Message]) -> list[dict[str, Any]]:
                 for item in message.tool_results
             ]
             result.append({"role": "user", "content": blocks})
+        elif (
+            message.role == "assistant"
+            and source is not None
+            and (replay := message.reasoning_replay) is not None
+            and replay.source == source
+            and replay.blocks
+        ):
+            result.append(
+                {"role": "assistant", "content": _replay_assistant(message, replay)}
+            )
         elif message.tool_calls:
             content: list[dict[str, Any]] = []
             if message.content:
                 content.append({"type": "text", "text": message.content})
-            content.extend(
-                {
-                    "type": "tool_use",
-                    "id": call.id,
-                    "name": call.name,
-                    "input": json.loads(call.input or "{}"),
-                }
-                for call in message.tool_calls
-            )
+            content.extend(_tool_use(call) for call in message.tool_calls)
             result.append({"role": "assistant", "content": content})
         else:
             result.append({"role": message.role, "content": message.content})
     return result
 
 
-def _request_messages(request: Request) -> list[dict[str, Any]]:
-    messages = _to_anthropic_messages(request.messages)
+def _request_messages(
+    request: Request, *, source: str | None = None
+) -> list[dict[str, Any]]:
+    messages = _to_anthropic_messages(request.messages, source=source)
     if request.reminder:
         reminder = {"type": "text", "text": request.reminder}
         if messages and messages[-1]["role"] == "user":
@@ -132,10 +208,15 @@ class AnthropicProvider:
         self.name = cfg.name
         self.model = cfg.model
         self._thinking = cfg.thinking
+        self._reasoning_effort = (
+            cfg.reasoning_effort if cfg.reasoning_format == "anthropic" else None
+        )
         self._call_log = call_log
+        endpoint = cfg.base_url or "https://api.anthropic.com"
+        self._reasoning_source = reasoning_source("anthropic", endpoint, cfg.model)
         self._client = AsyncAnthropic(
             api_key=cfg.api_key,
-            base_url=cfg.base_url or "https://api.anthropic.com",
+            base_url=endpoint,
             max_retries=0,
         )
 
@@ -146,6 +227,7 @@ class AnthropicProvider:
                 protocol="anthropic",
                 model=self.model,
                 purpose=request.purpose,
+                continuation=request.is_tool_continuation,
             )
             if self._call_log is not None
             else None
@@ -159,8 +241,13 @@ class AnthropicProvider:
         headers: dict[int, ToolCall] = {}
         fragments: dict[int, list[str]] = {}
         calls: list[ToolCall] = []
+        replay = None
         try:
-            request_messages = _request_messages(request)
+            effort = self._reasoning_effort
+            adaptive = effort is not None and effort not in ("off", "none")
+            request_messages = _request_messages(
+                request, source=self._reasoning_source if adaptive else None
+            )
             params = {
                 "model": self.model,
                 "max_tokens": request.max_output_tokens or 4096,
@@ -169,7 +256,15 @@ class AnthropicProvider:
             }
             if request.tools:
                 params["tools"] = _to_anthropic_tools(request.tools)
-            if request.tools or any(message.tool_calls for message in request.messages):
+            if adaptive:
+                params["thinking"] = {"type": "adaptive"}
+                if effort != "on":
+                    params["output_config"] = {"effort": effort}
+            elif (
+                effort in ("off", "none")
+                or request.tools
+                or any(message.tool_calls for message in request.messages)
+            ):
                 params["thinking"] = {"type": "disabled"}
             elif self._thinking:
                 params["thinking"] = {"type": "enabled", "budget_tokens": 2048}
@@ -214,6 +309,10 @@ class AnthropicProvider:
                 if stopped:
                     final = await response.get_final_message()
                     finish_reason = final.stop_reason
+                    if adaptive:
+                        replay = _capture_reasoning(
+                            self._reasoning_source, final.content
+                        )
                     if finish_reason == "tool_use":
                         headers = {
                             index: ToolCall(
@@ -236,6 +335,8 @@ class AnthropicProvider:
             failure = make_provider_error(error.status_code, body=error.body)
         except (APIConnectionError, OSError):
             failure = make_provider_error(None, network=True)
+        except ProviderError as error:
+            failure = error
         # Compatible endpoints can also raise errors outside the SDK's own classes.
         except Exception:  # noqa: BLE001
             failure = make_provider_error(None)
@@ -245,12 +346,22 @@ class AnthropicProvider:
             else:
                 failure = ProviderError("protocol")
         finally:
+            tool_batch_complete = finish_reason == "tool_use"
             if call is not None:
+                invalid_tools = status == "success" and malformed_tool_batch(
+                    calls, finish_reason, complete=tool_batch_complete
+                )
                 call.record_tool_calls(
                     calls or (header for _, header in sorted(headers.items())),
-                    complete=status == "success" and finish_reason == "tool_use",
+                    complete=status == "success"
+                    and tool_batch_complete
+                    and not invalid_tools,
                 )
-                if failure is None:
+                if invalid_tools:
+                    call.finish(
+                        "failed", error_type="protocol", error_stage="response_validation"
+                    )
+                elif failure is None:
                     call.finish(status)
                 else:
                     call.finish("failed", error_type=failure.kind)
@@ -265,13 +376,15 @@ class AnthropicProvider:
                         cache_write=usage_counts.get("cache_creation_input_tokens", 0),
                         cache_read=usage_counts.get("cache_read_input_tokens", 0),
                         input_includes_cache=True,
+                        cache_read_reported="cache_read_input_tokens" in usage_counts,
                     )
                 )
             yield StreamEvent(
                 done=True,
                 tool_calls=calls,
                 finish_reason=finish_reason,
-                tool_batch_complete=finish_reason == "tool_use",
+                tool_batch_complete=tool_batch_complete,
+                reasoning_replay=replay,
             )
         else:
             yield StreamEvent(err=failure)

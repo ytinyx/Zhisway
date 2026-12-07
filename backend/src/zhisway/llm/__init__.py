@@ -5,6 +5,7 @@ from typing import Any, Literal, Protocol
 from ..config import ProviderConfig
 from .call_log import ModelCallLog, RequestPurpose
 from .call_log import mask_credentials as mask_credentials
+from .reasoning import ReasoningReplay
 
 ROLE_TOOL = "tool"
 
@@ -23,6 +24,24 @@ class ToolCall:
     input: str
 
 
+def has_valid_tool_call_identities(calls: list[ToolCall]) -> bool:
+    return all(
+        isinstance(call.id, str)
+        and call.id.strip()
+        and isinstance(call.name, str)
+        and call.name.strip()
+        for call in calls
+    ) and len({call.id for call in calls}) == len(calls)
+
+
+def malformed_tool_batch(
+    calls: list[ToolCall], finish_reason: str | None, *, complete: bool
+) -> bool:
+    if calls:
+        return not complete or not has_valid_tool_call_identities(calls)
+    return finish_reason in ("tool_calls", "tool_use")
+
+
 @dataclass
 class ToolResult:
     tool_call_id: str
@@ -36,6 +55,9 @@ class Message:
     content: str = ""
     tool_calls: list[ToolCall] = field(default_factory=list)
     tool_results: list[ToolResult] = field(default_factory=list)
+    reasoning_replay: ReasoningReplay | None = field(
+        default=None, repr=False, kw_only=True
+    )
 
 
 @dataclass(frozen=True)
@@ -45,6 +67,9 @@ class Usage:
     cache_write: int = 0
     cache_read: int = 0
     input_includes_cache: bool = field(default=False, repr=False, compare=False)
+    cache_read_reported: bool = field(
+        default=False, repr=False, compare=False, kw_only=True
+    )
 
 
 @dataclass(frozen=True)
@@ -67,6 +92,13 @@ class Request:
 
     include_public_reasoning: bool = False
 
+    @property
+    def is_tool_continuation(self) -> bool:
+        if self.purpose not in ("chat", "skill_fork", "subagent") or not self.messages:
+            return False
+        last = self.messages[-1]
+        return last.role == ROLE_TOOL and bool(last.tool_results)
+
     def mark_dispatched(self) -> None:
         callback = self.on_dispatch
         self.on_dispatch = None
@@ -84,6 +116,7 @@ class StreamEvent:
     finish_reason: str | None = None
     tool_batch_complete: bool | None = None
     usage: Usage | None = None
+    reasoning_replay: ReasoningReplay | None = field(default=None, repr=False)
 
 
 class Provider(Protocol):
@@ -106,6 +139,8 @@ _ERROR_MESSAGES = {
     "protocol": "模型工具响应格式不完整，请重试。",
     "prompt_too_long": "模型上下文超过当前窗口。",
     "request": "模型请求失败，请检查配置或稍后再试。",
+    "reasoning_history": "当前会话的工具历史无法用于所选模型的推理模式，请关闭推理或新建会话。",
+    "reasoning_effort": "所选模型不支持当前推理设置，请检查配置。",
 }
 _STATUS_KINDS = {401: "auth", 403: "auth", 404: "model_or_endpoint", 429: "rate_limit"}
 

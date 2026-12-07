@@ -15,6 +15,14 @@ def message_chars(messages: list[Message]) -> int:
         len(message.content.encode("utf-8"))
         + sum(len(call.input.encode("utf-8")) for call in message.tool_calls)
         + sum(len(result.content.encode("utf-8")) for result in message.tool_results)
+        + (
+            sum(
+                len(value.encode("utf-8"))
+                for value in message.reasoning_replay.content_values()
+            )
+            if message.reasoning_replay is not None
+            else 0
+        )
         for message in messages
     )
 

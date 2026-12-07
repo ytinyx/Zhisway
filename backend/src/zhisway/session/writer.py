@@ -6,7 +6,7 @@ import os
 import stat
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from threading import Lock
 from time import time
@@ -93,6 +93,14 @@ def _encode_message(message: Message, secrets: tuple[str, ...]) -> dict:
         return mask_credentials(text, secrets)
 
     data = {"role": message.role, "content": mask(message.content)}
+    replay = message.reasoning_replay
+    if (
+        message.role == "assistant"
+        and replay is not None
+        and (not replay.blocks or data["content"] == message.content)
+        and all(mask(value) == value for value in replay.content_values())
+    ):
+        data["reasoning_replay"] = asdict(replay)
     if message.tool_calls:
         data["tool_calls"] = [
             {

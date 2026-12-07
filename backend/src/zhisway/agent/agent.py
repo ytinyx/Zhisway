@@ -683,6 +683,7 @@ class Agent:
                     if terminal.finish_reason in ("stop", "end_turn", "stop_sequence")
                     else "truncated"
                 )
+                replay = terminal.reasoning_replay
                 if not text.strip():
                     if outcome == "success":
                         outcome = "empty"
@@ -691,8 +692,11 @@ class Agent:
                         if staged.last_role() == ROLE_TOOL
                         else "模型未返回正文"
                     )
+                    # The synthesized answer has a different layout from the native blocks.
+                    if replay is not None and replay.blocks:
+                        replay = None
                     yield Event(text=text)
-                await turn.finish(text, outcome)
+                await turn.finish(text, outcome, reasoning_replay=replay)
                 self._observe_usage(usage, conv, overhead)
                 yield Event(done=True, outcome=outcome)
                 return
@@ -708,7 +712,12 @@ class Agent:
 
             prepared = [self._prepare_call(call) for call in calls]
             await turn.append(
-                Message("assistant", text, tool_calls=[item[1] for item in prepared])
+                Message(
+                    "assistant",
+                    text,
+                    tool_calls=[item[1] for item in prepared],
+                    reasoning_replay=terminal.reasoning_replay,
+                )
             )
             self._observe_usage(usage, staged, overhead)
             positions = list(range(len(calls)))
